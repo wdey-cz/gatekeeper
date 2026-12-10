@@ -158,6 +158,17 @@ export type OutcomeCounts = z.infer<typeof OutcomeCounts>;
 
 export const AuthCheck = z.object({ app: z.string(), outcome: z.string(), signInRequired: z.boolean(), manualStep: z.boolean(), ssoEmailEntered: z.boolean(), durationMs: z.number(), note: z.string() }).strict();
 
+export const SuppliedDataRecord = z.object({
+  name: z.string().min(1).max(120),
+  kind: z.enum(['url', 'identifier']),
+  masked: z.string().max(300),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  localCaseIds: z.array(z.string()),
+  by: z.string(),
+  at: z.string(),
+}).strict();
+export type SuppliedDataRecord = z.infer<typeof SuppliedDataRecord>;
+
 export const Attempt = z.object({
   attemptId: z.string().regex(ATTEMPT_ID),
   /** Set when this attempt retries cases of an earlier one (explicit retry only). */
@@ -187,6 +198,11 @@ export const Attempt = z.object({
   blockers: z.array(z.string()),
   error: z.string().nullable(),
   note: z.string(),
+  /**
+   * Test data values an authorized reviewer supplied for this attempt only (confirmed-synthetic items).
+   * The value itself is never stored: only a masked form and its SHA-256. Absent in earlier attempts.
+   */
+  suppliedData: z.array(SuppliedDataRecord).optional(),
 }).strict();
 export type Attempt = z.infer<typeof Attempt>;
 

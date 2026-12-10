@@ -771,20 +771,48 @@ describe('QA workspace server: execution planning, approval and execution', () =
     assert.equal(s.fake.requests.filter((r: RecordedRequest) => r.method !== 'GET').length, 0, 'no ADO writes');
   });
 
-  it('confirms synthetic data through an edit and refuses data-changing approvals without a reviewer allowlist', async () => {
+  it('refuses data confirmations and data-changing approvals without a reviewer allowlist', async () => {
     const { s } = await planned({ env: { SM1_AUTHORIZED_REVIEWERS: '' } });
     const done = await s.waitJob((await s.ok('POST', `${runBase}/executions`, { environment: 'devtest' })).jobId);
     const base = `${runBase}/executions/${done.result.executionId}`;
-    let v = await s.ok('GET', base);
+    const v = await s.ok('GET', base);
     const approve = (view: Json) => s.raw('POST', `${base}/cases/TC-002/actions/TC-002-A02/approve`, { expectedPlanRevision: view.plan.revision, expectedActionHash: view.hashes['TC-002'].actions['TC-002-A02'], acknowledgedSideEffects: ['creates a note record'] });
     assert.equal(v.evaluation.cases['TC-002'].status, 'Blocked', 'TC-002 is blocked until a person confirms its data is synthetic');
     const draft = { ...v.drafts['TC-002'], requiredData: v.drafts['TC-002'].requiredData.map((d: Json) => ({ ...d, source: 'confirmed-synthetic' })), dataConfirmations: { 'Test note': 'Generated text created by the QA setup script.' } };
     const entry = v.plan.cases.find((c: Json) => c.localCaseId === 'TC-002');
-    v = await s.ok('PUT', `${base}/cases/TC-002`, { expectedPlanRevision: v.plan.revision, expectedEntryRevision: entry.revision, draft });
-    assert.equal(v.evaluation.cases['TC-002'].status, 'Pending');
+    const edit = await s.raw('PUT', `${base}/cases/TC-002`, { expectedPlanRevision: v.plan.revision, expectedEntryRevision: entry.revision, draft });
+    assert.equal(edit.status, 403, 'confirming test data as synthetic needs an authorized reviewer');
+    assert.match(edit.text, /confirm test data as synthetic/);
+    assert.equal((await s.raw('POST', `${base}/confirm-data`, { expectedPlanRevision: v.plan.revision, name: 'Test note', statement: 'Generated text created by the QA setup script.' })).status, 403);
     assert.equal((await approve(v)).status, 403, 'write approvals need a configured reviewer allowlist');
     const r = await s.ok('POST', `${base}/cases/TC-001/approve`, { expectedPlanRevision: v.plan.revision, expectedEntryHash: v.hashes['TC-001'].entryHash });
     assert.equal(r.evaluation.cases['TC-001'].status, 'Approved', 'read-only cases do not need the allowlist');
+  });
+
+  it('confirms one test data item across the plan and validates supplied values before a run job is queued', async () => {
+    const { s } = await planned();
+    const done = await s.waitJob((await s.ok('POST', `${runBase}/executions`, { environment: 'devtest' })).jobId);
+    const base = `${runBase}/executions/${done.result.executionId}`;
+    let v = await s.ok('GET', base);
+    const statement = 'Generated text created by the QA setup script.';
+    assert.equal((await s.raw('POST', `${base}/confirm-data`, { expectedPlanRevision: v.plan.revision, name: 'Test note', statement, value: 'x' })).status, 400, 'strict body: no values');
+    const r = await s.ok('POST', `${base}/confirm-data`, { expectedPlanRevision: v.plan.revision, name: 'Test note', statement });
+    assert.deepEqual(r.confirmed.map((c: Json) => c.localCaseId), ['TC-002']);
+    assert.equal(r.plan.revision, v.plan.revision + 1);
+    assert.equal(r.evaluation.cases['TC-002'].status, 'Pending', 'confirmed, not approved');
+    assert.equal((await s.raw('POST', `${base}/confirm-data`, { expectedPlanRevision: v.plan.revision, name: 'Test note', statement })).status, 409, 'stale plan revision');
+    assert.equal((await s.raw('POST', `${base}/confirm-data`, { expectedPlanRevision: r.plan.revision, name: 'Unknown', statement })).status, 400);
+
+    v = await s.ok('POST', `${base}/approve-read-only`, { expectedPlanRevision: r.plan.revision, cases: ['TC-001', 'TC-004'].map((id) => ({ localCaseId: id, expectedEntryHash: r.hashes[id].entryHash })) });
+    const res = await s.ok('GET', `${base}/results`);
+    assert.deepEqual(res.readiness.suppliable, [], 'only confirmed items of runnable cases can receive a value');
+    assert.equal((await s.raw('POST', `${base}/run`, { supplied: [{ name: 'Test note', value: 'n1', extra: true }] })).status, 400, 'strict supplied items');
+    const bad = await s.raw('POST', `${base}/run`, { supplied: [{ name: 'Test note', value: 'note-value-9' }] });
+    assert.equal(bad.status, 400);
+    assert.match(bad.text, /not confirmed-synthetic test data of an approved case in this attempt/);
+    assert.ok(!bad.text.includes('note-value-9'), 'the error never repeats the value');
+    const results = await s.ok('GET', `${base}/results`);
+    assert.deepEqual(results.results.attempts, [], 'no attempt was started');
   });
 });
 

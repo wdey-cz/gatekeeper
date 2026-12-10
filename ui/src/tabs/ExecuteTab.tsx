@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { get, post, put, runUrl, type Amendment, type AuditEntry, type ExecCaseEvaluation, type ExecResultsResponse, type ExecutionsResponse, type ExecutionView, type PlanCaseEntry, type PlannedAction, type PublicationSummary } from '../api';
+import { get, post, put, runUrl, type Amendment, type AuditEntry, type ConfirmDataResponse, type ExecCaseEvaluation, type ExecResultsResponse, type ExecutionsResponse, type ExecutionView, type PlanCaseEntry, type PlannedAction, type PublicationSummary } from '../api';
 import { AttemptSummary, CaseResults, OutcomeCounts } from './ExecutionResults';
 import { ExecutionResourceContext } from './TestResources';
 import { JobPanel, useApp } from '../App';
@@ -15,6 +15,8 @@ import { Badge, Empty, ErrorBox, fmtCost, fmtTime, KV, List, Notice, Section, Sp
 const WRITE_TONE: Record<string, 'ok' | 'warn' | 'bad' | 'info' | 'neutral'> = { ReadOnly: 'ok', TransientOnly: 'info', PersistentWrite: 'warn', Destructive: 'bad', Unknown: 'bad' };
 const RISK_TONE: Record<string, 'ok' | 'warn' | 'bad' | 'info' | 'neutral'> = { Low: 'ok', Medium: 'info', High: 'warn', Critical: 'bad' };
 const KINDS = ['Navigation', 'Read', 'TransientInput', 'Create', 'Update', 'StateChange', 'Delete'] as const;
+/** Sources a person may confirm as synthetic (the backend enforces the same rule and skips anything else). */
+const CONFIRMABLE = ['to-be-provided', 'synthetic-unconfirmed', 'confirmed-synthetic', 'unknown'];
 
 export function ExecuteTab() {
   const { storyId, runId, version, jobs, activeJob, startJob } = useApp();
@@ -248,6 +250,8 @@ function PlanView({ url, busy, edge }: { url: string; busy: boolean; edge: boole
             </tr>);
         })}</tbody>
       </table>
+      <UnconfirmedData url={url} view={v} onDone={done} />
+
       {open && v.plan.cases.some((e) => e.localCaseId === open) && <CaseDetail key={`${open}-${v.plan.revision}`} url={url} view={v} entry={v.plan.cases.find((e) => e.localCaseId === open)!} onDone={done} busy={busy} />}
 
       <RunPanel url={url} view={v} busy={busy} edge={edge} onPlanChange={done} />
@@ -257,6 +261,59 @@ function PlanView({ url, busy, edge }: { url: string; busy: boolean; edge: boole
         <ol className="log">{[...v.approvals.history].reverse().map((h, i) => <li key={i}><span className="muted">{fmtTime(h.at)}</span> {h.event} · {h.localCaseId ?? ''}{h.actionId ? ` ${h.actionId}` : ''} · {h.by} · plan r{h.planRevision}{h.detail ? ` — ${h.detail}` : ''}</li>)}</ol>
       </Section>
     </div>
+  );
+}
+
+/**
+ * Supplied or proposed test data that still needs a person's confirmation, grouped by name across the plan.
+ * An authorized reviewer confirms one item for every case that lists it (one plan revision); the backend
+ * re-derives each entry, invalidates its approvals and approves nothing.
+ */
+function UnconfirmedData({ url, view, onDone }: { url: string; view: ExecutionView; onDone: (v: ExecutionView) => void }) {
+  const { settings } = useApp();
+  const act = useAction();
+  const [result, setResult] = useState<{ name: string; confirmed: ConfirmDataResponse['confirmed']; skipped: ConfirmDataResponse['skipped'] } | null>(null);
+  const groups = useMemo(() => {
+    const m = new Map<string, { name: string; purpose: string; sources: Set<string>; cases: string[] }>();
+    for (const e of view.plan.cases) {
+      if (e.excluded) continue;
+      for (const d of e.requiredData) {
+        if (!CONFIRMABLE.includes(d.source) || d.confirmation) continue;
+        const g = m.get(d.name) ?? { name: d.name, purpose: d.purpose, sources: new Set<string>(), cases: [] };
+        g.sources.add(d.source);
+        g.cases.push(e.localCaseId);
+        m.set(d.name, g);
+      }
+    }
+    return [...m.values()];
+  }, [view]);
+  if (!groups.length && !result) return null;
+  const confirm = (g: (typeof groups)[number]) => {
+    const statement = window.prompt(`Confirm "${g.name}" as synthetic test data for ${g.cases.join(', ')}.\n\nWho prepared it, and how is it known to be synthetic? (10-500 characters)`, '') ?? '';
+    if (!statement.trim()) return;
+    void act.run(async () => {
+      const r = await post<ConfirmDataResponse>(`${url}/confirm-data`, { expectedPlanRevision: view.plan.revision, name: g.name, statement });
+      setResult({ name: g.name, confirmed: r.confirmed, skipped: r.skipped });
+      onDone(r);
+    });
+  };
+  return (
+    <Section title="Test data awaiting confirmation" count={groups.length} testId="unconfirmed-data">
+      <Notice tone="info">
+        Supplied or proposed test data keeps a case Blocked until a person confirms it is synthetic. Confirming applies your statement to every case listed, creates a new plan revision and invalidates those cases' approvals; nothing is approved. Authorized reviewers only. Credentials, employee information, ticket values and application records are never confirmed here. Planner blockers stay until you edit the entry.
+      </Notice>
+      {!settings?.actorAuthorized && <span className="muted small">Only an authorized reviewer (GATEKEEPER_AUTHORIZED_REVIEWERS) can confirm test data.</span>}
+      {result && <Notice tone={result.skipped.length ? 'warn' : 'ok'}><span data-testid="confirm-data-result">Confirmed "{result.name}" for {result.confirmed.map((c) => `${c.localCaseId} (data protection ${c.dataProtection})`).join(', ') || 'no case'}.{result.skipped.length > 0 && <> Skipped: {result.skipped.map((x) => `${x.localCaseId} (${x.reason})`).join('; ')}</>}</span></Notice>}
+      <ErrorBox error={act.error} onDismiss={act.clear} />
+      {groups.length > 0 && <table className="table compact">
+        <thead><tr><th>Test data</th><th>Purpose</th><th>Source</th><th>Cases</th><th /></tr></thead>
+        <tbody>{groups.map((g, i) => (
+          <tr key={g.name} data-testid={`unconfirmed-${i}`}>
+            <td>{g.name}</td><td className="small">{g.purpose}</td><td className="small">{[...g.sources].join(', ')}</td><td className="mono small">{g.cases.join(', ')}</td>
+            <td><button className="small" onClick={() => confirm(g)} disabled={act.busy || !settings?.actorAuthorized} data-testid={`confirm-data-${i}`}>Confirm as synthetic ({g.cases.length} case{g.cases.length === 1 ? '' : 's'})</button></td>
+          </tr>))}</tbody>
+      </table>}
+    </Section>
   );
 }
 
@@ -304,7 +361,7 @@ function CaseDetail({ url, view, entry, onDone, busy }: { url: string; view: Exe
 
       {editing && (
         <div className="stack">
-          <Notice tone="info">Edit the plan entry as JSON. It is validated and re-derived on the server exactly like planner output. To mark test data as confirmed synthetic, set its source to "confirmed-synthetic" and add a statement under "dataConfirmations" (data name to statement). Saving invalidates this entry's approvals.</Notice>
+          <Notice tone="info">Edit the plan entry as JSON. It is validated and re-derived on the server exactly like planner output. Literal test data values are removed (a plan keeps only &lt;placeholders&gt;); supply real values when you start an attempt. To confirm test data as synthetic (authorized reviewers only), set its source to "confirmed-synthetic" and add an object {'"dataConfirmations": { "<data name>": "<statement>" }'}, or use "Test data awaiting confirmation" above for every case at once. Saving invalidates this entry's approvals.</Notice>
           <textarea value={draftText} onChange={(e) => setDraftText(e.target.value)} rows={22} spellCheck={false} className="mono" aria-label={`Plan entry draft for ${entry.localCaseId}`} data-testid="exec-draft" />
           <div className="toolbar"><button onClick={() => void saveEdit()} disabled={act.busy} data-testid="exec-save">Save entry</button><button onClick={() => setEditing(false)}>Cancel</button></div>
         </div>
@@ -431,8 +488,13 @@ function RunPanel({ url, view, busy, edge, onPlanChange }: { url: string; view: 
   const attempt = attempts.find((a) => a.attemptId === attemptId) ?? attempts[attempts.length - 1] ?? null;
   const ready = data?.readiness;
   const canStart = Boolean(ready && ready.runnable.length > 0 && ready.blockers.length === 0 && !busy && edge);
-  const start = () => void startJob(`${url}/run`, {});
-  const retry = (id: string) => void startJob(`${url}/run`, { retryOf: id });
+  const { settings } = useApp();
+  const suppliable = ready?.suppliable ?? [];
+  const [values, setValues] = useState<Record<string, string>>({});
+  // Supplied values live only in this form and the request; they are never written to the plan.
+  const supplied = () => { const list = suppliable.map((x) => ({ name: x.name, value: (values[x.name] ?? '').trim() })).filter((x) => x.value); return list.length ? { supplied: list } : {}; };
+  const start = () => void startJob(`${url}/run`, supplied());
+  const retry = (id: string) => void startJob(`${url}/run`, { retryOf: id, ...supplied() });
   const amend = (a: Amendment, accept: boolean) => act.run(async () => {
     if (accept) onPlanChange(await post<ExecutionView>(`${url}/amendments/${a.amendmentId}/accept`, { expectedPlanRevision: view.plan.revision }));
     else { const note = window.prompt(`Why decline ${a.amendmentId}? The case stays Blocked.`, '') ?? ''; await post(`${url}/amendments/${a.amendmentId}/decline`, { note }); res.reload(); }
@@ -448,6 +510,17 @@ function RunPanel({ url, view, busy, edge, onPlanChange }: { url: string; view: 
         {ready && ready.runnable.length === 0 && ready.blockers.length === 0 && <span className="muted small">No case is approved and ready. Approve cases (and their write actions) above.</span>}
         <span className="muted small">Cases run one at a time in a visible Edge window; complete any sign-in there when asked. No Azure DevOps writes.</span>
       </div>
+      {suppliable.length > 0 && (
+        <div className="stack" data-testid="exec-supplied">
+          <Notice tone="info">Optional: values for confirmed-synthetic test data, for the next attempt only (authorized reviewers). A URL must be https on the plan environment's application; anything else must be a plain identifier. The session sees only a placeholder and the gateway substitutes the value. The plan and its approvals are unchanged; the attempt records a masked form and a hash, never the value.</Notice>
+          {!settings?.actorAuthorized && <span className="muted small">Only an authorized reviewer (GATEKEEPER_AUTHORIZED_REVIEWERS) can supply test data values.</span>}
+          <table className="table compact"><thead><tr><th>Test data</th><th>Purpose</th><th>Cases</th><th>Value for this attempt</th></tr></thead>
+            <tbody>{suppliable.map((x, i) => (
+              <tr key={x.name}><td>{x.name}</td><td className="small">{x.purpose}</td><td className="mono small">{x.localCaseIds.join(', ')}</td>
+                <td><input value={values[x.name] ?? ''} onChange={(e) => setValues({ ...values, [x.name]: e.target.value })} maxLength={500} autoComplete="off" spellCheck={false} disabled={!settings?.actorAuthorized} aria-label={`Value for ${x.name}`} data-testid={`supply-${i}`} /></td></tr>))}
+            </tbody></table>
+        </div>
+      )}
       {ready && ready.skipped.length > 0 && <details><summary className="small">Not run in the next attempt ({ready.skipped.length})</summary><List items={ready.skipped.map((x) => `${x.localCaseId} → ${x.outcome}: ${x.reason}`)} /></details>}
       {activeJob && activeJob.kind === 'execution-run' && activeJob.storyId === storyId && <JobPanel job={activeJob} />}
       <ErrorBox error={res.error} />

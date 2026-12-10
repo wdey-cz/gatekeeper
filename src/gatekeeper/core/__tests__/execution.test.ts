@@ -241,8 +241,9 @@ describe('execution approvals', () => {
     const d2 = structuredClone(p2.view.drafts['TC-002']);
     d2.requiredData[0].source = 'confirmed-synthetic';
     d2.dataConfirmations = { 'Test note': 'Generated text created by the QA setup script.' };
-    const v2 = await open.svc().editEntry({ ...base(p2.view, p2.key), localCaseId: 'TC-002', expectedEntryRevision: entry(p2.view, 'TC-002').revision, draft: d2 });
-    await assert.rejects(open.svc().approveAction({ ...base(v2, p2.key), localCaseId: 'TC-002', actionId: 'TC-002-A02', expectedActionHash: v2.hashes['TC-002'].actions['TC-002-A02'], acknowledgedSideEffects: ['creates a note record'] }), WorkspaceError);
+    // Confirming the data is itself a strict reviewer action now.
+    await assert.rejects(open.svc().editEntry({ ...base(p2.view, p2.key), localCaseId: 'TC-002', expectedEntryRevision: entry(p2.view, 'TC-002').revision, draft: d2 }), /confirm test data as synthetic; configure SM1_AUTHORIZED_REVIEWERS/);
+    await assert.rejects(open.svc().approveAction({ ...base(p2.view, p2.key), localCaseId: 'TC-002', actionId: 'TC-002-A02', expectedActionHash: p2.view.hashes['TC-002'].actions['TC-002-A02'], acknowledgedSideEffects: ['creates a note record'] }), /SM1_AUTHORIZED_REVIEWERS/);
   });
 
   it('denies destructive actions by default; a model recommendation never enables them', async () => {
@@ -527,5 +528,97 @@ describe('R.8C execution knowledge integrity', () => {
     await assert.rejects(svcOf(env, claude).generate({ storyId: STORY, runId: RUN_A, environment: 'devtest', actor: ACTOR }),
       (e: unknown) => e instanceof ExecutionError && /not a registered execution knowledge file/.test(e.message));
     assert.equal(claude.requests.length, 0);
+  });
+});
+
+// ------------------------------------------------------------------ reviewer-confirmed test data (supplied or proposed data)
+
+describe('reviewer-confirmed test data', () => {
+  const REVIEW_URL = { name: 'Review URL', purpose: 'Review URL of the tester-owned synthetic chart copy', source: 'to-be-provided', identifiability: 'possible', value: '<review URL>' };
+  /** TC-001 and TC-004 need the same proposed item; TC-003 has a ticket value and TC-005 employee data under the same name. */
+  const sharedItem = (): Json[] => plannerCases().map((c) => {
+    if (c.localCaseId === 'TC-001' || c.localCaseId === 'TC-004') return { ...c, requiredData: [...(c.requiredData as Json[]), REVIEW_URL] };
+    if (c.localCaseId === 'TC-003') return { ...c, requiredData: [{ ...REVIEW_URL, source: 'ticket-reference', identifiability: 'none' }] };
+    if (c.localCaseId === 'TC-005') return { ...c, requiredData: [{ ...REVIEW_URL, purpose: "the reviewer's e-mail address on the chart copy" }] };
+    return c;
+  });
+  const STATEMENT = 'Copied by the tester from the synthetic Devtest chart list.';
+  const unauthorized = (e: unknown) => e instanceof WorkspaceError && e.code === 'unauthorized';
+
+  it('confirms one item for every case that lists it in one plan revision, re-derives data protection and approves nothing', async () => {
+    const env = await setup();
+    const { view, key } = await plan(env, plannerOutput(sharedItem()));
+    for (const id of ['TC-001', 'TC-004']) assert.equal(entry(view, id).dataProtection.status, 'Blocked', id);
+
+    // A selected case first: TC-004 only, then approve it.
+    const first = await env.svc().confirmData({ ...base(view, key), name: 'Review URL', statement: STATEMENT, localCaseIds: ['TC-004'] });
+    assert.deepEqual(first.confirmed.map((c) => c.localCaseId), ['TC-004']);
+    assert.equal(first.view.plan.revision, view.plan.revision + 1, 'one plan revision');
+    assert.equal(ev(first.view, 'TC-004').status, 'Pending', 'nothing is approved');
+    const approved = await env.svc().approveCase({ ...base(first.view, key), localCaseId: 'TC-004', expectedEntryHash: first.view.hashes['TC-004'].entryHash });
+    assert.equal(ev(approved, 'TC-004').status, 'Approved');
+
+    // Then every remaining case: TC-001 is confirmed, the ticket value and the employee information are skipped, TC-004's approval stays.
+    const r = await env.svc().confirmData({ ...base(approved, key), name: 'Review URL', statement: STATEMENT });
+    assert.deepEqual(r.confirmed.map((c) => c.localCaseId), ['TC-001']);
+    const skipped = Object.fromEntries(r.skipped.map((s) => [s.localCaseId, s.reason]));
+    assert.match(skipped['TC-003'], /ticket-reference/);
+    assert.match(skipped['TC-004'], /already confirmed/);
+    assert.match(skipped['TC-005'], /employee or authentication information/);
+    const d = entry(r.view, 'TC-001').requiredData.find((x) => x.name === 'Review URL')!;
+    assert.equal(d.source, 'confirmed-synthetic');
+    assert.deepEqual([d.confirmation?.by, d.confirmation?.statement], [ACTOR, STATEMENT]);
+    assert.equal(d.value, '<review URL>', 'the placeholder stays; a plan never holds the value');
+    assert.equal(entry(r.view, 'TC-001').dataProtection.status, 'Cleared');
+    assert.equal(entry(r.view, 'TC-001').origin, 'edited');
+    assert.equal(ev(r.view, 'TC-001').status, 'Pending');
+    assert.equal(ev(r.view, 'TC-004').status, 'Approved', 'an entry that was not changed keeps its approval');
+    assert.equal(entry(r.view, 'TC-003').requiredData[0].source, 'ticket-reference');
+    assert.equal(entry(r.view, 'TC-005').dataProtection.status, 'Blocked');
+
+    const audit = env.svc().audit(key);
+    assert.ok(audit.chainValid);
+    assert.equal(audit.entries.at(-1)!.action, 'data-confirmed');
+    await assert.rejects(env.svc().confirmData({ ...base(r.view, key), name: 'Review URL', statement: STATEMENT }), (e: unknown) => e instanceof ExecutionError && e.code === 'invalid-input' && /No plan entry has unconfirmed/.test(e.message));
+    await assert.rejects(env.svc().confirmData({ ...base(r.view, key), name: 'Review URL', statement: 'short' }), /10-500 characters/);
+    await assert.rejects(env.svc().confirmData({ ...base(view, key), name: 'Review URL', statement: STATEMENT }), (e: unknown) => e instanceof StaleRevisionError);
+  });
+
+  it('only an authorized reviewer confirms test data, in bulk or in an edit; other edits are unchanged', async () => {
+    const env = await setup();
+    const { view, key } = await plan(env, plannerOutput(sharedItem()));
+    const other = { ...base(view, key), actor: 'someone.else' };
+    await assert.rejects(env.svc().confirmData({ ...other, name: 'Review URL', statement: STATEMENT }), unauthorized);
+    const draft = structuredClone(view.drafts['TC-004']);
+    draft.requiredData = draft.requiredData.map((d) => (d.name === 'Review URL' ? { ...d, source: 'confirmed-synthetic' as const } : d));
+    draft.dataConfirmations = { 'Review URL': STATEMENT };
+    await assert.rejects(env.svc().editEntry({ ...other, localCaseId: 'TC-004', expectedEntryRevision: entry(view, 'TC-004').revision, draft }), unauthorized);
+    assert.equal(env.svc().read(key).plan.revision, view.plan.revision, 'nothing was stored');
+    const plain = structuredClone(view.drafts['TC-004']);
+    plain.preconditions = [...plain.preconditions, 'The banner is visible.'];
+    const edited = await env.svc().editEntry({ ...other, localCaseId: 'TC-004', expectedEntryRevision: entry(view, 'TC-004').revision, draft: plain });
+    assert.equal(edited.plan.revision, view.plan.revision + 1, 'an edit that confirms nothing needs no reviewer');
+    const viaEdit = await env.svc().editEntry({ ...base(edited, key), localCaseId: 'TC-004', expectedEntryRevision: entry(edited, 'TC-004').revision, draft: { ...draft, preconditions: plain.preconditions } });
+    assert.equal(entry(viaEdit, 'TC-004').dataProtection.status, 'Cleared', 'an authorized reviewer may confirm in an edit');
+
+    // Employee information is refused even for an authorized reviewer.
+    const emp = structuredClone(viaEdit.drafts['TC-005']);
+    emp.requiredData[0].source = 'confirmed-synthetic';
+    emp.dataConfirmations = { 'Review URL': STATEMENT };
+    await assert.rejects(env.svc().editEntry({ ...base(viaEdit, key), localCaseId: 'TC-005', expectedEntryRevision: entry(viaEdit, 'TC-005').revision, draft: emp }), /can never be confirmed/);
+
+    const none = await setup({ SM1_AUTHORIZED_REVIEWERS: '' });
+    const p = await plan(none, plannerOutput(sharedItem()));
+    await assert.rejects(none.svc().confirmData({ ...base(p.view, p.key), name: 'Review URL', statement: STATEMENT }), (e: unknown) => unauthorized(e) && /configure SM1_AUTHORIZED_REVIEWERS/.test((e as Error).message));
+  });
+
+  it('explains a dataConfirmations array and statements placed at the top level of the entry', async () => {
+    const env = await setup();
+    const { view, key } = await plan(env, plannerOutput(sharedItem()));
+    const e = entry(view, 'TC-004');
+    const asArray = { ...structuredClone(view.drafts['TC-004']), dataConfirmations: [] } as unknown as Json;
+    await assert.rejects(env.svc().editEntry({ ...base(view, key), localCaseId: 'TC-004', expectedEntryRevision: e.revision, draft: asArray }), /"dataConfirmations" must be an object that maps each test data name/);
+    const topLevel = { ...structuredClone(view.drafts['TC-004']), 'Review URL': STATEMENT } as unknown as Json;
+    await assert.rejects(env.svc().editEntry({ ...base(view, key), localCaseId: 'TC-004', expectedEntryRevision: e.revision, draft: topLevel }), /inside "dataConfirmations", not at the top level of the entry \("Review URL"\)/);
   });
 });

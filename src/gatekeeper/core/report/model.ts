@@ -176,6 +176,8 @@ export interface ExecutionPart {
     note: string;
     usage: { costUsd: number; sessions: number; gatewayCalls: number; elapsedMs: number; authWaitMs: number };
     evidence: EvidencePart[];
+    /** Test data values supplied by a reviewer for this attempt: masked form only, never the value. */
+    supplied: Array<{ name: string; kind: string; masked: string; localCaseIds: string[] }>;
   };
   amendments: AmendmentPart[];
   otherPlans: Array<{ executionId: string; revision: number | null; environment: string | null; cases: number }>;

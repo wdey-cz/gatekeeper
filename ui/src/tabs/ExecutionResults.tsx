@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { OUTCOME_ORDER, type Attempt, type CaseResult, type EvidenceItem, type Outcome } from '../api';
 import { Badge, Empty, fmtCost, fmtTime, KV, List, Notice, Section } from '../components';
 
@@ -29,6 +29,7 @@ export function AttemptSummary({ attempt }: { attempt: Attempt }) {
       ['Plan', `revision ${attempt.planRevision} · started ${fmtTime(attempt.startedAt)} by ${attempt.startedBy}${attempt.endedAt ? ` · ended ${fmtTime(attempt.endedAt)}` : ''}`],
       ['Duration and usage', <span data-testid="attempt-usage">{fmtMs(attempt.usage.elapsedMs)} (sign-in waits {fmtMs(attempt.usage.authWaitMs)}) · {fmtCost(attempt.usage.costUsd)} of {fmtCost(attempt.bounds.runBudgetUsd)} · {attempt.usage.sessions} sessions · {attempt.usage.gatewayCalls} browser calls</span>],
       ['Bounds', `per case ${fmtCost(attempt.bounds.caseBudgetUsd)}, ${fmtMs(attempt.bounds.caseTimeoutMs)}, ${attempt.bounds.caseToolCalls} calls · run ${fmtMs(attempt.bounds.runTimeoutMs)} (excluding sign-in waits)`],
+      ...(attempt.suppliedData?.length ? [['Supplied test data', <span className="small" data-testid="attempt-supplied">{attempt.suppliedData.map((x) => `${x.name}: ${x.kind} ${x.masked} (${x.localCaseIds.join(', ')}; by ${x.by})`).join(' · ')}</span>] as [string, ReactNode]] : []),
       ['Sign-in checks', attempt.auth.length ? attempt.auth.map((a) => `${a.app}: ${a.outcome}${a.signInRequired ? ' (sign-in needed)' : ''} — ${a.note}`).join(' · ') : '—'],
       ['Relationships', <span className="small mono">story {attempt.relationships.storyId} · run {attempt.relationships.generationRunId} · execution {attempt.relationships.executionId} · Playwright run {attempt.relationships.playwrightRunId} · ADO cases {attempt.relationships.adoTestCaseIds.join(', ') || '—'} · points {attempt.relationships.testPointIds.join(', ') || '—'} · configurations {attempt.relationships.configurationIds.join(', ') || '—'}</span>],
     ]} />

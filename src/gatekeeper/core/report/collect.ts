@@ -367,6 +367,7 @@ export function collectReport(input: CollectInput): ReportModel {
           planRevision: selected.planRevision, planRevisionNote, environment: selected.environment, browser: `${selected.browser.channel}${selected.browser.version ? ` ${selected.browser.version}` : ''}`,
           counts: { ...selected.counts }, cases: selected.cases.map(caseOf), blockers: cleanAll(selected.blockers), error: selected.error ? clean(selected.error) : null, note: clean(selected.note),
           usage: { ...selected.usage },
+          supplied: (selected.suppliedData ?? []).map((x) => ({ name: clean(x.name), kind: x.kind, masked: clean(x.masked), localCaseIds: [...x.localCaseIds] })),
           evidence: evidence.filter((e) => e.attemptId === selected!.attemptId).map((e) => ({ evidenceId: e.evidenceId, type: e.type, actionId: e.actionId, assertionIds: e.assertionIds, note: clean(e.note) })),
         } : null,
         amendments: amendments.map((x) => ({ amendmentId: x.amendmentId, localCaseId: x.localCaseId, status: `${x.state}${x.decision ? ` (plan revision ${x.decision.planRevision})` : ''}`, summary: `${x.proposal.kind}: ${clean(x.proposal.description)}` })),

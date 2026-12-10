@@ -18,7 +18,7 @@ import { ResourceError, ResourceService } from '../resources/service';
 import { buildPlanContext, planContextProblem, planningResourceBlock, requireRunSnapshot, RESOURCE_SYSTEM_LINE, SnapshotError } from '../resources/snapshot';
 import { applicationKnowledge, browserLabel, checkRecordProject, environmentChoices, ProjectBindingError, ProjectError, projectEnvironment, promptProjectContext, readKnowledge, type ProjectContext } from '../../projects/context';
 import {
-  actionHash, assessDataProtection, buildEntry, currentBinding, entryHash, evaluatePlan, KIND_RISK, placeholderEntry, policyCurrent, staleReason, type BuildContext, type PlanEvaluation,
+  actionHash, assessDataProtection, buildEntry, CONFIRMABLE_SOURCES, currentBinding, entryHash, evaluatePlan, KIND_RISK, neverConfirmable, placeholderEntry, policyCurrent, staleReason, type BuildContext, type PlanEvaluation,
 } from './derive';
 import { automationInventory, AVAILABLE_CAPABILITIES, UNAVAILABLE_CAPABILITIES } from './knowledge';
 import { executionPlanPrompt, executionPlanSystemPrompt } from './prompt';
@@ -55,7 +55,22 @@ export const newExecutionId = (now: Date = new Date()): string => `E${now.toISOS
 export function assertExecutionId(id: string): void { if (!EXECUTION_ID.test(id)) throw new StoreError(`Invalid execution ID: ${id}`); }
 
 const MIN_RATIONALE = 10;
+const MAX_STATEMENT = 500;
 const pad4 = (n: number): string => String(n).padStart(4, '0');
+
+/** Readable errors for the two common mistakes in a hand-edited draft, before the strict schema check. */
+function draftShapeProblem(draft: unknown): string | null {
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return null;
+  const raw = draft as Record<string, unknown>;
+  const example = '"dataConfirmations": { "<test data name>": "<who prepared it and how it is known to be synthetic>" }';
+  if ('dataConfirmations' in raw && (raw.dataConfirmations === null || typeof raw.dataConfirmations !== 'object' || Array.isArray(raw.dataConfirmations))) {
+    return `"dataConfirmations" must be an object that maps each test data name to your statement, for example ${example}.`;
+  }
+  const names = Array.isArray(raw.requiredData) ? raw.requiredData.map((d) => (d && typeof d === 'object' ? (d as { name?: unknown }).name : undefined)).filter((n): n is string => typeof n === 'string') : [];
+  const misplaced = names.filter((n) => Object.prototype.hasOwnProperty.call(raw, n));
+  if (misplaced.length) return `Put confirmation statements inside "dataConfirmations", not at the top level of the entry (${misplaced.map((n) => `"${n}"`).join(', ')}): ${example}.`;
+  return null;
+}
 
 export interface ExecutionDeps {
   now?: () => Date;
@@ -365,6 +380,8 @@ export class ExecutionPlanService {
 
   /** Saves an edited plan entry (validated and re-derived like planner output). Its approvals are invalidated. */
   async editEntry(c: Ctx & { localCaseId: string; expectedEntryRevision: number; draft: unknown }): Promise<ExecutionView> {
+    const shape = draftShapeProblem(c.draft);
+    if (shape) throw new ExecutionError('invalid-input', shape);
     const parsed = EntryDraft.safeParse(c.draft);
     if (!parsed.success) throw new ExecutionError('invalid-input', `The edited entry does not match the plan schema: ${parsed.error.issues.slice(0, 10).map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`);
     if (parsed.data.localCaseId !== c.localCaseId) throw new ExecutionError('invalid-input', 'The case ID of an entry cannot be changed.');
@@ -376,6 +393,13 @@ export class ExecutionPlanService {
       const r = buildEntry(parsed.data, this.buildContext(run, wc, prior, 'edited', c.actor, at, new Set(plan.cases.map((x) => x.localCaseId)), true, plan.environment));
       const confirmErrors = r.issues.filter((i) => i.severity === 'error' && /confirmation statement/.test(i.message));
       if (confirmErrors.length) throw new ExecutionError('invalid-input', confirmErrors.map((i) => i.message).join(' '));
+      // Confirming supplied or proposed data as synthetic clears a data-protection control: authorized reviewers only.
+      const fresh = r.entry.requiredData.filter((d) => d.confirmation?.at === at);
+      if (fresh.length) {
+        this.workspaces.authorize(c.actor, 'confirm test data as synthetic', { strict: true });
+        const refused = fresh.filter((d) => neverConfirmable(d));
+        if (refused.length) throw new ExecutionError('invalid-input', `${refused.map((d) => `"${d.name}"`).join(', ')} is employee or authentication information, which can never be confirmed as synthetic test data.`);
+      }
       if (entryHash(r.entry) === entryHash(prior)) throw new ExecutionError('invalid-input', `No change: the entry for ${c.localCaseId} is identical.`);
       this.replaceEntry(plan, r.entry, r.issues);
       return { localCaseId: c.localCaseId, entryRevision: r.entry.revision, errors: r.issues.filter((i) => i.severity === 'error').length, confirmedData: r.entry.requiredData.filter((d) => d.confirmation?.at === at).map((d) => d.name) };
@@ -453,6 +477,51 @@ export class ExecutionPlanService {
       if (plan.scope.executionEngine !== EXECUTION_ENGINE) plan.scope.executionEngine = EXECUTION_ENGINE;
       return { from: before, to: this.project.policy.dataPolicy.version, environment: plan.environment, changes, note: 'Approvals given under the earlier policy are invalidated; nothing was approved automatically.' };
     });
+  }
+
+  /**
+   * An authorized reviewer confirms one named item of supplied or proposed test data as synthetic, with a
+   * statement, in every (or every selected) entry of the plan that lists it unconfirmed. One plan revision.
+   * Each changed entry is re-derived like a human edit: its data protection is recomputed and its approvals
+   * are invalidated. Nothing is approved. Credentials, employee information, ticket values and application
+   * records are never confirmable, and an entry whose test case is stale is skipped.
+   */
+  async confirmData(c: Ctx & { name: string; statement: string; localCaseIds?: string[] }): Promise<{ view: ExecutionView; confirmed: Array<{ localCaseId: string; entryRevision: number; dataProtection: string }>; skipped: Array<{ localCaseId: string; reason: string }> }> {
+    this.workspaces.authorize(c.actor, 'confirm test data as synthetic', { strict: true });
+    const name = c.name.trim();
+    const statement = c.statement.trim();
+    if (!name) throw new ExecutionError('invalid-input', 'Name the test data to confirm.');
+    if (statement.length < MIN_RATIONALE || statement.length > MAX_STATEMENT) throw new ExecutionError('invalid-input', `The confirmation statement must be ${MIN_RATIONALE}-${MAX_STATEMENT} characters: who prepared the data and how it is known to be synthetic.`);
+    const confirmed: Array<{ localCaseId: string; entryRevision: number; dataProtection: string }> = [];
+    const skipped: Array<{ localCaseId: string; reason: string }> = [];
+    const view = await this.mutate(c, 'data-confirmed', (plan, _a, at, ws) => {
+      const unknown = (c.localCaseIds ?? []).filter((id) => !plan.cases.some((e) => e.localCaseId === id));
+      if (unknown.length) throw new ExecutionError('invalid-input', `Not in execution plan ${plan.executionId}: ${unknown.join(', ')}.`);
+      const run = this.workspaces.loadRun(c.storyId, c.runId);
+      const known = new Set(plan.cases.map((x) => x.localCaseId));
+      for (const prior of plan.cases) {
+        if (c.localCaseIds?.length && !c.localCaseIds.includes(prior.localCaseId)) continue;
+        const item = prior.requiredData.find((d) => d.name === name);
+        if (!item) continue;
+        const skip = (reason: string) => skipped.push({ localCaseId: prior.localCaseId, reason });
+        if (prior.excluded) { skip('excluded from the plan'); continue; }
+        if (item.source === 'confirmed-synthetic' && item.confirmation) { skip(`already confirmed by ${item.confirmation.by}`); continue; }
+        if (!CONFIRMABLE_SOURCES.includes(item.source)) { skip(`its source is ${item.source}, which is not supplied or proposed data`); continue; }
+        if (neverConfirmable(item)) { skip('employee or authentication information can never be confirmed as synthetic'); continue; }
+        const stale = staleReason(prior, ws);
+        if (stale) { skip(stale); continue; }
+        const wc = ws.cases.find((x) => x.localCaseId === prior.localCaseId)!;
+        const draft = draftOf(prior);
+        draft.requiredData = draft.requiredData.map((d) => (d.name === name ? { ...d, source: 'confirmed-synthetic' as const } : d));
+        draft.dataConfirmations = { ...(draft.dataConfirmations ?? {}), [name]: statement };
+        const r = buildEntry(draft, this.buildContext(run, wc, prior, 'edited', c.actor, at, known, true, plan.environment));
+        this.replaceEntry(plan, r.entry, r.issues);
+        confirmed.push({ localCaseId: prior.localCaseId, entryRevision: r.entry.revision, dataProtection: r.entry.dataProtection.status });
+      }
+      if (!confirmed.length) throw new ExecutionError('invalid-input', `No plan entry has unconfirmed test data named "${name}"${skipped.length ? ` (${skipped.map((s) => `${s.localCaseId}: ${s.reason}`).join('; ')})` : ''}.`);
+      return { name, statement, confirmed, skipped, note: 'Nothing was approved; approvals of the changed entries are invalidated.' };
+    });
+    return { view, confirmed, skipped };
   }
 
   // ---------------------------------------------------------------- plan amendments (Milestone 4B.2)

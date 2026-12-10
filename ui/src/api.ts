@@ -313,7 +313,16 @@ export interface ExecResultsResponse {
   results: ExecutionResults;
   evidence: EvidenceItem[];
   amendments: Amendment[];
-  readiness: { runnable: string[]; skipped: Array<{ localCaseId: string; outcome: Outcome; reason: string }>; blockers: string[] };
+  readiness: {
+    runnable: string[]; skipped: Array<{ localCaseId: string; outcome: Outcome; reason: string }>; blockers: string[];
+    /** Confirmed-synthetic test data of the runnable cases that may receive a value for the next attempt. */
+    suppliable?: Array<{ name: string; purpose: string; localCaseIds: string[] }>;
+  };
+}
+/** Result of confirming one test data item as synthetic across the plan. */
+export interface ConfirmDataResponse extends ExecutionView {
+  confirmed: Array<{ localCaseId: string; entryRevision: number; dataProtection: string }>;
+  skipped: Array<{ localCaseId: string; reason: string }>;
 }
 export const OUTCOME_ORDER: Outcome[] = ['Passed', 'Failed', 'Blocked', 'NotAutomatable', 'NotExecuted'];
 

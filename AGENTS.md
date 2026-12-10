@@ -307,6 +307,11 @@ Tests: `src/sm1/__tests__/execution.test.ts`, the execution section of `server.t
 - Every case and action starts Pending. Read-only cases can be approved in bulk. Create, Update, StateChange and cleanup actions need their own explicit approval that acknowledges exactly their side effects, by an authorized reviewer (`SM1_AUTHORIZED_REVIEWERS`, strict). Delete actions are denied by default and need an authorized reviewer, the action ID typed as confirmation and a rationale; a model recommendation never enables them. Unknown or contradictory actions block the case until a person assesses them.
 - An approval binds the plan entry (hash and revision), the test case revision and hash, the environment, the browser, the data scope, the exact actions and the side effects. A change to any of these invalidates it, and the reason is recorded. Execution approval does not authorize ADO result publication, and publication approval does not authorize execution.
 - Data protection follows data policy 2 (see Milestone 4B.2). The 4B.1 rule that blocked every Orion case and Compass Search, Work Queue and My Activity is superseded. Plans created under it are Blocked until they are reassessed.
+- Confirming test data as synthetic (`docs/gatekeeper/EXEC_DATA_CONFIRMATION_IMPLEMENTATION.md`) is done by a strict authorized reviewer only. It can happen through an entry edit that newly confirms data, or through `confirmData` / `POST …/confirm-data`, which confirms one item across the plan's entries in one revision.
+  - Only supplied or proposed sources can be confirmed (`CONFIRMABLE_SOURCES`). Credential and employee data never can (`neverConfirmable`).
+  - The statement is required (10–500 characters).
+  - Confirmation re-derives the entries and invalidates their approvals. It never approves anything, never clears planner blockers and never stores a literal value; the placeholder rule stays.
+  - Agents must never confirm data on a person's behalf.
 - Devtest and QAstage are selectable; production is not. Nothing creates an ADO test run, changes an outcome or creates a defect.
 
 ## Milestone 4B.2: AI-driven test execution
@@ -346,6 +351,12 @@ Tests: `src/sm1/__tests__/execution.test.ts`, the execution section of `server.t
   - An unclear effect stops the action. An ambiguous write is marked uncertain, never replayed, and blocks dependent cases.
   - Withheld tools: JavaScript evaluation, unsafe code, uploads, drag and drop, request payloads, page text search, dialogs, close, resize and media emulation.
   - Responses are scrubbed of credentials, tokens, e-mail addresses and the SSO account.
+- Supplied test data values (Workspace only; `core/execution/supplied.ts`):
+  - A strict authorized reviewer may enter a value for a confirmed-synthetic item of a runnable case when starting or retrying an attempt.
+  - The value must be an https URL on an approved application route of the plan's environment, or a conservative identifier. Anything credential-like is refused, and errors never repeat the value.
+  - The value is never written to the plan (the plan and approval hashes are unchanged). The attempt and audit record only its masked form and SHA-256.
+  - The session sees only `<supplied:NAME>`. The gateway substitutes the value only for an action whose `dataRefs` lists the item, and masks it back to the token in every response, error, log and stored text.
+  - The browser guard allows `browser_navigate` to such a token only (`Policy.suppliedTokens`). Do not widen this exception, and never pass supplied values through prompts, environment variables or the CLI.
 - Harmless navigation and locator changes are allowed during a run. An extra write, a different data scope, a destructive operation or an unexpected side effect becomes an amendment proposal (`amendments.json`). The case stays Blocked until a person accepts the amendment (and then approves the new action) or declines it.
 - Outcomes are Passed, Failed, Blocked, NotAutomatable and NotExecuted. They are derived in TypeScript (`deriveOutcome`), never taken from the model:
   - an assertion without gateway-stored evidence is not verified;

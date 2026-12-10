@@ -200,6 +200,7 @@ function executionSection(m: ReportModel): string {
       ['Application and environment', `${list(e.applications)} · ${esc(s.environment)} · ${esc(s.browser)}`],
       ['Started / ended', `${esc(fmtTime(s.startedAt))} – ${esc(fmtTime(s.endedAt))} (${esc(fmtMs(s.durationMs))})`],
       ['Outcome counts (this attempt only)', ['Passed', 'Failed', 'Blocked', 'NotAutomatable', 'NotExecuted'].map((o) => `${esc(s.counts[o] ?? 0)} ${esc(o)}`).join(' · ')],
+      ...(s.supplied.length ? [['Supplied test data (this attempt only, masked)', bullets(s.supplied.map((x) => `${x.name}: ${x.kind} ${x.masked} (${x.localCaseIds.join(', ')})`))] as [string, string]] : []),
       ...(s.blockers.length ? [['Attempt blockers', bullets(s.blockers)] as [string, string]] : []), ...(s.error ? [['Error', esc(s.error)] as [string, string]] : []),
     ])}
       ${table(['Case', 'Title', 'Outcome', 'ADO case', 'Test point', 'Duration'], s.cases.map((c) => [`<span class="mono">${esc(c.localCaseId)}</span>`, esc(c.title), outcome(c.outcome), list(c.adoTestCaseIds), list(c.testPointIds), esc(fmtMs(c.durationMs))]), { widths: ['10%', '42%', '13%', '12%', '12%', '11%'] })}`

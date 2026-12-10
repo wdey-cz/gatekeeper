@@ -16,6 +16,7 @@ import { browserName, environmentChoices } from '../../projects/context';
 import { PROJECT_CAPABILITIES } from '../../projects/schema';
 import { edgeVersion } from '../browser/edge';
 import { ExecutionError, ExecutionPlanService } from '../execution/service';
+import { suppliableData } from '../execution/supplied';
 import { ResultPublicationError, ResultPublicationService } from '../execution/resultPublication';
 import { ExecutionEngine, type EngineDeps } from '../execution/engine';
 import { ATTEMPT_ID, EVIDENCE_ID } from '../execution/results';
@@ -135,7 +136,12 @@ const Bodies = {
   execBulk: z.object({ expectedPlanRevision: z.number().int().positive(), cases: z.array(z.object({ localCaseId: z.string().regex(/^TC-\d{3}$/), expectedEntryHash: Hash }).strict()).min(1).max(150), note: z.string().max(1000).optional() }).strict(),
   execReason: z.object({ expectedPlanRevision: z.number().int().positive(), reason: z.string().max(2000) }).strict(),
   execRevoke: z.object({ reason: z.string().max(2000) }).strict(),
-  execRun: z.object({ caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional(), retryOf: z.string().regex(ATTEMPT_ID).optional() }).strict(),
+  execRun: z.object({
+    caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional(), retryOf: z.string().regex(ATTEMPT_ID).optional(),
+    // Values for confirmed-synthetic test data, for this attempt only (validated by the engine; never stored in full).
+    supplied: z.array(z.object({ name: z.string().min(1).max(120), value: z.string().max(500) }).strict()).max(20).optional(),
+  }).strict(),
+  execConfirmData: z.object({ expectedPlanRevision: z.number().int().positive(), name: z.string().min(1).max(120), statement: z.string().max(500), localCaseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional() }).strict(),
   execAmend: z.object({ expectedPlanRevision: z.number().int().positive(), note: z.string().max(1000).optional() }).strict(),
   execDecline: z.object({ note: z.string().max(1000).optional() }).strict(),
   // Milestone 4B.4 result publication: no outcomes, points or destinations are accepted from the client.
@@ -760,6 +766,11 @@ export function createApp(deps: ServerDeps) {
       res.json(await executions().revoke({ ...k, localCaseId, actionId, reason: b.reason }));
     } else throw new HttpError(404, 'Unknown action operation.');
   });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/confirm-data', async (req, res) => {
+    const b = body(Bodies.execConfirmData, req);
+    const r = await executions().confirmData({ ...exec(req), actor, expectedPlanRevision: b.expectedPlanRevision, name: b.name, statement: b.statement, localCaseIds: b.localCaseIds });
+    res.json({ ...r.view, confirmed: r.confirmed, skipped: r.skipped });
+  });
   api.post('/stories/:storyId/runs/:runId/executions/:executionId/reassess-data-policy', async (req, res) => {
     const b = body(Bodies.execRev, req);
     res.json(await executions().reassessDataPolicy({ ...exec(req), actor, expectedPlanRevision: b.expectedPlanRevision }));
@@ -782,7 +793,7 @@ export function createApp(deps: ServerDeps) {
       results: e.results(k),
       evidence: e.evidenceIndex(k).items,
       amendments: executions().amendments(k).records,
-      readiness: { runnable: r.runnable.map((x) => x.localCaseId), skipped: r.skipped, blockers: r.blockers },
+      readiness: { runnable: r.runnable.map((x) => x.localCaseId), skipped: r.skipped, blockers: r.blockers, suppliable: suppliableData(r.runnable) },
     });
   });
   api.get('/stories/:storyId/runs/:runId/executions/:executionId/evidence/:evidenceId', (req, res) => {
@@ -804,10 +815,12 @@ export function createApp(deps: ServerDeps) {
       if (r.blockers.length) throw new ExecutionError('invalid-state', r.blockers.join(' '));
       if (!r.runnable.length) throw new ExecutionError('invalid-state', `No approved case is ready to execute: ${r.skipped.map((s) => `${s.localCaseId}: ${s.reason}`).join(' | ')}`);
     }
+    // Supplied values are checked before the job is queued, so a refusal is an immediate 400 or 403 (execute() checks again).
+    engine().checkSupplied(k, actor, b.retryOf ? undefined : b.caseIds, b.supplied);
     const job = jobs.submit({ kind: 'execution-run', storyId: k.storyId, runId: k.runId }, async (ctx) => {
       ctx.stage('test execution');
       const a = await engine(ctx).execute({
-        ...k, actor, caseIds: b.caseIds, retryOf: b.retryOf, signal: ctx.signal,
+        ...k, actor, caseIds: b.caseIds, retryOf: b.retryOf, supplied: b.supplied, signal: ctx.signal,
         onUpdate: (x) => { if (x.current) ctx.stage(`${x.current.localCaseId}: ${x.current.phase}${x.current.actionId ? ` (${x.current.actionId})` : ''}`); },
       });
       const state = a.status === 'failed' ? 'failed' : a.status === 'cancelled' ? 'cancelled' : a.counts.Passed === a.cases.length ? 'completed' : 'incomplete';

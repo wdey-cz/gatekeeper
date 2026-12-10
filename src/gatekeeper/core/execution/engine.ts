@@ -24,6 +24,7 @@ import {
 import { EXECUTION_PLAN_SCHEMA_VERSION, type PlanCaseEntry } from './schema';
 import { ExecutionError, type ExecutionKey, type ExecutionPlanService, type ExecutionView } from './service';
 import { policyCurrent, type CaseEvaluation } from './derive';
+import { checkSuppliedNames, maskSupplied, resolveSupplied, SuppliedDataError, suppliedToken, type SuppliedInput, type SuppliedValue } from './supplied';
 
 /**
  * Milestone 4B.2 execution engine. Runs the approved cases of one execution plan, sequentially, each in
@@ -65,6 +66,11 @@ export interface ExecuteInput extends ExecutionKey {
   signal?: AbortSignal;
   /** Progress callback (the latest attempt state). */
   onUpdate?: (a: Attempt) => void;
+  /**
+   * Values for confirmed-synthetic test data, supplied by an authorized reviewer for this attempt only.
+   * Validated here; held in memory; recorded masked with their SHA-256 (see supplied.ts).
+   */
+  supplied?: SuppliedInput[];
 }
 
 export interface Readiness {
@@ -147,6 +153,38 @@ export class ExecutionEngine {
     return { view, selected, runnable, skipped, blockers };
   }
 
+  private browserConfig(environment: string): BrowserCheckConfig {
+    const project = this.config.project;
+    const policy = this.deps.environmentPolicy ?? project.environmentPolicy;
+    return (this.deps.browserConfig ?? ((e: string) => loadEnvironmentBrowserConfig(e, browserEnvSources(this.config.repoRoot, process.env, project), this.config.repoRoot, policy, project)))(environment);
+  }
+
+  /** Validates supplied test data values (authorized reviewer, confirmed items, approved routes). Never repeats a value in an error. */
+  private resolveSuppliedFor(actor: string, input: SuppliedInput[] | undefined, runnable: PlanCaseEntry[], env: BrowserCheckConfig['environmentPolicy'], policy: EnvironmentPolicy, literals: string[]): SuppliedValue[] {
+    if (!input?.some((x) => x.value.trim() !== '')) return [];
+    this.workspaces.authorize(actor, 'supply test data values for an execution attempt', { strict: true });
+    try { return resolveSupplied(input, runnable, env, policy, literals); } catch (error) {
+      if (error instanceof SuppliedDataError) throw new ExecutionError('invalid-input', error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * The checks execute() makes on supplied values, for callers that start the attempt later (the Workspace
+   * validates before it queues the job). Returns the masked records; values are not kept.
+   */
+  checkSupplied(k: ExecutionKey, actor: string, caseIds: string[] | undefined, input: SuppliedInput[] | undefined): Array<Pick<SuppliedValue, 'name' | 'kind' | 'masked' | 'localCaseIds'>> {
+    if (!input?.some((x) => x.value.trim() !== '')) return [];
+    const ready = this.readiness(k, caseIds);
+    // Reviewer and names first: they need no browser configuration.
+    this.workspaces.authorize(actor, 'supply test data values for an execution attempt', { strict: true });
+    try { checkSuppliedNames(input, ready.runnable); } catch (error) { if (error instanceof SuppliedDataError) throw new ExecutionError('invalid-input', error.message); throw error; }
+    const bcfg = this.browserConfig(ready.view.plan.environment);
+    const policy = this.deps.environmentPolicy ?? this.config.project.environmentPolicy;
+    return this.resolveSuppliedFor(actor, input, ready.runnable, bcfg.environmentPolicy, policy, bcfg.ssoEmail ? [bcfg.ssoEmail] : [])
+      .map((x) => ({ name: x.name, kind: x.kind, masked: x.masked, localCaseIds: x.localCaseIds }));
+  }
+
   /** Runs one attempt. Throws ExecutionError('invalid-state') when nothing is runnable. */
   async execute(input: ExecuteInput): Promise<Attempt> {
     const k: ExecutionKey = { storyId: input.storyId, runId: input.runId, executionId: input.executionId };
@@ -167,11 +205,12 @@ export class ExecutionEngine {
     const { plan, planSha256 } = ready.view;
     const project = this.config.project;
     const policy = this.deps.environmentPolicy ?? project.environmentPolicy;
-    const bcfg = (this.deps.browserConfig ?? ((e: string) => loadEnvironmentBrowserConfig(e, browserEnvSources(this.config.repoRoot, process.env, project), this.config.repoRoot, policy, project)))(plan.environment);
+    const bcfg = this.browserConfig(plan.environment);
     const env = bcfg.environmentPolicy;
     if (bcfg.environment !== plan.environment || env.key !== plan.environment) throw new ExecutionError('invalid-state', `Browser configuration is for ${bcfg.environment}, the plan for ${plan.environment}; environments are never switched silently.`);
     const literals = bcfg.ssoEmail ? [bcfg.ssoEmail] : [];
-    const scrub = (s: string) => scrubCredentials(s, literals);
+    const supplied = this.resolveSuppliedFor(input.actor, input.supplied, ready.runnable, env, policy, literals);
+    const scrub = (s: string) => scrubCredentials(maskSupplied(s, supplied), literals);
     const out = (line: string) => this.deps.out?.(scrub(line));
 
     // ---------------------------------------------------------------- attempt record
@@ -208,10 +247,11 @@ export class ExecutionEngine {
         auth: [], bounds: { caseBudgetUsd: caseBudget, runBudgetUsd: runBudget, caseTimeoutMs: bcfg.sessionTimeoutMs, runTimeoutMs, caseToolCalls: bcfg.maxToolCalls },
         usage: { costUsd: 0, sessions: 0, gatewayCalls: 0, elapsedMs: 0, authWaitMs: 0 }, current: null, cases: [], counts: countOutcomes([]), blockers: [], error: null,
         note: 'Browser execution only. No Azure DevOps test run, result, outcome or defect was created or changed.',
+        ...(supplied.length ? { suppliedData: supplied.map((x) => ({ name: x.name, kind: x.kind, masked: x.masked, sha256: x.sha256, localCaseIds: x.localCaseIds, by: input.actor, at: new Date(t0).toISOString() })) } : {}),
       };
       doc.attempts.push(attempt);
       writeJsonAtomic(this.file(k, 'execution-results.json'), ExecutionResults.parse(doc));
-      appendAudit(this.file(k, 'audit.jsonl'), { at: attempt.startedAt, actor: input.actor, action: 'execution-started', workspaceRevision: plan.revision, details: { attemptId: attempt.attemptId, cases: selection, environment: plan.environment, retryOf: attempt.retryOf, planSha256 } });
+      appendAudit(this.file(k, 'audit.jsonl'), { at: attempt.startedAt, actor: input.actor, action: 'execution-started', workspaceRevision: plan.revision, details: { attemptId: attempt.attemptId, cases: selection, environment: plan.environment, retryOf: attempt.retryOf, planSha256, ...(supplied.length ? { suppliedData: supplied.map((x) => ({ name: x.name, kind: x.kind, masked: x.masked, sha256: x.sha256 })) } : {}) } });
     });
     const attemptId = attempt.attemptId;
     const evDir = this.file(k, 'evidence', attemptId);
@@ -381,12 +421,14 @@ export class ExecutionEngine {
 
         const cev = ready.view.evaluation.cases[e.localCaseId];
         const actions: GatewayAction[] = e.actions.map((a) => ({
-          actionId: a.actionId, kind: a.kind, description: a.description, isCleanup: a.isCleanup,
+          actionId: a.actionId, kind: a.kind, description: a.description, isCleanup: a.isCleanup, dataRefs: a.dataRefs,
           approved: cev.actions[a.actionId]?.status === 'Approved', destructiveApproved: a.deniedByDefault && cev.actions[a.actionId]?.status === 'Approved',
         }));
+        const caseSupplied = supplied.filter((x) => x.localCaseIds.includes(e.localCaseId));
         const gatewayEvents: GatewayEvent[] = [];
         const gateway = new ExecutionGateway(c, {
           environment: env, policy, localCaseId: e.localCaseId, actions, maxCalls: bcfg.maxToolCalls, snapshotMaxDepth: 6, literals, timeoutMs: bcfg.timeoutMs + 10_000,
+          supplied: caseSupplied.map((x) => ({ name: x.name, value: x.value })),
         }, {
           saveEvidence: saveEvidence(e.localCaseId),
           onEvent: (ge) => {
@@ -419,14 +461,14 @@ export class ExecutionEngine {
                 application: target.label, applicationUrl: target.url, browser: browserLabel(plan.browserChannel), maxBrowserCalls: bcfg.maxToolCalls, startPage: safeLocation(here?.url ?? null),
               },
               testCase: { localCaseId: wc.localCaseId, revision: wc.revision, title: wc.case.title, preconditions: wc.case.preconditions, steps: wc.case.steps, requirementRefs: requirementRefs(e) },
-              planEntry: sessionEntry(e, approvedIds),
+              planEntry: sessionEntry(e, approvedIds, caseSupplied.map((x) => x.name)),
               applicationKnowledge: applicationKnowledge(project),
             }),
             schema: agentReportJsonSchema(),
             maxToolCalls: bcfg.maxToolCalls,
             tools: EXECUTION_TOOL_NAMES.map((t) => BROWSER_TOOL_PREFIX + t),
             withheldTools: EXECUTION_WITHHELD_NAMES.map((t) => BROWSER_TOOL_PREFIX + t),
-            policyExtra: { mode: 'execution', actionIds: approvedIds, inputActionIds: actions.filter((a) => a.approved && INPUT_KINDS.includes(a.kind)).map((a) => a.actionId) },
+            policyExtra: { mode: 'execution', actionIds: approvedIds, inputActionIds: actions.filter((a) => a.approved && INPUT_KINDS.includes(a.kind)).map((a) => a.actionId), suppliedTokens: caseSupplied.map((x) => suppliedToken(x.name)) },
             snapshotMaxDepth: 6,
             signal: input.signal,
             run: this.deps.run,
@@ -511,11 +553,16 @@ export class ExecutionEngine {
   }
 }
 
+/** How a session uses a supplied value (it never sees the value itself). */
+const SUPPLIED_USAGE = 'An authorized reviewer supplied this value for this attempt. Write the value exactly as given (the <supplied:...> token), for example as the url of browser_navigate or the text of an input, in a call of an action that lists this data in dataRefs. The trusted gateway substitutes the real value; responses show the token instead of the value.';
+
 /** The plan entry as an execution session sees it: approval state per action, no approval bookkeeping. */
-function sessionEntry(e: PlanCaseEntry, approvedIds: string[]) {
+function sessionEntry(e: PlanCaseEntry, approvedIds: string[], suppliedNames: string[] = []) {
   return {
     localCaseId: e.localCaseId, application: e.application, functionalArea: e.functionalArea, preconditions: e.preconditions,
-    requiredData: e.requiredData.map((d) => ({ name: d.name, purpose: d.purpose, source: d.source, value: d.value, confirmedSynthetic: d.confirmation !== null })),
+    requiredData: e.requiredData.map((d) => (suppliedNames.includes(d.name)
+      ? { name: d.name, purpose: d.purpose, source: d.source, value: suppliedToken(d.name), confirmedSynthetic: true, suppliedForThisAttempt: true, usage: SUPPLIED_USAGE }
+      : { name: d.name, purpose: d.purpose, source: d.source, value: d.value, confirmedSynthetic: d.confirmation !== null })),
     actions: e.actions.map((a) => ({
       actionId: a.actionId, ordinal: a.ordinal, sourceStep: a.sourceStep, kind: a.kind, description: a.description, target: a.target, locatorStrategy: a.locatorStrategy,
       dataRefs: a.dataRefs, sideEffects: a.sideEffects, dependsOn: a.dependsOn, isCleanup: a.isCleanup, approved: approvedIds.includes(a.actionId),

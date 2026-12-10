@@ -108,6 +108,14 @@ export const CREDENTIAL_DATA = /\b(password|passcode|passphrase|credentials?|sec
 export const EMPLOYEE_DATA = /\b(employee|staff|colleague|my|user'?s?|reviewer'?s?|account)\s+(personal\s+)?(name|e-?mail|phone|address|date of birth|dob|details|information|profile)\b/i;
 
 /**
+ * Sources a person may confirm as synthetic: supplied or proposed data. Records found in the application
+ * need no confirmation, and ticket values follow SM1_ALLOW_TICKET_VALUES; neither can be confirmed here.
+ */
+export const CONFIRMABLE_SOURCES: readonly string[] = ['to-be-provided', 'synthetic-unconfirmed', 'confirmed-synthetic', 'unknown'];
+/** True for test data that may never be confirmed as synthetic (credentials, actual employee information). */
+export const neverConfirmable = (d: { name: string; purpose: string }): boolean => CREDENTIAL_DATA.test(`${d.name} ${d.purpose}`) || EMPLOYEE_DATA.test(`${d.name} ${d.purpose}`);
+
+/**
  * Data-scope assessment under data policy version 2 (Milestone 4B.2). Devtest and QAstage are
  * owner-confirmed synthetic-data environments, so synthetic patient and clinical records found through
  * the approved application may be inspected for an approved case; Orion and Compass are no longer

@@ -2,7 +2,7 @@
 // example hosts, a fake Playwright MCP browser, the real gateway over local HTTP, scripted fake execution
 // sessions (no Claude subprocess, no subscription usage), no ADO.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -17,7 +17,8 @@ import { ExecutionEngine, type EngineDeps } from '../execution/engine';
 import { ExecutionError, ExecutionPlanService, type ExecutionView } from '../execution/service';
 import { RegistryStore } from '../publish/registry';
 import { readAudit } from '../publish/store';
-import { WorkspaceService } from '../publish/workspace';
+import { WorkspaceError, WorkspaceService } from '../publish/workspace';
+import { maskValue, resolveSupplied, suppliedToken } from '../execution/supplied';
 import { TEST_ENVIRONMENTS } from './fixtures/environments';
 import { act, check, executionDesign, pcase, plannerCases, plannerOutput, readAction } from './fixtures/execution';
 import { outcome, scripted } from './fixtures/fakeClaude';
@@ -464,3 +465,116 @@ describe('execution gateway and guard (execution mode)', () => {
     assert.equal(d('browser_snapshot', { sm1ActionId: 'TC-001-A01', depth: 2 }, 10), 'deny', 'budget');
   });
 });
+
+// ------------------------------------------------------------------ supplied test data values (one attempt; never stored in full)
+
+describe('supplied test data values', () => {
+  const CHART = 'https://devtest.example.com/orion/evidence-engine?reviewId=5549d692-b886-4968-ac37-e444c0d3ef2b';
+  const CHART_ID = '3095351-e1119qa2';
+  const item = (name: string): Json => ({ name, purpose: `${name} of the tester-owned synthetic chart copy`, source: 'to-be-provided', identifiability: 'possible', value: `<${name.toLowerCase()}>` });
+  const casesWithChart = (): Json[] => plannerCases().map((c) => (c.localCaseId !== 'TC-004' ? c : {
+    ...c, requiredData: [item('Chart URL'), item('Chart ID'), item('Other value')],
+    actions: [
+      act({ description: 'Open the chart copy by its review URL', target: { application: 'orion', area: 'Chart', element: 'page' }, dataRefs: ['Chart URL'] }),
+      readAction({ description: 'Inspect the chart page title', target: { application: 'orion', area: 'Chart', element: 'title' } }),
+    ],
+  }));
+  const STATEMENT = 'Created by the tester on synthetic Devtest data.';
+
+  async function confirmedPlan() {
+    const e = await setup(casesWithChart());
+    let v = (await e.svc.confirmData({ ...rev(e.view, e.key), name: 'Chart URL', statement: STATEMENT })).view;
+    v = (await e.svc.confirmData({ ...rev(v, e.key), name: 'Chart ID', statement: STATEMENT })).view;
+    // 'Other value' stays unconfirmed, so TC-004 is still Blocked until it is confirmed too.
+    v = (await e.svc.confirmData({ ...rev(v, e.key), name: 'Other value', statement: STATEMENT })).view;
+    v = await e.svc.approveCase({ ...rev(v, e.key), localCaseId: 'TC-004', expectedEntryHash: v.hashes['TC-004'].entryHash });
+    assert.equal(v.evaluation.cases['TC-004'].status, 'Approved');
+    return { e, v };
+  }
+
+  it('substitutes a supplied value only in the calls of actions that use it, masks it everywhere and stores only a masked form and hash', async () => {
+    const { e, v } = await confirmedPlan();
+    const browser = new ExecBrowser();
+    const { engine, inputs } = engineFor(e, browser, {
+      'TC-004': async (c) => {
+        assert.match((await c.callTool('browser_navigate', { sm1ActionId: 'TC-004-A02', url: suppliedToken('Chart URL') })).text, /TC-004-A02 does not use the test data "Chart URL"/);
+        assert.match((await c.callTool('browser_navigate', { sm1ActionId: 'TC-004-A01', url: suppliedToken('Chart ID') })).text, /does not use the test data "Chart ID"/);
+        assert.match((await c.callTool('browser_navigate', { sm1ActionId: 'TC-004-A01', url: suppliedToken('Unknown') })).text, /"Unknown" has no supplied value/);
+        await c.callTool('browser_navigate', { sm1ActionId: 'TC-004-A01', url: '\\u003csupplied:Chart URL>' });
+        assert.equal(browser.url, CHART, 'the escaped form is substituted too');
+        browser.url = ORION;
+        const nav = await c.callTool('browser_navigate', { sm1ActionId: 'TC-004-A01', url: suppliedToken('Chart URL') });
+        assert.equal(browser.url, CHART, 'the gateway navigated to the supplied value');
+        assert.ok(!nav.text.includes('5549d692') && nav.text.includes(suppliedToken('Chart URL')), `masked in the response: ${nav.text}`);
+        const snap = await c.callTool('browser_snapshot', { sm1ActionId: 'TC-004-A02', target: 'e6' });
+        assert.ok(!snap.text.includes('5549d692'));
+        return report('TC-004', { assertions: [verified('TC-004-V01', evidenceOf(snap))] });
+      },
+    });
+    const planBefore = e.svc.read(e.key);
+    const a = await engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-004'], supplied: [{ name: 'Chart URL', value: CHART }, { name: 'Chart ID', value: CHART_ID }] });
+    assert.equal(a.cases[0].outcome, 'Passed', JSON.stringify(a.cases[0].reasons));
+
+    // The session sees only the token; the guard allows exactly that token as a navigation URL.
+    const prompt = String(inputs[0].prompt);
+    // Prompt data escapes '<' as \\u003c (as for every placeholder); the gateway and the guard accept both forms.
+    assert.ok(prompt.includes('\\u003csupplied:Chart URL>') && prompt.includes('suppliedForThisAttempt'));
+    assert.ok(!prompt.includes('5549d692') && !prompt.includes(CHART_ID));
+    assert.deepEqual(inputs[0].policyExtra.suppliedTokens, [suppliedToken('Chart URL'), suppliedToken('Chart ID')]);
+
+    // Recorded masked with its hash; the plan, its approvals and their hashes are unchanged.
+    assert.deepEqual(a.suppliedData?.map((x) => [x.name, x.kind, x.masked, x.by]), [['Chart URL', 'url', 'https://devtest.example.com/orion/evidence-engine?…', ACTOR], ['Chart ID', 'identifier', '30…a2', ACTOR]]);
+    assert.match(a.suppliedData![0].sha256, /^[0-9a-f]{64}$/);
+    const after = e.svc.read(e.key);
+    assert.equal(after.plan.revision, planBefore.plan.revision);
+    assert.equal(after.planSha256, planBefore.planSha256);
+    const dir = execDir(e, e.key);
+    const files = ['execution-results.json', 'execution-events.jsonl', 'audit.jsonl', 'execution-summary.md', 'evidence-index.json', 'execution-plan.json', 'execution-approvals.json'];
+    const evidence = readdirOf(path.join(dir, 'evidence', a.attemptId)).map((f) => `evidence/${a.attemptId}/${f}`);
+    for (const f of [...files, ...evidence]) {
+      const t = readFileSync(path.join(dir, ...f.split('/')), 'utf8');
+      assert.ok(!t.includes('5549d692') && !t.includes(CHART_ID), `${f} must not contain a supplied value`);
+    }
+    assert.equal(v.plan.cases.find((x) => x.localCaseId === 'TC-004')!.requiredData[0].value, '<chart url>');
+  });
+
+  it('accepts values only from an authorized reviewer, for confirmed items, on the approved routes, and never credentials', async () => {
+    const { e } = await confirmedPlan();
+    const { engine } = engineFor(e, new ExecBrowser(), {});
+    await assert.rejects(engine.execute({ ...e.key, actor: 'someone.else', caseIds: ['TC-004'], supplied: [{ name: 'Chart URL', value: CHART }] }), (x: unknown) => x instanceof WorkspaceError && x.code === 'unauthorized');
+    assert.equal(engine.results(e.key).attempts.length, 0, 'no attempt was started');
+    assert.deepEqual(engine.checkSupplied(e.key, ACTOR, ['TC-004'], [{ name: 'Chart URL', value: CHART }]).map((x) => x.masked), ['https://devtest.example.com/orion/evidence-engine?…']);
+    await assert.rejects(async () => engine.checkSupplied(e.key, ACTOR, ['TC-004'], [{ name: 'Location', value: 'x1' }]), (x: unknown) => x instanceof ExecutionError && /not confirmed-synthetic test data/.test(x.message));
+
+    const runnable = e.svc.read(e.key).plan.cases.filter((x) => x.localCaseId === 'TC-004');
+    const env = TEST_ENVIRONMENTS.devtest;
+    const r = (value: string, name = 'Chart URL') => () => resolveSupplied([{ name, value }], runnable, env, TEST_ENVIRONMENTS, ['qa.account@example.org']);
+    assert.throws(r('https://qastage.example.com/orion/evidence-engine?reviewId=1'), /approved Devtest application route \(found other-environment\)/);
+    assert.throws(r('https://devtest.example.com.evil.example/orion'), /approved Devtest application route/);
+    assert.throws(r('http://devtest.example.com/orion/x'), /must use https/);
+    assert.throws(r('https://devtest.example.com/orion/x?code=abc'), /credential, token, e-mail address or sign-in parameter/);
+    assert.throws(r('eyJabcdefghij.klmnopqrstu.vwxyz123456', 'Chart ID'), /credential, token/);
+    assert.throws(r('qa.account@example.org', 'Chart ID'), /credential, token, e-mail/);
+    assert.throws(r('two words', 'Chart ID'), /spaces/);
+    assert.throws(r('x'.repeat(501), 'Chart ID'), /longer than 500/);
+    assert.throws(() => resolveSupplied([{ name: 'Chart ID', value: 'a1' }, { name: 'Chart ID', value: 'a2' }], runnable, env, TEST_ENVIRONMENTS), /more than once/);
+    for (const msg of [r('https://qastage.example.com/orion/secret-123'), r('two words', 'Chart ID')]) {
+      try { msg(); } catch (x) { assert.ok(!(x as Error).message.includes('secret-123') && !(x as Error).message.includes('two words'), 'errors never repeat the value'); }
+    }
+    assert.deepEqual(resolveSupplied([{ name: 'Chart ID', value: ` ${CHART_ID} ` }, { name: 'Chart URL', value: '' }], runnable, env, TEST_ENVIRONMENTS).map((x) => [x.name, x.value, x.localCaseIds]), [['Chart ID', CHART_ID, ['TC-004']]]);
+    assert.equal(maskValue('identifier', 'abc'), '…');
+  });
+
+  it('guard: a supplied token is allowed only as the whole navigation URL named by the trusted parent', () => {
+    const policy = { expiresAt: new Date(Date.now() + 60_000).toISOString(), logFile: '', allowedTools: EXECUTION_TOOL_NAMES.map((t) => `mcp__playwright__${t}`), allowedHosts: ['devtest.example.com'], maxCalls: 10, snapshotMaxDepth: 6, mode: 'execution' as const, actionIds: ['TC-001-A01'], inputActionIds: [], suppliedTokens: [suppliedToken('Chart URL')] };
+    const d = (input: Json) => decide(policy, 'mcp__playwright__browser_navigate', input, 0).decision;
+    assert.equal(d({ sm1ActionId: 'TC-001-A01', url: suppliedToken('Chart URL') }), 'allow');
+    assert.equal(d({ sm1ActionId: 'TC-001-A01', url: suppliedToken('Other') }), 'deny');
+    assert.equal(d({ sm1ActionId: 'TC-001-A01', url: '\\u003csupplied:Chart URL>' }), 'allow', 'the escaped form from the prompt');
+    assert.equal(d({ sm1ActionId: 'TC-001-A01', url: `https://evil.example/${suppliedToken('Chart URL')}` }), 'deny');
+    assert.equal(d({ sm1ActionId: 'TC-009-A01', url: suppliedToken('Chart URL') }), 'deny', 'still needs an approved action');
+    assert.equal(decide({ ...policy, suppliedTokens: undefined }, 'mcp__playwright__browser_navigate', { sm1ActionId: 'TC-001-A01', url: suppliedToken('Chart URL') }, 0).decision, 'deny', 'no token without the parent policy');
+  });
+});
+
+function readdirOf(dir: string): string[] { return existsSync(dir) ? readdirSync(dir) : []; }

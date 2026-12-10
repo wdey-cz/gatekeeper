@@ -37,6 +37,8 @@ export interface GatewayAction {
   /** Approved Delete actions only (the 4B.1 exceptional authorization). */
   destructiveApproved: boolean;
   isCleanup: boolean;
+  /** Test data names this action uses (plan dataRefs); a supplied value is substituted only for these. */
+  dataRefs?: string[];
 }
 
 /** Tools exposed to execution sessions (each call is still checked by the PreToolUse guard and here). */
@@ -152,7 +154,16 @@ export interface GatewayOptions {
   literals: string[];
   /** Per-call timeout for forwarded operations. */
   timeoutMs: number;
+  /**
+   * Test data values an authorized reviewer supplied for this attempt (already validated by the engine).
+   * The session names them only as <supplied:NAME>; the gateway substitutes the value in the calls of
+   * actions that list NAME in dataRefs and masks the value in every response it returns.
+   */
+  supplied?: Array<{ name: string; value: string }>;
 }
+
+/** <supplied:NAME>, also as written from the JSON-escaped prompt (<supplied:NAME>). */
+const SUPPLIED_TOKEN = /(?:<|\\u003c)supplied:([^<>\\]{1,120})>/g;
 
 export interface GatewayState {
   calls: number;
@@ -200,6 +211,35 @@ export class ExecutionGateway {
     return this.toolCache;
   }
 
+  /**
+   * Replaces <supplied:NAME> tokens in the call arguments with the supplied values. Refused (a reason string)
+   * when NAME has no supplied value or the action does not list NAME in its dataRefs.
+   */
+  private substitute(args: Record<string, unknown>, action: GatewayAction): Record<string, unknown> | string {
+    const supplied = this.opts.supplied ?? [];
+    let problem: string | null = null;
+    const walk = (v: unknown): unknown => {
+      if (typeof v === 'string') return v.replace(SUPPLIED_TOKEN, (m, n: string) => {
+        const x = supplied.find((s) => s.name === n);
+        if (!x) { problem ??= `"${n}" has no supplied value in this attempt`; return m; }
+        if (!(action.dataRefs ?? []).includes(n)) { problem ??= `${action.actionId} does not use the test data "${n}" (dataRefs)`; return m; }
+        return x.value;
+      });
+      if (Array.isArray(v)) return v.map(walk);
+      if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, walk(x)]));
+      return v;
+    };
+    const out = walk(args) as Record<string, unknown>;
+    return problem ?? out;
+  }
+
+  /** Masks supplied values (longest first) in text returned to the session or recorded. */
+  private mask(t: string): string {
+    let s = t;
+    for (const x of [...(this.opts.supplied ?? [])].sort((a, b) => b.value.length - a.value.length)) if (x.value) s = s.split(x.value).join(`<supplied:${x.name}>`);
+    return s;
+  }
+
   private event(e: Omit<GatewayEvent, 'at' | 'seq'>): void { this.hooks.onEvent({ at: this.now().toISOString(), seq: ++this.seq, ...e }); }
 
   private deny(tool: string, actionId: string | null, reason: string, page: string | null = null): McpCallResult {
@@ -224,7 +264,7 @@ export class ExecutionGateway {
 
   /** Handles one tools/call from the execution session. */
   async call(name: string, rawArgs: Record<string, unknown> = {}): Promise<McpCallResult> {
-    const { sm1ActionId, ...args } = rawArgs;
+    const { sm1ActionId, ...rest } = rawArgs;
     const actionId = typeof sm1ActionId === 'string' ? sm1ActionId : null;
     if (!(EXECUTION_TOOL_NAMES as readonly string[]).includes(name)) return this.deny(name, actionId, `${name} is not available in test execution`);
     if (this.state.calls >= this.opts.maxCalls) return this.deny(name, actionId, `the browser call budget of this case (${this.opts.maxCalls}) is used up`);
@@ -233,7 +273,10 @@ export class ExecutionGateway {
     if (!action) return this.deny(name, actionId, `sm1ActionId must name an action of ${this.opts.localCaseId} in the approved plan`);
     if (!action.approved) return this.deny(name, actionId, `${action.actionId} is not approved for execution; a plan amendment or approval is needed`);
     if (action.kind === 'Unknown') return this.deny(name, actionId, `${action.actionId} has unknown side effects and needs a human assessment`);
-    if ('filename' in args) return this.deny(name, actionId, 'writing files is not allowed; the gateway stores evidence');
+    if ('filename' in rawArgs) return this.deny(name, actionId, 'writing files is not allowed; the gateway stores evidence');
+    const substituted = this.substitute(rest, action);
+    if (typeof substituted === 'string') return this.deny(name, actionId, substituted);
+    const args = substituted;
 
     try {
       // Navigation first: it is also how the agent returns to the approved application from elsewhere.
@@ -315,7 +358,7 @@ export class ExecutionGateway {
           return await this.forward(name, args, action, null);
       }
     } catch (error) {
-      const msg = error instanceof McpError ? error.message : (error as Error).message;
+      const msg = this.mask(error instanceof McpError ? error.message : (error as Error).message);
       this.event({ actionId, tool: name, decision: 'error', reason: scrubCredentials(msg, this.opts.literals).slice(0, 300), page: null, title: null, evidenceId: null });
       return text(`Browser operation failed: ${scrubCredentials(msg, this.opts.literals).slice(0, 300)}. If this was a data-changing interaction, do not repeat it; inspect the page state first.`, true);
     }
@@ -404,7 +447,7 @@ export class ExecutionGateway {
       const restored = await this.boundary(loc, name, action.actionId, page);
       return text(restored ? 'Authentication was required and has been restored at the trusted sign-in checkpoint. Take a fresh snapshot, then continue.' : this.boundaryMessage(loc), !restored);
     }
-    const body = scrubCredentials(r.text, this.opts.literals);
+    const body = scrubCredentials(this.mask(r.text), this.opts.literals);
     let evidenceId: string | null = null;
     if (evidence && !r.isError) {
       evidenceId = this.hooks.saveEvidence({ type: evidence, actionId: action.actionId, text: body, note: `${name.replace(/^browser_/, '')} on ${page ?? 'the current page'}` });

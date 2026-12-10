@@ -764,6 +764,14 @@ The Gatekeeper Workspace's **Execute** tab turns approved test case revisions in
   - An approval binds the entry, the test case revision, the environment, Microsoft Edge, the data policy version, the data scope, the actions and their side effects. Any change invalidates it.
   - Approvals can be revoked, and cases excluded or restored. Entries can be edited (as validated JSON) or regenerated.
 - **Data protection.** Superseded by data policy 2 (Milestone 4B.2). Plans created under the 4B.1 rule are Blocked until you choose **Reassess data policy**.
+- **Test data awaiting confirmation.** Supplied or proposed test data (for example a tester-owned URL with source `to-be-provided`) keeps its cases Blocked until a person confirms it is synthetic.
+  - This section lists each such item with its cases. **Confirm as synthetic (N cases)** asks for your statement and confirms the item in every listed case in one plan revision.
+  - Only authorized reviewers (`GATEKEEPER_AUTHORIZED_REVIEWERS`) can confirm data, here or in an entry edit.
+  - Confirming invalidates those cases' approvals and approves nothing.
+  - Credentials, employee information, ticket values and application records are never confirmed.
+  - The planner's own blockers stay until you edit them out of the entry.
+  - The plan still keeps only `<placeholders>`; give the real value when you start the attempt (Milestone 4B.2, below).
+  - See [EXEC_DATA_CONFIRMATION_IMPLEMENTATION.md](docs/gatekeeper/EXEC_DATA_CONFIRMATION_IMPLEMENTATION.md).
 - **Artifacts.** `artifacts/sm1/<story>/<run>/executions/<executionId>/` holds `execution-plan.json`, `execution-approvals.json`, `manifest.json`, `audit.jsonl`, `revisions/` and `planner/`. Earlier revisions and the approval history are kept.
 - **Tests.**
   - [src/gatekeeper/core/__tests__/execution.test.ts](src/gatekeeper/core/__tests__/execution.test.ts)
@@ -786,6 +794,11 @@ Executes the approved cases of an approved execution plan in Microsoft Edge. Res
 - **Start Execution** (Execute tab) is enabled only when the plan is valid, at least one case is approved and Edge is installed.
   - Cases run one at a time, each in a fresh browser-only Claude session behind the SM1 execution gateway. The gateway checks every browser operation against the approved actions.
   - If sign-in is needed, the run pauses. Complete SSO in the Edge window.
+  - **Supplied test data.** When a runnable case has confirmed-synthetic data, an authorized reviewer can enter its value (an https URL on the environment's application, or a plain identifier) for that attempt only (enter it again for a retry).
+    - The value is never stored in the plan.
+    - The attempt, the Results tab and the PDF report show only a masked form; the attempt also records its SHA-256.
+    - The session sees a `<supplied:NAME>` placeholder, which the gateway replaces.
+    - Workspace only; `sm1:execute` does not accept values.
   - The tab shows live progress, sign-in messages, write indicators, assertions, evidence links and outcomes.
   - Runs can be cancelled (no rollback) and retried explicitly. Attempt history is kept.
 - **Amendments.** If the agent needs an action outside the approved plan (an extra write, a different data scope, a destructive operation or an unexpected side effect), the case stays Blocked and an amendment is shown. Accept it (then approve the new action) or decline it.

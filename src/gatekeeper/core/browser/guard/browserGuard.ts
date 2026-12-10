@@ -22,6 +22,12 @@ interface Policy {
   actionIds?: string[];
   /** Execution: approved actions that may type, fill, select or press Enter (TransientInput and approved writes). */
   inputActionIds?: string[];
+  /**
+   * Execution: exact placeholder tokens (<supplied:NAME>) of test data values an authorized reviewer supplied
+   * for this attempt. Only browser_navigate may use one as its whole URL; the gateway substitutes the value
+   * and validates the real URL against the approved application routes before anything is forwarded.
+   */
+  suppliedTokens?: string[];
 }
 
 interface Decision { decision: 'allow' | 'deny'; reason: string }
@@ -71,6 +77,9 @@ function decideExecution(policy: Policy, tool: string, input: Record<string, unk
     }
     case 'browser_take_screenshot':
       return { decision: 'allow', reason: 'screenshot stored by the gateway as evidence' };
+    case 'browser_navigate':
+      if (typeof input.url === 'string' && (policy.suppliedTokens ?? []).includes(input.url.replace(/^\\u003c/, '<'))) return { decision: 'allow', reason: 'supplied test data URL (the gateway substitutes and validates it)' };
+      return null;
     default:
       return null;
   }
