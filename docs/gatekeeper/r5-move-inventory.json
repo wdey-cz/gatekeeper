@@ -1,0 +1,753 @@
+{
+  "milestone": "R.5",
+  "generated": "2026-12-09",
+  "note": "Read-only inventory of the R.5 relocation. Import consumer counts are the in-repository relative-import consumers counted before the move. Every target below is the canonical implementation; src/sm1 keeps only forwarding shims.",
+  "splits": [
+    {
+      "from": "src/sm1/execution/knowledge.ts",
+      "to": [
+        "src/gatekeeper/core/execution/knowledge.ts",
+        "src/projects/sm1/knowledge.ts"
+      ],
+      "reason": "SM1 application knowledge and the patient-context vocabulary moved to the SM1 project layer; the duplicate PATIENT_CONTEXT copy was removed in favour of the trusted policy as single source."
+    },
+    {
+      "from": "src/sm1/browser/config.ts",
+      "to": [
+        "src/gatekeeper/core/browser/config.ts",
+        "src/projects/sm1/browser-check/config.ts"
+      ],
+      "reason": "loadBrowserCheckConfig and Sm1BrowserCheckConfig require the two SM1 applications and the Devtest-only rule."
+    },
+    {
+      "from": "src/sm1/browser/environments.ts",
+      "to": [
+        "src/gatekeeper/core/browser/environments.ts",
+        "src/projects/sm1/policy.ts (already there)"
+      ],
+      "reason": "the generic validators no longer default to SM1 data; the SM1 constants are re-exported only on the legacy path."
+    },
+    {
+      "from": "src/sm1/browser/check.ts",
+      "to": [
+        "src/projects/sm1/browser-check/check.ts",
+        "src/gatekeeper/core/browser/edge.ts",
+        "src/gatekeeper/core/runtime/ids.ts"
+      ],
+      "reason": "edgeVersion and newRunId are generic and were used by the engine, the server and doctor."
+    },
+    {
+      "from": "src/sm1/__tests__/browser.test.ts",
+      "to": [
+        "src/gatekeeper/core/__tests__/browser.test.ts",
+        "src/projects/sm1/browser-check/__tests__/check.test.ts"
+      ],
+      "reason": "the orchestrator tests follow the SM1 implementation they cover."
+    },
+    {
+      "from": "src/sm1/execution/service.ts (ENVIRONMENTS)",
+      "to": [
+        "src/projects/sm1/policy.ts"
+      ],
+      "reason": "the Execute tab environment list is SM1 policy data."
+    }
+  ],
+  "files": [
+    {
+      "from": "src/sm1/__tests__/browser.test.ts",
+      "to": "src/gatekeeper/core/__tests__/browser.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/engine.test.ts",
+      "to": "src/gatekeeper/core/__tests__/engine.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/execution.test.ts",
+      "to": "src/gatekeeper/core/__tests__/execution.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/design.ts",
+      "to": "src/gatekeeper/core/__tests__/fixtures/design.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 8
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/environments.ts",
+      "to": "src/gatekeeper/core/__tests__/fixtures/environments.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 6
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/execution.ts",
+      "to": "src/gatekeeper/core/__tests__/fixtures/execution.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 7
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/fake-claude.mjs",
+      "to": "src/gatekeeper/core/__tests__/fixtures/fake-claude.mjs",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/fakeClaude.ts",
+      "to": "src/gatekeeper/core/__tests__/fixtures/fakeClaude.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 7
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/publishFakes.ts",
+      "to": "src/gatekeeper/core/__tests__/fixtures/publishFakes.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 9
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/synthetic.ts",
+      "to": "src/gatekeeper/core/__tests__/fixtures/synthetic.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 8
+    },
+    {
+      "from": "src/sm1/__tests__/fixtures/target.ts",
+      "to": "src/gatekeeper/core/__tests__/fixtures/target.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 15
+    },
+    {
+      "from": "src/sm1/__tests__/generate.test.ts",
+      "to": "src/gatekeeper/core/__tests__/generate.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/harvest-validate.test.ts",
+      "to": "src/gatekeeper/core/__tests__/harvest-validate.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/input-html.test.ts",
+      "to": "src/gatekeeper/core/__tests__/input-html.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/publish.test.ts",
+      "to": "src/gatekeeper/core/__tests__/publish.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/runtime.test.ts",
+      "to": "src/gatekeeper/core/__tests__/runtime.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/__tests__/storyEnv.test.ts",
+      "to": "src/gatekeeper/core/__tests__/storyEnv.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/ado/harvest.ts",
+      "to": "src/gatekeeper/core/ado/harvest.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/ado/html.ts",
+      "to": "src/gatekeeper/core/ado/html.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/ado/steps.ts",
+      "to": "src/gatekeeper/core/ado/steps.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/analyze.ts",
+      "to": "src/gatekeeper/core/analyze.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 6
+    },
+    {
+      "from": "src/sm1/browser/agent.ts",
+      "to": "src/gatekeeper/core/browser/agent.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 8
+    },
+    {
+      "from": "src/sm1/browser/auth.ts",
+      "to": "src/gatekeeper/core/browser/auth.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/browser/check.ts",
+      "to": "src/projects/sm1/browser-check/check.ts",
+      "classification": "genuine SM1 implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/browser/cli.ts",
+      "to": "src/projects/sm1/browser-check/cli.ts",
+      "classification": "legacy compatibility entry point",
+      "stage": "D",
+      "shimAtOldPath": "forwarding entry wrapper",
+      "importConsumersBefore": 2
+    },
+    {
+      "from": "src/sm1/browser/config.ts",
+      "to": "src/gatekeeper/core/browser/config.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 19
+    },
+    {
+      "from": "src/sm1/browser/environments.ts",
+      "to": "src/gatekeeper/core/browser/environments.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 7
+    },
+    {
+      "from": "src/sm1/browser/gateway.ts",
+      "to": "src/gatekeeper/core/browser/gateway.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/browser/guard/browserGuard.ts",
+      "to": "src/gatekeeper/core/browser/guard/browserGuard.ts",
+      "classification": "security-sensitive executable or guard",
+      "stage": "D",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 4
+    },
+    {
+      "from": "src/sm1/browser/mcpClient.ts",
+      "to": "src/gatekeeper/core/browser/mcpClient.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 8
+    },
+    {
+      "from": "src/sm1/browser/mcpServer.ts",
+      "to": "src/gatekeeper/core/browser/mcpServer.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 7
+    },
+    {
+      "from": "src/sm1/browser/observe.ts",
+      "to": "src/gatekeeper/core/browser/observe.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 6
+    },
+    {
+      "from": "src/sm1/browser/prompts.ts",
+      "to": "src/projects/sm1/browser-check/prompts.ts",
+      "classification": "genuine SM1 implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 1
+    },
+    {
+      "from": "src/sm1/browser/report.ts",
+      "to": "src/projects/sm1/browser-check/report.ts",
+      "classification": "genuine SM1 implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 1
+    },
+    {
+      "from": "src/sm1/cli.ts",
+      "to": "src/gatekeeper/core/cli.ts",
+      "classification": "legacy compatibility entry point",
+      "stage": "B",
+      "shimAtOldPath": "forwarding entry wrapper",
+      "importConsumersBefore": 2
+    },
+    {
+      "from": "src/sm1/config.ts",
+      "to": "src/gatekeeper/core/config.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 36
+    },
+    {
+      "from": "src/sm1/execution/cli.ts",
+      "to": "src/gatekeeper/core/execution/cli.ts",
+      "classification": "legacy compatibility entry point",
+      "stage": "D",
+      "shimAtOldPath": "forwarding entry wrapper",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/execution/derive.ts",
+      "to": "src/gatekeeper/core/execution/derive.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/execution/engine.ts",
+      "to": "src/gatekeeper/core/execution/engine.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 7
+    },
+    {
+      "from": "src/sm1/execution/knowledge.ts",
+      "to": "src/gatekeeper/core/execution/knowledge.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 4
+    },
+    {
+      "from": "src/sm1/execution/prompt.ts",
+      "to": "src/gatekeeper/core/execution/prompt.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/execution/results.ts",
+      "to": "src/gatekeeper/core/execution/results.ts",
+      "classification": "shared runtime contract",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 8
+    },
+    {
+      "from": "src/sm1/execution/schema.ts",
+      "to": "src/gatekeeper/core/execution/schema.ts",
+      "classification": "shared runtime contract",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 15
+    },
+    {
+      "from": "src/sm1/execution/service.ts",
+      "to": "src/gatekeeper/core/execution/service.ts",
+      "classification": "generic framework implementation",
+      "stage": "D",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 10
+    },
+    {
+      "from": "src/sm1/generate/coverage.ts",
+      "to": "src/gatekeeper/core/generate/coverage.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 4
+    },
+    {
+      "from": "src/sm1/generate/sourcePack.ts",
+      "to": "src/gatekeeper/core/generate/sourcePack.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 8
+    },
+    {
+      "from": "src/sm1/input.ts",
+      "to": "src/gatekeeper/core/input.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 9
+    },
+    {
+      "from": "src/sm1/output/artifacts.ts",
+      "to": "src/gatekeeper/core/output/artifacts.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/output/render.ts",
+      "to": "src/gatekeeper/core/output/render.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 4
+    },
+    {
+      "from": "src/sm1/output/renderCases.ts",
+      "to": "src/gatekeeper/core/output/renderCases.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 2
+    },
+    {
+      "from": "src/sm1/pipeline.ts",
+      "to": "src/gatekeeper/core/pipeline.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/prompt.ts",
+      "to": "src/gatekeeper/core/prompt.ts",
+      "classification": "generic framework implementation",
+      "stage": "B",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 9
+    },
+    {
+      "from": "src/sm1/publish/adoFormat.ts",
+      "to": "src/gatekeeper/core/publish/adoFormat.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 9
+    },
+    {
+      "from": "src/sm1/publish/cli.ts",
+      "to": "src/gatekeeper/core/publish/cli.ts",
+      "classification": "legacy compatibility entry point",
+      "stage": "C",
+      "shimAtOldPath": "forwarding entry wrapper",
+      "importConsumersBefore": 6
+    },
+    {
+      "from": "src/sm1/publish/conventions.ts",
+      "to": "src/gatekeeper/core/publish/conventions.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 2
+    },
+    {
+      "from": "src/sm1/publish/destination.ts",
+      "to": "src/gatekeeper/core/publish/destination.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 1
+    },
+    {
+      "from": "src/sm1/publish/execute.ts",
+      "to": "src/gatekeeper/core/publish/execute.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/publish/guard/mcpWriteGuard.mjs",
+      "to": "src/gatekeeper/core/publish/guard/mcpWriteGuard.mjs",
+      "classification": "security-sensitive executable or guard",
+      "stage": "C",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/publish/identity.ts",
+      "to": "src/gatekeeper/core/publish/identity.ts",
+      "classification": "shared runtime contract",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/publish/mcpWriter.ts",
+      "to": "src/gatekeeper/core/publish/mcpWriter.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/publish/plan.ts",
+      "to": "src/gatekeeper/core/publish/plan.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 9
+    },
+    {
+      "from": "src/sm1/publish/registry.ts",
+      "to": "src/gatekeeper/core/publish/registry.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 15
+    },
+    {
+      "from": "src/sm1/publish/runs.ts",
+      "to": "src/gatekeeper/core/publish/runs.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 10
+    },
+    {
+      "from": "src/sm1/publish/store.ts",
+      "to": "src/gatekeeper/core/publish/store.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 23
+    },
+    {
+      "from": "src/sm1/publish/workspace.ts",
+      "to": "src/gatekeeper/core/publish/workspace.ts",
+      "classification": "generic framework implementation",
+      "stage": "C",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 18
+    },
+    {
+      "from": "src/sm1/runtime/childEnv.ts",
+      "to": "src/gatekeeper/core/runtime/childEnv.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 7
+    },
+    {
+      "from": "src/sm1/runtime/claude.ts",
+      "to": "src/gatekeeper/core/runtime/claude.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 20
+    },
+    {
+      "from": "src/sm1/runtime/executable.ts",
+      "to": "src/gatekeeper/core/runtime/executable.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 10
+    },
+    {
+      "from": "src/sm1/runtime/process.ts",
+      "to": "src/gatekeeper/core/runtime/process.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/runtime/session.ts",
+      "to": "src/gatekeeper/core/runtime/session.ts",
+      "classification": "shared runtime contract",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/runtime/spill.ts",
+      "to": "src/gatekeeper/core/runtime/spill.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/runtime/stream.ts",
+      "to": "src/gatekeeper/core/runtime/stream.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 4
+    },
+    {
+      "from": "src/sm1/schemas/analysis.ts",
+      "to": "src/gatekeeper/core/schemas/analysis.ts",
+      "classification": "shared runtime contract",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 16
+    },
+    {
+      "from": "src/sm1/schemas/dossier.ts",
+      "to": "src/gatekeeper/core/schemas/dossier.ts",
+      "classification": "shared runtime contract",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 15
+    },
+    {
+      "from": "src/sm1/schemas/review.ts",
+      "to": "src/gatekeeper/core/schemas/review.ts",
+      "classification": "shared runtime contract",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 6
+    },
+    {
+      "from": "src/sm1/schemas/testDesign.ts",
+      "to": "src/gatekeeper/core/schemas/testDesign.ts",
+      "classification": "shared runtime contract",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 13
+    },
+    {
+      "from": "src/sm1/server/__tests__/e2eFixtureServer.ts",
+      "to": "src/gatekeeper/core/server/__tests__/e2eFixtureServer.ts",
+      "classification": "test fixture",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/server/__tests__/server.test.ts",
+      "to": "src/gatekeeper/core/server/__tests__/server.test.ts",
+      "classification": "automated test",
+      "stage": "F1",
+      "shimAtOldPath": "none (executable moved outright)",
+      "importConsumersBefore": 0
+    },
+    {
+      "from": "src/sm1/server/app.ts",
+      "to": "src/gatekeeper/core/server/app.ts",
+      "classification": "generic framework implementation",
+      "stage": "E",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/server/jobs.ts",
+      "to": "src/gatekeeper/core/server/jobs.ts",
+      "classification": "generic framework implementation",
+      "stage": "E",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/server/main.ts",
+      "to": "src/gatekeeper/core/server/main.ts",
+      "classification": "legacy compatibility entry point",
+      "stage": "E",
+      "shimAtOldPath": "forwarding entry wrapper",
+      "importConsumersBefore": 5
+    },
+    {
+      "from": "src/sm1/server/security.ts",
+      "to": "src/gatekeeper/core/server/security.ts",
+      "classification": "generic framework implementation",
+      "stage": "E",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 2
+    },
+    {
+      "from": "src/sm1/server/views.ts",
+      "to": "src/gatekeeper/core/server/views.ts",
+      "classification": "generic framework implementation",
+      "stage": "E",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 1
+    },
+    {
+      "from": "src/sm1/validation/analysis.ts",
+      "to": "src/gatekeeper/core/validation/analysis.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 6
+    },
+    {
+      "from": "src/sm1/validation/refs.ts",
+      "to": "src/gatekeeper/core/validation/refs.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 8
+    },
+    {
+      "from": "src/sm1/validation/review.ts",
+      "to": "src/gatekeeper/core/validation/review.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 3
+    },
+    {
+      "from": "src/sm1/validation/testDesign.ts",
+      "to": "src/gatekeeper/core/validation/testDesign.ts",
+      "classification": "generic framework implementation",
+      "stage": "A",
+      "shimAtOldPath": "re-export shim",
+      "importConsumersBefore": 7
+    }
+  ]
+}

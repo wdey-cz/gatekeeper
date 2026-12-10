@@ -1,0 +1,151 @@
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel } from '../../env';
+import { createApp } from './app';
+import { createSecrets } from './security';
+import { PRODUCT_NAME, SOURCE_REPO_ROOT } from '../../identity';
+
+/**
+ * Starts the Gatekeeper Workspace (formerly SM1 QA Workspace): one local Express process that serves the
+ * API and the built React UI.
+ *   gatekeeper workspace / npm run sm1:ui    production build (rebuilt only when ui/ sources changed), strict CSP
+ *   npm run sm1:ui:dev                       Vite middleware with hot reload (development only)
+ * Binds to 127.0.0.1 only. Stop with Ctrl+C. Importing this module starts nothing.
+ */
+
+const HOST = '127.0.0.1';
+/** Port used when SM1_UI_PORT is not set. */
+export const DEFAULT_UI_PORT = 5174;
+/**
+ * The repository this file belongs to, resolved from the installation root rather than from this file's
+ * own depth. Milestone R.5: using SOURCE_REPO_ROOT removes a marker that broke when the module moved.
+ */
+export const WORKSPACE_REPO_ROOT = SOURCE_REPO_ROOT;
+
+function newestMtime(dir: string): number {
+  let newest = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'e2e') continue;
+    const p = path.join(dir, entry.name);
+    newest = Math.max(newest, entry.isDirectory() ? newestMtime(p) : statSync(p).mtimeMs);
+  }
+  return newest;
+}
+
+async function buildUiIfStale(uiRoot: string, distDir: string): Promise<void> {
+  const index = path.join(distDir, 'index.html');
+  if (existsSync(index) && statSync(index).mtimeMs >= newestMtime(uiRoot)) return;
+  console.log('Building the UI (ui/ changed since the last build)...');
+  const vite = await import('vite');
+  await vite.build({ configFile: path.join(uiRoot, 'vite.config.mts'), root: uiRoot, logLevel: 'warn' });
+}
+
+export function parsePort(raw: string | undefined, name = 'SM1_UI_PORT'): number {
+  if (raw === undefined || raw === '') return DEFAULT_UI_PORT;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) throw new Error(`${name} must be an integer between 1024 and 65535 (got "${raw}").`);
+  return n;
+}
+
+/**
+ * The Workspace port from GATEKEEPER_UI_PORT or its legacy alias SM1_UI_PORT (Milestone R.2): process
+ * environment first, then the repository .env. Conflicting aliases throw ConfigurationConflictError.
+ * Used by startWorkspace and gatekeeper doctor, so both report the same port.
+ */
+export function resolveUiPort(repoRoot: string, env: NodeJS.ProcessEnv = process.env): number {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  return parsePort(view.SM1_UI_PORT, settingLabel(view, 'SM1_UI_PORT'));
+}
+
+function listen(server: http.Server, port: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: NodeJS.ErrnoException) => { server.off('listening', onListening); reject(error); };
+    const onListening = () => { server.off('error', onError); resolve((server.address() as AddressInfo).port); };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, HOST);
+  });
+}
+
+export interface WorkspaceOptions {
+  /** Defaults to this file's repository. */
+  repoRoot?: string;
+  dev?: boolean;
+  /** Milestone R.4: the selected project (default: the registry's default project, SM1). */
+  project?: import('../../projects/context').ProjectContext;
+}
+
+/**
+ * Starts the server and installs the Ctrl+C handling. The returned promise settles only if starting
+ * fails; a running server ends the process through its shutdown handler, exactly as npm run sm1:ui does.
+ */
+export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never> {
+  const repoRoot = opts.repoRoot ?? WORKSPACE_REPO_ROOT;
+  const uiRoot = path.join(repoRoot, 'ui');
+  const distDir = path.join(uiRoot, 'dist');
+  const dev = Boolean(opts.dev);
+  // Environment first, then .env (only the port setting is used here).
+  const firstPort = resolveUiPort(repoRoot);
+  const secrets = createSecrets();
+  let port = firstPort;
+  const allowedHosts = () => [`${HOST}:${port}`, `localhost:${port}`];
+
+  if (!dev) await buildUiIfStale(uiRoot, distDir);
+  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}) });
+  const server = http.createServer(app);
+
+  if (dev) {
+    const vite = await import('vite');
+    const devServer = await vite.createServer({
+      configFile: path.join(uiRoot, 'vite.config.mts'), root: uiRoot, appType: 'spa',
+      server: { middlewareMode: true, hmr: { server } },
+    });
+    app.use(devServer.middlewares);
+    server.on('close', () => { void devServer.close(); });
+  }
+
+  for (let attempt = 0; ; attempt += 1) {
+    try { port = await listen(server, firstPort + attempt); break; } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EADDRINUSE' && attempt < 10 && firstPort + attempt < 65535) { console.warn(`Port ${firstPort + attempt} is in use; trying ${firstPort + attempt + 1}.`); continue; }
+      if (code === 'EADDRINUSE') throw new Error(`Ports ${firstPort}-${firstPort + attempt} are all in use. Set SM1_UI_PORT to a free port.`);
+      throw error;
+    }
+  }
+
+  console.log('');
+  console.log(`${PRODUCT_NAME} Workspace${dev ? ' (development mode)' : ''} is running on http://${HOST}:${port}/  (project ${config.project.displayName})`);
+  console.log('Open this one-time sign-in link in your browser (it sets a local session cookie; do not share it):');
+  console.log(`  http://${HOST}:${port}/auth?token=${secrets.token}`);
+  console.log('Press Ctrl+C to stop. Running Claude jobs are cancelled; a running publication stops before its next write phase.');
+
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) { console.log('Forced exit.'); process.exit(130); }
+    stopping = true;
+    console.log('\nStopping (press Ctrl+C again to force)...');
+    for (const job of jobs.list(config.project.id)) if (job.state === 'queued' || job.state === 'running') jobs.cancel(job.jobId, config.project.id);
+    const idle = await jobs.idle(120_000);
+    if (!idle) console.warn('Jobs did not stop within 2 minutes; exiting anyway. Check the publication results and registry before retrying.');
+    server.close(() => process.exit(0));
+    server.closeAllConnections();
+  };
+  process.on('SIGINT', () => { void shutdown(); });
+  process.on('SIGTERM', () => { void shutdown(); });
+  return new Promise<never>(() => { /* runs until shutdown() exits the process */ });
+}
+
+/**
+ * Direct execution. Milestone R.5: the legacy entry point src/sm1/server/main.ts forwards here, so
+ * `npm run sm1:ui` behaves exactly as before. Importing this module runs nothing.
+ */
+export function main(): void {
+  startWorkspace({ dev: process.argv.includes('--dev') }).catch((error: unknown) => {
+    console.error(`${PRODUCT_NAME} Workspace failed to start: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  });
+}
+
+if (require.main === module) main();

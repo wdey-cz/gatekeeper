@@ -1,0 +1,556 @@
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { GatekeeperConfig } from '../config';
+import { runBrowserSession, type BrowserSessionResult } from '../browser/agent';
+import { waitForApplication, type AuthObservation } from '../browser/auth';
+import { edgeVersion as installedEdgeVersion } from '../browser/edge';
+import { newRunId } from '../runtime/ids';
+import { browserEnvSources, loadEnvironmentBrowserConfig, type AppTarget, type BrowserCheckConfig } from '../browser/config';
+import { locateUrl, type EnvironmentPolicy } from '../browser/environments';
+import { applicationKnowledge, browserLabel, browserName } from '../../projects/context';
+import { EXECUTION_TOOL_NAMES, EXECUTION_WITHHELD_NAMES, ExecutionGateway, scrubCredentials, serveGateway, type EvidenceInput, type GatewayAction, type GatewayEvent } from '../browser/gateway';
+import { McpHttpClient } from '../browser/mcpClient';
+import { lockProfile, startBrowserServer, type BrowserServerOptions, type RunningBrowserServer } from '../browser/mcpServer';
+import { parseTabs, safeLocation } from '../browser/observe';
+import { appendAudit, fileSha256, readJsonIfExists, within, withLock, writeJsonAtomic } from '../publish/store';
+import type { WorkspaceService } from '../publish/workspace';
+import { BROWSER_TOOL_PREFIX, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
+import { executionPrompt, executionSystemPrompt } from './prompt';
+import {
+  AgentReport, agentReportJsonSchema, ATTEMPT_ID, countOutcomes, deriveOutcome, EvidenceIndex, ExecutionResults, OUTCOMES,
+  type Attempt, type CaseResult, type EvidenceItem, type FailureObservation, type Outcome,
+} from './results';
+import { EXECUTION_PLAN_SCHEMA_VERSION, type PlanCaseEntry } from './schema';
+import { ExecutionError, type ExecutionKey, type ExecutionPlanService, type ExecutionView } from './service';
+import { policyCurrent, type CaseEvaluation } from './derive';
+
+/**
+ * Milestone 4B.2 execution engine. Runs the approved cases of one execution plan, sequentially, each in
+ * a fresh browser-only Claude session behind the trusted execution gateway, with one Playwright MCP
+ * server (Microsoft Edge, the environment's dedicated profile) per run. Outcomes are derived here from
+ * the session report and the evidence the gateway stored. Nothing is written to Azure DevOps.
+ *
+ * Files, under executions/<executionId>/ next to the plan:
+ *   execution-results.json   all attempts (atomic, rewritten after every case; earlier attempts kept)
+ *   evidence-index.json      every evidence item (written before any result cites it)
+ *   evidence/<attempt>/      sanitized evidence files
+ *   execution-events.jsonl   gateway and engine events (no page content)
+ *   execution-summary.md     human summary of the latest attempt
+ *   logs/<attempt>/<case>/   guard policy and guard log of each session
+ * Playwright browser artifacts: artifacts/playwright/<env>/<playwrightRunId>/ (screenshots, manifest).
+ */
+
+export interface EngineDeps {
+  now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
+  out?: (line: string) => void;
+  edgeVersion?: () => string | null;
+  browserConfig?: (environment: string) => BrowserCheckConfig;
+  /** Environment records (tests: example hosts); defaults to the owner-confirmed record. */
+  environmentPolicy?: EnvironmentPolicy;
+  startServer?: (opts: BrowserServerOptions) => Promise<RunningBrowserServer>;
+  client?: (url: string) => McpHttpClient;
+  lockProfile?: (profileDir: string) => () => void;
+  runSession?: typeof runBrowserSession;
+  /** Claude runner override (tests: fake sessions). */
+  run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
+}
+
+export interface ExecuteInput extends ExecutionKey {
+  actor: string;
+  caseIds?: string[];
+  /** Explicit retry of cases from an earlier attempt (never automatic). */
+  retryOf?: string;
+  signal?: AbortSignal;
+  /** Progress callback (the latest attempt state). */
+  onUpdate?: (a: Attempt) => void;
+}
+
+export interface Readiness {
+  view: ExecutionView;
+  selected: PlanCaseEntry[];
+  runnable: PlanCaseEntry[];
+  skipped: Array<{ localCaseId: string; outcome: Outcome; reason: string }>;
+  blockers: string[];
+}
+
+const pad3 = (n: number) => String(n).padStart(3, '0');
+const pad4 = (n: number) => String(n).padStart(4, '0');
+const INPUT_KINDS = ['TransientInput', 'Create', 'Update', 'StateChange', 'Delete'];
+
+export class ExecutionEngine {
+  private readonly now: () => Date;
+  private readonly sleep: (ms: number) => Promise<void>;
+  constructor(private readonly config: GatekeeperConfig, private readonly plans: ExecutionPlanService, private readonly workspaces: WorkspaceService, private readonly deps: EngineDeps = {}) {
+    this.now = deps.now ?? (() => new Date());
+    this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  }
+
+  private file(k: ExecutionKey, ...parts: string[]): string { return within(this.plans.dir(k), ...parts); }
+
+  results(k: ExecutionKey): ExecutionResults {
+    const raw = readJsonIfExists(this.file(k, 'execution-results.json'));
+    return raw ? ExecutionResults.parse(raw) : { schemaVersion: EXECUTION_PLAN_SCHEMA_VERSION, executionId: k.executionId, storyId: k.storyId, generationRunId: k.runId, attempts: [] };
+  }
+
+  evidenceIndex(k: ExecutionKey): EvidenceIndex {
+    const raw = readJsonIfExists(this.file(k, 'evidence-index.json'));
+    return raw ? EvidenceIndex.parse(raw) : { schemaVersion: EXECUTION_PLAN_SCHEMA_VERSION, executionId: k.executionId, items: [] };
+  }
+
+  /** One evidence file, by its indexed ID only (path containment and hash checked). */
+  evidence(k: ExecutionKey, evidenceId: string): { item: EvidenceItem; file: string } {
+    const item = this.evidenceIndex(k).items.find((x) => x.evidenceId === evidenceId);
+    if (!item) throw new ExecutionError('not-found', `Evidence ${evidenceId} does not exist.`);
+    const file = this.file(k, ...item.path.split('/'));
+    if (!existsSync(file) || fileSha256(file) !== item.sha256) throw new ExecutionError('invalid-state', `Evidence ${evidenceId} is missing or was modified.`);
+    return { item, file };
+  }
+
+  /**
+   * Execution readiness: the plan must be under the current data policy, and each selected case approved
+   * (entry, test case revision, environment, browser, data scope, actions and side effects all matching),
+   * with every write, cleanup and destructive action explicitly approved by a still-authorized reviewer.
+   */
+  readiness(k: ExecutionKey, caseIds?: string[]): Readiness {
+    const view = this.plans.read(k);
+    const { plan, evaluation, approvals } = view;
+    const blockers: string[] = [];
+    const project = this.config.project;
+    if (plan.project !== undefined && plan.project !== project.id) blockers.push(`The plan belongs to project ${plan.project}, not ${project.id}.`);
+    if (!policyCurrent(plan, project.policy)) blockers.push('The plan was assessed under an earlier data policy; reassess its data policy and approve the cases again.');
+    if (plan.browserChannel !== project.browserChannel) blockers.push(`The plan is not bound to ${browserName(project.browserChannel)}.`);
+    const known = new Set(plan.cases.map((e) => e.localCaseId));
+    const unknown = (caseIds ?? []).filter((id) => !known.has(id));
+    if (unknown.length) throw new ExecutionError('invalid-input', `Not in execution plan ${plan.executionId}: ${unknown.join(', ')}.`);
+    const selected = caseIds?.length ? plan.cases.filter((e) => caseIds.includes(e.localCaseId)) : plan.cases;
+    const reviewers = (this.config.publish?.authorizedReviewers ?? []).map((r) => r.toLowerCase());
+    const skipped: Readiness['skipped'] = [];
+    const runnable: PlanCaseEntry[] = [];
+    for (const e of selected) {
+      const cev: CaseEvaluation = evaluation.cases[e.localCaseId];
+      if (e.excluded) { skipped.push({ localCaseId: e.localCaseId, outcome: 'NotExecuted', reason: `Excluded from the plan: ${e.excluded.reason}` }); continue; }
+      if (e.feasibility === 'NotAutomatable') { skipped.push({ localCaseId: e.localCaseId, outcome: 'NotAutomatable', reason: `Planned as not automatable: ${e.feasibilityExplanation}` }); continue; }
+      if (blockers.length) { skipped.push({ localCaseId: e.localCaseId, outcome: 'NotExecuted', reason: blockers[0] }); continue; }
+      if (cev.status !== 'Approved') { skipped.push({ localCaseId: e.localCaseId, outcome: 'NotExecuted', reason: `Not approved for execution (${cev.status}${cev.reasons.length ? `: ${cev.reasons.join(' ')}` : ''}).` }); continue; }
+      const explicit = e.actions.filter((a) => a.requiresExplicitApproval);
+      const notApproved = explicit.filter((a) => cev.actions[a.actionId]?.status !== 'Approved');
+      if (notApproved.length) { skipped.push({ localCaseId: e.localCaseId, outcome: 'NotExecuted', reason: `Actions without their own approval: ${notApproved.map((a) => a.actionId).join(', ')}.` }); continue; }
+      if (explicit.length) {
+        const approvers = explicit.map((a) => approvals.records.find((r) => r.approvalId === cev.actions[a.actionId].approvalId)?.by ?? '');
+        const unauthorized = approvers.filter((by) => !reviewers.includes(by.toLowerCase()));
+        if (!reviewers.length || unauthorized.length) { skipped.push({ localCaseId: e.localCaseId, outcome: 'NotExecuted', reason: `Write actions must be approved by a current authorized reviewer (SM1_AUTHORIZED_REVIEWERS); not authorized now: ${[...new Set(unauthorized)].join(', ') || '(no reviewers configured)'}.` }); continue; }
+      }
+      runnable.push(e);
+    }
+    return { view, selected, runnable, skipped, blockers };
+  }
+
+  /** Runs one attempt. Throws ExecutionError('invalid-state') when nothing is runnable. */
+  async execute(input: ExecuteInput): Promise<Attempt> {
+    const k: ExecutionKey = { storyId: input.storyId, runId: input.runId, executionId: input.executionId };
+    if (input.retryOf && !ATTEMPT_ID.test(input.retryOf)) throw new ExecutionError('invalid-input', `Invalid attempt ID ${input.retryOf}.`);
+    let caseIds = input.caseIds;
+    if (input.retryOf) {
+      const prev = this.results(k).attempts.find((a) => a.attemptId === input.retryOf);
+      if (!prev) throw new ExecutionError('not-found', `Attempt ${input.retryOf} does not exist.`);
+      const retryable = prev.cases.filter((c) => c.outcome !== 'Passed' && (!caseIds?.length || caseIds.includes(c.localCaseId)));
+      const uncertain = retryable.filter((c) => Object.values(c.writes).includes('uncertain'));
+      if (uncertain.length) throw new ExecutionError('blocked', `Not retried automatically: ${uncertain.map((c) => c.localCaseId).join(', ')} had a data-changing interaction with an uncertain result. Reconcile the application state, then select the cases explicitly.`);
+      caseIds = retryable.map((c) => c.localCaseId);
+      if (!caseIds.length) throw new ExecutionError('invalid-state', `Attempt ${input.retryOf} has no case to retry.`);
+    }
+    const ready = this.readiness(k, caseIds);
+    if (ready.blockers.length) throw new ExecutionError('invalid-state', ready.blockers.join(' '));
+    if (!ready.runnable.length) throw new ExecutionError('invalid-state', `No approved case is ready to execute: ${ready.skipped.map((s) => `${s.localCaseId}: ${s.reason}`).join(' | ') || 'none selected'}`);
+    const { plan, planSha256 } = ready.view;
+    const project = this.config.project;
+    const policy = this.deps.environmentPolicy ?? project.environmentPolicy;
+    const bcfg = (this.deps.browserConfig ?? ((e: string) => loadEnvironmentBrowserConfig(e, browserEnvSources(this.config.repoRoot, process.env, project), this.config.repoRoot, policy, project)))(plan.environment);
+    const env = bcfg.environmentPolicy;
+    if (bcfg.environment !== plan.environment || env.key !== plan.environment) throw new ExecutionError('invalid-state', `Browser configuration is for ${bcfg.environment}, the plan for ${plan.environment}; environments are never switched silently.`);
+    const literals = bcfg.ssoEmail ? [bcfg.ssoEmail] : [];
+    const scrub = (s: string) => scrubCredentials(s, literals);
+    const out = (line: string) => this.deps.out?.(scrub(line));
+
+    // ---------------------------------------------------------------- attempt record
+    const t0 = this.now().getTime();
+    const playwrightRunId = newRunId(this.now());
+    const pwDir = path.join(bcfg.artifactRoot, plan.environment, playwrightRunId);
+    const run = this.workspaces.loadRun(k.storyId, k.runId);
+    const ws = this.workspaces.require(k.storyId, k.runId);
+    const configurationIds = (e: PlanCaseEntry) => [...new Set(run.dossier.existingCoverage.filter((c) => e.ado.testCaseIds.includes(c.testCaseId)).flatMap((c) => c.suites.flatMap((s) => (s as { configurationIds?: number[] }).configurationIds ?? [])))];
+    const requirementRefs = (e: PlanCaseEntry) => {
+      const c = ws.cases.find((x) => x.localCaseId === e.localCaseId)?.case as { requirementIds?: string[]; scenarioIds?: string[] } | undefined;
+      return [...(c?.requirementIds ?? []), ...(c?.scenarioIds ?? [])];
+    };
+    const caseBudget = bcfg.budgetUsd;
+    const runBudget = Math.max(caseBudget, this.config.maxBudgetUsd);
+    const runTimeoutMs = Math.max(bcfg.sessionTimeoutMs, this.config.timeoutMs);
+
+    let attempt!: Attempt;
+    await withLock(this.plans.dir(k), () => {
+      const doc = this.results(k);
+      // An attempt left "running" by an interrupted process is closed (the profile lock below guards live runs).
+      for (const a of doc.attempts) if (a.status === 'running') Object.assign(a, { status: 'failed', endedAt: this.now().toISOString(), error: 'interrupted (the process ended before the attempt finished)', current: null });
+      const selection = ready.selected.map((e) => e.localCaseId);
+      attempt = {
+        attemptId: `X${pad3(doc.attempts.length + 1)}`, retryOf: input.retryOf ?? null, status: 'running', startedAt: new Date(t0).toISOString(), endedAt: null, startedBy: input.actor,
+        planRevision: plan.revision, planSha256, environment: plan.environment, environmentLiveValidated: env.liveValidated,
+        browser: { channel: plan.browserChannel, version: null }, playwrightMcpVersion: bcfg.mcpVersion, selection,
+        relationships: {
+          storyId: k.storyId, generationRunId: k.runId, executionId: k.executionId, planRevision: plan.revision, playwrightRunId,
+          playwrightArtifactDir: path.relative(this.config.repoRoot, pwDir).split(path.sep).join('/'), localCaseIds: selection,
+          adoTestCaseIds: [...new Set(ready.selected.flatMap((e) => e.ado.testCaseIds))], testPointIds: [...new Set(ready.selected.flatMap((e) => e.ado.testPointIds))],
+          configurationIds: [...new Set(ready.selected.flatMap(configurationIds))],
+        },
+        auth: [], bounds: { caseBudgetUsd: caseBudget, runBudgetUsd: runBudget, caseTimeoutMs: bcfg.sessionTimeoutMs, runTimeoutMs, caseToolCalls: bcfg.maxToolCalls },
+        usage: { costUsd: 0, sessions: 0, gatewayCalls: 0, elapsedMs: 0, authWaitMs: 0 }, current: null, cases: [], counts: countOutcomes([]), blockers: [], error: null,
+        note: 'Browser execution only. No Azure DevOps test run, result, outcome or defect was created or changed.',
+      };
+      doc.attempts.push(attempt);
+      writeJsonAtomic(this.file(k, 'execution-results.json'), ExecutionResults.parse(doc));
+      appendAudit(this.file(k, 'audit.jsonl'), { at: attempt.startedAt, actor: input.actor, action: 'execution-started', workspaceRevision: plan.revision, details: { attemptId: attempt.attemptId, cases: selection, environment: plan.environment, retryOf: attempt.retryOf, planSha256 } });
+    });
+    const attemptId = attempt.attemptId;
+    const evDir = this.file(k, 'evidence', attemptId);
+    const logDir = this.file(k, 'logs', attemptId);
+    mkdirSync(evDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+
+    const event = (e: Record<string, unknown>) => appendFileSync(this.file(k, 'execution-events.jsonl'), `${JSON.stringify({ at: this.now().toISOString(), attemptId, ...e })}\n`, 'utf8');
+    const save = async () => {
+      attempt.usage.elapsedMs = this.now().getTime() - t0;
+      attempt.counts = countOutcomes(attempt.cases);
+      await withLock(this.plans.dir(k), () => {
+        const doc = this.results(k);
+        doc.attempts = doc.attempts.map((a) => (a.attemptId === attemptId ? attempt : a));
+        writeJsonAtomic(this.file(k, 'execution-results.json'), ExecutionResults.parse(doc));
+        writeFileSync(this.file(k, 'execution-summary.md'), renderSummary(plan.executionId, k.storyId, attempt), 'utf8');
+      });
+      input.onUpdate?.(structuredClone(attempt));
+    };
+    const record = async (r: CaseResult) => {
+      attempt.cases = [...attempt.cases.filter((c) => c.localCaseId !== r.localCaseId), r];
+      event({ type: 'case-outcome', localCaseId: r.localCaseId, outcome: r.outcome, reasons: r.reasons.map(scrub) });
+      out(`${r.localCaseId} ${r.outcome}${r.reasons.length ? `: ${r.reasons[0]}` : ''}`);
+      await save();
+    };
+    const baseResult = (e: PlanCaseEntry, outcome: Outcome, reasons: string[]): CaseResult => ({
+      localCaseId: e.localCaseId, title: e.title, entryRevision: e.revision, testCaseRevision: e.testCase.revision,
+      ado: { testCaseIds: e.ado.testCaseIds, testPointIds: e.ado.testPointIds, configurationIds: configurationIds(e) }, requirementRefs: requirementRefs(e),
+      outcome, reasons, startedAt: null, endedAt: null, durationMs: 0,
+      steps: e.actions.map((a) => ({ actionId: a.actionId, ordinal: a.ordinal, kind: a.kind, description: a.description, status: 'not-reported', write: 'none', note: '', evidenceIds: [] })),
+      assertions: e.assertions.map((v) => ({ assertionId: v.assertionId, description: v.description, expected: v.expected, method: v.method, status: 'not-verified', reportedStatus: null, actual: '', evidenceIds: [], note: '' })),
+      testData: [], evidenceIds: [], writes: {}, amendmentIds: [], failure: null, limitations: [], errors: [], session: null,
+    });
+
+    // Cases that will not run in this attempt.
+    for (const s of ready.skipped) await record(baseResult(ready.selected.find((e) => e.localCaseId === s.localCaseId)!, s.outcome, [s.reason]));
+
+    // ---------------------------------------------------------------- evidence store (before any result cites it)
+    let evSeq = this.evidenceIndex(k).items.filter((x) => x.attemptId === attemptId).length;
+    const saveEvidence = (localCaseId: string) => (e: EvidenceInput): string => {
+      const evidenceId = `EV-${attemptId.slice(1)}-${pad4(++evSeq)}`;
+      const ext = e.type === 'screenshot' ? 'png' : 'txt';
+      const rel = `evidence/${attemptId}/${evidenceId}.${ext}`;
+      const target = this.file(k, ...rel.split('/'));
+      if (e.type === 'screenshot' && e.sourceFile) {
+        copyFileSync(e.sourceFile, target);
+        mkdirSync(path.join(pwDir, 'screenshots'), { recursive: true });
+        copyFileSync(e.sourceFile, path.join(pwDir, 'screenshots', `${evidenceId}.png`));
+      } else writeFileSync(target, scrub(e.text ?? ''), { encoding: 'utf8', flag: 'wx' });
+      const item: EvidenceItem = {
+        evidenceId, executionId: k.executionId, attemptId, localCaseId, actionId: e.actionId, assertionIds: [], at: this.now().toISOString(), type: e.type, path: rel,
+        sha256: fileSha256(target), bytes: statSync(target).size,
+        sanitization: e.type === 'screenshot' ? 'image stored locally only (never sent to Claude); may show the signed-in user in the application header' : 'credentials, tokens, cookies, e-mail addresses and the SSO account removed; synthetic record values kept',
+        note: scrub(e.note),
+      };
+      const idx = this.evidenceIndex(k);
+      idx.items.push(item);
+      writeJsonAtomic(this.file(k, 'evidence-index.json'), EvidenceIndex.parse(idx));
+      return evidenceId;
+    };
+
+    // ---------------------------------------------------------------- browser
+    // Microsoft Edge is an installed browser (SM1: mandatory); other channels are Playwright-managed.
+    const edge = plan.browserChannel === 'msedge' ? (this.deps.edgeVersion ?? installedEdgeVersion)() : null;
+    attempt.browser.version = edge;
+    const finishBlocked = async (reason: string) => {
+      for (const e of ready.runnable) if (!attempt.cases.some((c) => c.localCaseId === e.localCaseId)) await record(baseResult(e, 'Blocked', [reason]));
+      attempt.blockers.push(reason);
+      attempt.status = 'blocked';
+    };
+    let server: RunningBrowserServer | null = null;
+    let client: McpHttpClient | null = null;
+    let unlock: (() => void) | null = null;
+    const mcpOut = path.join(os.tmpdir(), `sm1-playwright-${playwrightRunId}`);
+    try {
+      if (plan.browserChannel === 'msedge' && !edge) { await finishBlocked('Microsoft Edge is not installed; it is mandatory for SM1 execution (no fallback browser).'); return attempt; }
+      try { unlock = (this.deps.lockProfile ?? lockProfile)(bcfg.profileDir); } catch (error) { await finishBlocked(`Browser profile in use: ${(error as Error).message}`); return attempt; }
+      try {
+        server = await (this.deps.startServer ?? startBrowserServer)({
+          version: bcfg.mcpVersion, browser: bcfg.browser, ...(project.legacyNamespace ? {} : { permittedChannels: project.policy.browser.channels }), profileDir: bcfg.profileDir, outputDir: mcpOut, headless: bcfg.headless,
+          navigationTimeoutMs: bcfg.timeoutMs, actionTimeoutMs: 10_000,
+        });
+        client = (this.deps.client ?? ((u: string) => new McpHttpClient(u, { timeoutMs: bcfg.timeoutMs + 15_000 })))(server.url);
+        await client.connect();
+      } catch (error) { await finishBlocked(`The Playwright MCP server could not start: ${scrub((error as Error).message).slice(0, 300)}`); return attempt; }
+      const c = client;
+      const tools = new Set((await c.listTools()).map((t) => t.name));
+      const missing = ['browser_navigate', 'browser_tabs', 'browser_snapshot'].filter((t) => !tools.has(t));
+      if (missing.length) { await finishBlocked(`Playwright MCP lacks required tools: ${missing.join(', ')}.`); return attempt; }
+
+      const emailState = { entered: false };
+      const app = (e: PlanCaseEntry): AppTarget | null => (Object.prototype.hasOwnProperty.call(bcfg.apps, e.application) ? bcfg.apps[e.application] : null);
+      const authWait = async (target: AppTarget, why: string): Promise<AuthObservation> => {
+        const w0 = this.now().getTime();
+        const obs = await waitForApplication(c, target, {
+          appHosts: bcfg.appHosts, allowManual: true, waitMs: bcfg.authWaitMs, ssoEmail: bcfg.ssoEmail, prefillSsoEmail: bcfg.prefillSsoEmail,
+          now: () => this.now().getTime(), sleep: this.sleep, emailState, signal: input.signal,
+          notify: {
+            error: (m) => { event({ type: 'auth-error', app: target.key, message: scrub(m) }); out(`Sign-in error: ${m}`); },
+            info: (t, d) => { event({ type: 'auth-info', app: target.key, message: scrub(`${t} (${d})`) }); out(`${t} (${d})`); },
+            action: (m) => { attempt.blockers = [...attempt.blockers.filter((b) => !b.startsWith('ACTION:')), `ACTION: ${scrub(m)}`]; event({ type: 'auth-action', app: target.key, message: scrub(m) }); out(`ACTION REQUIRED: ${m}`); void save(); },
+          },
+        });
+        attempt.usage.authWaitMs += this.now().getTime() - w0;
+        attempt.blockers = attempt.blockers.filter((b) => !b.startsWith('ACTION:'));
+        attempt.auth.push({ app: target.key, outcome: obs.outcome, signInRequired: obs.signInRequired, manualStep: obs.manualStep, ssoEmailEntered: obs.ssoEmailEntered, durationMs: obs.durationMs, note: why });
+        event({ type: 'auth', app: target.key, outcome: obs.outcome, signInRequired: obs.signInRequired, reason: why });
+        return obs;
+      };
+
+      // Authentication pre-check per required application (SM1: a separate Compass sign-in is INFO, not a failure).
+      const authOk = new Map<string, boolean>();
+      for (const key of [...new Set(ready.runnable.map((e) => e.application))]) {
+        const target = app(ready.runnable.find((e) => e.application === key)!);
+        if (!target) { authOk.set(key, false); continue; }
+        attempt.current = { localCaseId: '-', phase: `sign-in check (${target.label})`, actionId: null };
+        await save();
+        await c.callTool('browser_navigate', { url: target.url });
+        const obs = await authWait(target, 'pre-check before the first case');
+        authOk.set(key, obs.outcome === 'authenticated');
+        if (obs.signInRequired && obs.outcome === 'authenticated') out(`INFO: ${target.label} needed its own sign-in; it was completed by the person and the session is reused.`);
+      }
+
+      // Dependency order: plan order, prerequisites first.
+      const order: PlanCaseEntry[] = [];
+      const visit = (e: PlanCaseEntry, seen: Set<string>) => {
+        if (order.includes(e) || seen.has(e.localCaseId)) return;
+        seen.add(e.localCaseId);
+        for (const d of e.dependsOnCases) { const p = ready.runnable.find((x) => x.localCaseId === d); if (p) visit(p, seen); }
+        order.push(e);
+      };
+      for (const e of ready.runnable) visit(e, new Set());
+
+      const runSession = this.deps.runSession ?? runBrowserSession;
+      for (const e of order) {
+        if (input.signal?.aborted) { await record(baseResult(e, 'NotExecuted', ['The run was cancelled before this case started.'])); continue; }
+        const elapsedActive = this.now().getTime() - t0 - attempt.usage.authWaitMs;
+        const remainingUsd = runBudget - attempt.usage.costUsd;
+        if (elapsedActive >= runTimeoutMs) { await record(baseResult(e, 'NotExecuted', [`The run time bound (${Math.round(runTimeoutMs / 60_000)} min, SM1_TIMEOUT_MS, excluding sign-in waits) was reached.`])); continue; }
+        if (remainingUsd < Math.min(0.1, caseBudget)) { await record(baseResult(e, 'NotExecuted', [`The run budget ($${runBudget.toFixed(2)}, SM1_MAX_BUDGET_USD) was reached.`])); continue; }
+        const failedDeps = e.dependsOnCases.map((d) => ({ d, r: attempt.cases.find((x) => x.localCaseId === d) })).filter((x) => x.r?.outcome !== 'Passed');
+        if (failedDeps.length) { await record(baseResult(e, 'Blocked', failedDeps.map((x) => `Prerequisite ${x.d} ${x.r ? `was ${x.r.outcome}` : 'did not run in this attempt'}.`))); continue; }
+        const target = app(e);
+        if (!target) { await record(baseResult(e, 'Blocked', [`The application ${e.application} has no approved route.`])); continue; }
+        if (!authOk.get(e.application)) { await record(baseResult(e, 'Blocked', [`${target.label} authentication was not completed (not a product defect).`])); continue; }
+
+        const started = this.now();
+        attempt.current = { localCaseId: e.localCaseId, phase: 'preparing', actionId: null };
+        await save();
+        event({ type: 'case-start', localCaseId: e.localCaseId });
+        out(`${e.localCaseId} started: ${e.title}`);
+
+        // Trusted start: the case's application landing page, in the plan's environment.
+        await c.callTool('browser_navigate', { url: target.url });
+        let here = parseTabs((await c.callTool('browser_tabs', { action: 'list' })).text).find((t) => t.current);
+        let loc = locateUrl(here?.url ?? null, env, policy);
+        if (loc.kind === 'identity-provider' || loc.kind === 'app-login') {
+          const obs = await authWait(target, `session expired before ${e.localCaseId}`);
+          if (obs.outcome !== 'authenticated') { await record({ ...baseResult(e, 'Blocked', ['Authentication expired and was not restored in time (not a product defect).']), startedAt: started.toISOString(), endedAt: this.now().toISOString() }); continue; }
+          here = parseTabs((await c.callTool('browser_tabs', { action: 'list' })).text).find((t) => t.current);
+          loc = locateUrl(here?.url ?? null, env, policy);
+        }
+        if (loc.kind !== 'app' || loc.environment !== plan.environment) {
+          await record({ ...baseResult(e, 'Blocked', [`The browser is not on the approved ${env.label} application (found ${loc.kind}); environments are never switched silently.`]), startedAt: started.toISOString(), endedAt: this.now().toISOString() });
+          continue;
+        }
+
+        const cev = ready.view.evaluation.cases[e.localCaseId];
+        const actions: GatewayAction[] = e.actions.map((a) => ({
+          actionId: a.actionId, kind: a.kind, description: a.description, isCleanup: a.isCleanup,
+          approved: cev.actions[a.actionId]?.status === 'Approved', destructiveApproved: a.deniedByDefault && cev.actions[a.actionId]?.status === 'Approved',
+        }));
+        const gatewayEvents: GatewayEvent[] = [];
+        const gateway = new ExecutionGateway(c, {
+          environment: env, policy, localCaseId: e.localCaseId, actions, maxCalls: bcfg.maxToolCalls, snapshotMaxDepth: 6, literals, timeoutMs: bcfg.timeoutMs + 10_000,
+        }, {
+          saveEvidence: saveEvidence(e.localCaseId),
+          onEvent: (ge) => {
+            gatewayEvents.push(ge);
+            event({ type: 'gateway', localCaseId: e.localCaseId, ...ge, reason: scrub(ge.reason) });
+            if (ge.actionId && attempt.current?.actionId !== ge.actionId) { attempt.current = { localCaseId: e.localCaseId, phase: 'running', actionId: ge.actionId }; void save(); }
+          },
+          authCheckpoint: async (why) => { attempt.current = { localCaseId: e.localCaseId, phase: 'waiting for sign-in', actionId: null }; await save(); return (await authWait(target, `${why} (${e.localCaseId})`)).outcome === 'authenticated'; },
+          locateScreenshot: (name) => findFile(mcpOut, name),
+        }, this.now);
+        const gw = await serveGateway(gateway);
+        let session: BrowserSessionResult | null = null;
+        let sessionError: string | null = null;
+        try {
+          attempt.current = { localCaseId: e.localCaseId, phase: 'running', actionId: null };
+          await save();
+          const wc = ws.cases.find((x) => x.localCaseId === e.localCaseId)!;
+          const caseCfg: BrowserCheckConfig = { ...bcfg, budgetUsd: Math.min(caseBudget, Math.max(0.1, remainingUsd)) };
+          const approvedIds = actions.filter((a) => a.approved).map((a) => a.actionId);
+          session = await runSession(caseCfg, {
+            name: `execute-${e.localCaseId}`,
+            sessionDir: path.join(logDir, e.localCaseId),
+            serverUrl: gw.url,
+            systemPrompt: executionSystemPrompt(e.localCaseId, env.label, target.label, bcfg.maxToolCalls, browserLabel(plan.browserChannel), project.displayName),
+            prompt: executionPrompt(this.config.execution.executeSkillPath, k.storyId, {
+              context: {
+                // Milestone R.4: the project and whether its trusted policy declares this environment synthetic (the generic skill reads both).
+                project: project.displayName, syntheticData: project.policy.dataPolicy.syntheticEnvironments.includes(plan.environment),
+                storyId: k.storyId, executionId: k.executionId, attemptId, planRevision: plan.revision, environment: env.label, environmentLiveValidated: env.liveValidated,
+                application: target.label, applicationUrl: target.url, browser: browserLabel(plan.browserChannel), maxBrowserCalls: bcfg.maxToolCalls, startPage: safeLocation(here?.url ?? null),
+              },
+              testCase: { localCaseId: wc.localCaseId, revision: wc.revision, title: wc.case.title, preconditions: wc.case.preconditions, steps: wc.case.steps, requirementRefs: requirementRefs(e) },
+              planEntry: sessionEntry(e, approvedIds),
+              applicationKnowledge: applicationKnowledge(project),
+            }),
+            schema: agentReportJsonSchema(),
+            maxToolCalls: bcfg.maxToolCalls,
+            tools: EXECUTION_TOOL_NAMES.map((t) => BROWSER_TOOL_PREFIX + t),
+            withheldTools: EXECUTION_WITHHELD_NAMES.map((t) => BROWSER_TOOL_PREFIX + t),
+            policyExtra: { mode: 'execution', actionIds: approvedIds, inputActionIds: actions.filter((a) => a.approved && INPUT_KINDS.includes(a.kind)).map((a) => a.actionId) },
+            snapshotMaxDepth: 6,
+            signal: input.signal,
+            run: this.deps.run,
+            session: { stage: 'TestExecution', storyId: k.storyId, runId: k.runId, executionId: k.executionId, caseId: e.localCaseId, attempt: attemptId },
+          });
+        } catch (error) {
+          sessionError = scrub((error as Error).message).slice(0, 300);
+        } finally {
+          await gw.close();
+        }
+        attempt.usage.sessions += 1;
+        attempt.usage.costUsd += session?.costUsd ?? 0;
+        attempt.usage.gatewayCalls += gateway.state.calls;
+
+        const parsed = AgentReport.safeParse(session?.structured);
+        const report = parsed.success && parsed.data.localCaseId === e.localCaseId ? parsed.data : null;
+        const failure = sessionError ?? session?.failure ?? (report ? null : parsed.success ? `the report names ${parsed.data.localCaseId}, not ${e.localCaseId}` : `invalid report (${parsed.error.issues.slice(0, 3).map((x) => `${x.path.join('.')}: ${x.message}`).join('; ')})`);
+        const evidenceIds = new Set(gateway.state.evidenceIds);
+        const d = deriveOutcome({ entry: e, report, sessionFailure: failure, evidenceIds, writes: gateway.state.writes, authFailed: gateway.state.authFailed, cancelled: Boolean(input.signal?.aborted) });
+
+        // Amendment proposals (never performed): recorded for a person to accept or decline.
+        const amendments = report?.amendments.length ? await this.plans.proposeAmendments(k, attemptId, e.localCaseId, report.amendments.map((p) => ({ ...p, description: scrub(p.description), inputAndScope: scrub(p.inputAndScope), reason: scrub(p.reason) }))) : [];
+
+        // Assertion citations in the evidence index.
+        if (d.assertions.some((a) => a.evidenceIds.length)) {
+          await withLock(this.plans.dir(k), () => {
+            const idx = this.evidenceIndex(k);
+            for (const a of d.assertions) for (const id of a.evidenceIds) { const it = idx.items.find((x) => x.evidenceId === id); if (it && !it.assertionIds.includes(a.assertionId)) it.assertionIds.push(a.assertionId); }
+            writeJsonAtomic(this.file(k, 'evidence-index.json'), EvidenceIndex.parse(idx));
+          });
+        }
+        const failureObs: FailureObservation | null = d.outcome === 'Failed' ? (() => {
+          const a = d.assertions.find((x) => x.status === 'contradicted')!;
+          return {
+            assertionId: a.assertionId, expected: a.expected, actual: scrub(a.actual), reproduction: (report?.reproduction ?? []).map(scrub), environment: env.label, application: target.label,
+            requirementRefs: requirementRefs(e), evidenceIds: a.evidenceIds, limitations: (report?.limitations ?? []).map(scrub), errors: (report?.errors ?? []).map(scrub),
+            safelyReproducible: Object.keys(gateway.state.writes).length === 0,
+            note: 'Observation only: no defect was created. Data-changing steps are never replayed automatically.',
+          };
+        })() : null;
+        const ended = this.now();
+        await record({
+          ...baseResult(e, d.outcome, d.reasons.map(scrub)),
+          startedAt: started.toISOString(), endedAt: ended.toISOString(), durationMs: ended.getTime() - started.getTime(),
+          steps: d.steps.map((s) => ({ ...s, note: scrub(s.note) })), assertions: d.assertions.map((a) => ({ ...a, actual: scrub(a.actual), note: scrub(a.note) })),
+          testData: (report?.testData ?? []).map((t) => ({ name: t.name, found: t.found, whySuitable: scrub(t.whySuitable), localReference: scrub(t.localReference) })),
+          evidenceIds: [...evidenceIds], writes: { ...gateway.state.writes }, amendmentIds: amendments.map((a) => a.amendmentId), failure: failureObs,
+          limitations: (report?.limitations ?? []).map(scrub), errors: [...(report?.errors ?? []).map(scrub), ...(failure ? [failure] : [])],
+          session: {
+            ok: session?.ok ?? false, failure, model: session?.model ?? null, costUsd: session?.costUsd ?? null, turns: session?.turns ?? null,
+            toolCalls: session?.toolCalls.length ?? 0, gatewayCalls: gateway.state.calls, denials: gateway.state.denials.map((x) => ({ ...x, reason: scrub(x.reason) })),
+            authInterruptions: gateway.state.authInterruptions, staleReferences: gateway.state.staleReferences, boundaryViolations: gateway.state.boundaryViolations, reportValid: report !== null,
+          },
+        });
+      }
+      attempt.status = input.signal?.aborted ? 'cancelled' : 'completed';
+    } catch (error) {
+      attempt.status = 'failed';
+      attempt.error = scrub((error as Error).message).slice(0, 500);
+      for (const e of ready.runnable) if (!attempt.cases.some((x) => x.localCaseId === e.localCaseId)) attempt.cases.push(baseResult(e, 'NotExecuted', [`The run stopped: ${attempt.error}`]));
+    } finally {
+      try { await client?.close(); } catch { /* ignore */ }
+      if (server) { try { await (server as RunningBrowserServer).stop(); } catch { /* ignore */ } }
+      unlock?.();
+      rmSync(mcpOut, { recursive: true, force: true });
+      attempt.current = null;
+      attempt.endedAt = this.now().toISOString();
+      // Cases are listed in plan order.
+      attempt.cases.sort((a, b) => ready.selected.findIndex((x) => x.localCaseId === a.localCaseId) - ready.selected.findIndex((x) => x.localCaseId === b.localCaseId));
+      await save();
+      mkdirSync(pwDir, { recursive: true });
+      writeJsonAtomic(path.join(pwDir, 'manifest.json'), {
+        kind: 'sm1-execution-browser-run', playwrightRunId, environment: plan.environment, browser: attempt.browser, playwrightMcpVersion: bcfg.mcpVersion,
+        relationships: attempt.relationships, attemptId, status: attempt.status, counts: attempt.counts, startedAt: attempt.startedAt, endedAt: attempt.endedAt,
+        screenshots: existsSync(path.join(pwDir, 'screenshots')) ? readdirSync(path.join(pwDir, 'screenshots')).sort() : [],
+        note: 'Sanitized browser run record. Raw Playwright MCP output was kept in a temporary folder and deleted; the SM1 execution directory holds the evidence index.',
+      });
+      appendAudit(this.file(k, 'audit.jsonl'), { at: attempt.endedAt, actor: input.actor, action: 'execution-finished', workspaceRevision: plan.revision, details: { attemptId, status: attempt.status, counts: attempt.counts, costUsd: attempt.usage.costUsd, error: attempt.error } });
+      this.plans.refreshManifest(k);
+    }
+    return attempt;
+  }
+}
+
+/** The plan entry as an execution session sees it: approval state per action, no approval bookkeeping. */
+function sessionEntry(e: PlanCaseEntry, approvedIds: string[]) {
+  return {
+    localCaseId: e.localCaseId, application: e.application, functionalArea: e.functionalArea, preconditions: e.preconditions,
+    requiredData: e.requiredData.map((d) => ({ name: d.name, purpose: d.purpose, source: d.source, value: d.value, confirmedSynthetic: d.confirmation !== null })),
+    actions: e.actions.map((a) => ({
+      actionId: a.actionId, ordinal: a.ordinal, sourceStep: a.sourceStep, kind: a.kind, description: a.description, target: a.target, locatorStrategy: a.locatorStrategy,
+      dataRefs: a.dataRefs, sideEffects: a.sideEffects, dependsOn: a.dependsOn, isCleanup: a.isCleanup, approved: approvedIds.includes(a.actionId),
+    })),
+    assertions: e.assertions.map((v) => ({ assertionId: v.assertionId, afterActionId: v.afterActionId, sourceStep: v.sourceStep, description: v.description, expected: v.expected, method: v.method, oracle: v.oracle })),
+    dependsOnCases: e.dependsOnCases, cleanupRequirements: e.cleanupRequirements, sideEffects: e.sideEffects, limitations: e.limitations,
+  };
+}
+
+function findFile(dir: string, name: string): string | null {
+  if (!existsSync(dir)) return null;
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop()!;
+    for (const ent of readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, ent.name);
+      if (ent.isDirectory()) stack.push(p);
+      else if (ent.name === name) return p;
+    }
+  }
+  return null;
+}
+
+export function renderSummary(executionId: string, storyId: number, a: Attempt): string {
+  const lines = [
+    `# Execution ${executionId}, attempt ${a.attemptId}`, '',
+    `Story ${storyId}, plan revision ${a.planRevision}, ${a.environment} (${a.environmentLiveValidated ? 'live-validated' : 'not live-validated'}), Microsoft Edge ${a.browser.version ?? '(not found)'}.`,
+    `Status: ${a.status}. Started ${a.startedAt}${a.endedAt ? `, ended ${a.endedAt}` : ''}. Elapsed ${Math.round(a.usage.elapsedMs / 1000)} s (sign-in waits ${Math.round(a.usage.authWaitMs / 1000)} s). Claude usage $${a.usage.costUsd.toFixed(2)} in ${a.usage.sessions} session(s), ${a.usage.gatewayCalls} browser calls.`,
+    '', `| Outcome | Count |`, `| --- | --- |`, ...OUTCOMES.map((o) => `| ${o} | ${a.counts[o]} |`), '',
+    '| Case | Outcome | Assertions verified | Evidence | Reason |', '| --- | --- | --- | --- | --- |',
+    ...a.cases.map((c) => `| ${c.localCaseId} | ${c.outcome} | ${c.assertions.filter((x) => x.status === 'verified').length}/${c.assertions.length} | ${c.evidenceIds.length} | ${(c.reasons[0] ?? '').replace(/\|/g, '/').replace(/\r?\n/g, ' ').slice(0, 200)} |`),
+  ];
+  if (a.blockers.length) lines.push('', '## Blockers', '', ...a.blockers.map((b) => `- ${b}`));
+  if (a.error) lines.push('', `Error: ${a.error}`);
+  lines.push('', a.note, '');
+  return lines.join('\n');
+}
+

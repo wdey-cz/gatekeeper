@@ -1,0 +1,67 @@
+{
+  "schemaVersion": "1.0",
+  "id": "sm1",
+  "displayName": "SM1",
+  "description": "SM1 (Orion and Compass) stories and test cases in Azure DevOps, executed in the owner-confirmed synthetic Devtest and QAstage environments.",
+  "policy": "sm1",
+  "applications": [
+    {
+      "id": "orion",
+      "displayName": "Orion",
+      "productAliases": ["orion"],
+      "urlSettings": { "devtest": "DEVTEST_ORION", "qastage": "QASTAGE_ORION" },
+      "landingPath": "/orion/queue",
+      "knowledge": {
+        "patientLevelContentOnLanding": true,
+        "sensitiveViews": ["Clinical Work Queue", "Completed Reviews", "Start Review", "Review actions"],
+        "unsafeControls": ["Start Review", "Review actions", "Report Issue", "Admin settings"],
+        "observations": [
+          "The landing page /orion/queue lists pending reviews with synthetic patient-level fields (names, record numbers, visit IDs, ages); the owner confirmed Devtest and QAstage data is synthetic. Owner e-mail addresses may be employees: they are redacted.",
+          "Client-side routes: /orion/system-health, /orion/admin-config (Roles, Groups, Permissions as plain buttons). \"Back to App\" is history-back.",
+          "Per-item buttons embed a person's name; use row-scoped locators. The account button name is the user's email."
+        ]
+      }
+    },
+    {
+      "id": "compass",
+      "displayName": "Compass",
+      "productAliases": ["compass"],
+      "urlSettings": { "devtest": "DEVTEST_COMPASS", "qastage": "QASTAGE_COMPASS" },
+      "landingPath": "/compass/ui/main",
+      "knowledge": {
+        "patientLevelContentOnLanding": false,
+        "sensitiveViews": ["Search", "Work Queue", "My Activity", "member", "visit", "appointment"],
+        "unsafeControls": ["Logout", "Settings"],
+        "observations": [
+          "Single-page app: the URL stays /compass/ui/main; views switch by state. Sidebar items have no ARIA role (getByText).",
+          "The Navigator landing view shows a location summary table; no patient-level content was seen there.",
+          "Search offers \"Enter Name, DOB or Visit ID\": results show synthetic member records (allowed for approved cases).",
+          "Compass requires its own first-time sign-in on a fresh profile."
+        ]
+      }
+    }
+  ],
+  "environments": [
+    { "id": "devtest", "displayName": "Devtest" },
+    { "id": "qastage", "displayName": "QAstage" }
+  ],
+  "browserCheckEnvironments": ["devtest"],
+  "workItems": {
+    "provider": "azure-devops",
+    "fields": { "product": "Custom.Product", "functionalArea": "Custom.FunctionalArea" }
+  },
+  "testManagement": {
+    "provider": "azure-devops",
+    "fields": { "testCaseCategory": "Custom.TestCaseCategory" },
+    "suiteConvention": "product-suite-under-root",
+    "defaultLinkType": "related"
+  },
+  "publication": { "namespace": "sm1" },
+  "artifacts": { "namespace": "sm1" },
+  "knowledge": {
+    "analysis": ["knowledge/analysis.md"],
+    "execution": ["knowledge/playwright.md"]
+  },
+  "automation": { "pageObjectRoots": ["src/pages"], "stepDefinitionRoots": ["src/steps"] },
+  "capabilities": ["analyze", "generate", "review", "publish", "execution-plan", "execute", "browser-check"]
+}

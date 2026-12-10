@@ -1,0 +1,59 @@
+{
+  "schemaVersion": "1.0",
+  "id": "sandbox",
+  "displayName": "Sandbox",
+  "description": "Synthetic test-only project: a catalog and an order desk on reserved .test hosts. Never registered outside the tests.",
+  "policy": "sandbox",
+  "applications": [
+    {
+      "id": "catalog",
+      "displayName": "Catalog",
+      "productAliases": ["catalog", "product list"],
+      "urlSettings": { "integration": "SANDBOX_CATALOG_INTEGRATION", "preview": "SANDBOX_CATALOG_PREVIEW" },
+      "landingPath": "/catalog/items",
+      "knowledge": {
+        "patientLevelContentOnLanding": false,
+        "sensitiveViews": ["Customer accounts"],
+        "unsafeControls": ["Publish item", "Archive item"],
+        "observations": ["The landing page lists synthetic catalog items with a name, a code and a price."]
+      }
+    },
+    {
+      "id": "orders",
+      "displayName": "Orders",
+      "productAliases": ["orders", "order desk"],
+      "urlSettings": { "integration": "SANDBOX_ORDERS_INTEGRATION", "preview": "SANDBOX_ORDERS_PREVIEW" },
+      "landingPath": "/orders/open",
+      "knowledge": {
+        "patientLevelContentOnLanding": false,
+        "sensitiveViews": ["Invoice addresses"],
+        "unsafeControls": ["Cancel order", "Refund"],
+        "observations": ["Open orders are shown in a table; each row has a synthetic order number and a status."]
+      }
+    }
+  ],
+  "environments": [
+    { "id": "integration", "displayName": "Integration" },
+    { "id": "preview", "displayName": "Preview" }
+  ],
+  "browserCheckEnvironments": [],
+  "browserChannel": "chromium",
+  "workItems": {
+    "provider": "azure-devops",
+    "fields": { "product": "Custom.Application", "functionalArea": "Custom.Module" }
+  },
+  "testManagement": {
+    "provider": "azure-devops",
+    "fields": { "testCaseCategory": "Custom.Category" },
+    "suiteConvention": "product-suite-under-root",
+    "defaultLinkType": "tests"
+  },
+  "publication": { "namespace": "sandbox" },
+  "artifacts": { "namespace": "sandbox" },
+  "knowledge": {
+    "analysis": ["knowledge/analysis.md"],
+    "execution": ["knowledge/browser.md"]
+  },
+  "automation": { "pageObjectRoots": [], "stepDefinitionRoots": [] },
+  "capabilities": ["analyze", "generate", "review", "publish", "execution-plan", "execute"]
+}

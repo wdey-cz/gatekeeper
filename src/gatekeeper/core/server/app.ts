@@ -1,0 +1,995 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { z, ZodError } from 'zod';
+import { AdoApiError, AdoClient } from '../../../utils/ado/adoClient';
+import { TestManagementError, TestManagementService } from '../../../utils/ado/testManagement';
+import { ConfigError, loadTestManagementConfig, readEnvSources, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
+import { analyzeStory } from '../analyze';
+import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from '../config';
+import { canonicalStoryUrl, InputError, parseStoryInput, STORY_ENV, storyFromEnv, type StoryInput } from '../input';
+import { generateForStory } from '../pipeline';
+import { browserEnvSources, loadEnvironmentBrowserConfig } from '../browser/config';
+import { PROJECTS, productInfo } from '../../identity';
+import { configurationSummary, readConfigSources, type ConfigSources } from '../../env';
+import { browserName, environmentChoices } from '../../projects/context';
+import { PROJECT_CAPABILITIES } from '../../projects/schema';
+import { edgeVersion } from '../browser/edge';
+import { ExecutionError, ExecutionPlanService } from '../execution/service';
+import { ResultPublicationError, ResultPublicationService } from '../execution/resultPublication';
+import { ExecutionEngine, type EngineDeps } from '../execution/engine';
+import { ATTEMPT_ID, EVIDENCE_ID } from '../execution/results';
+import { ACTION_ID, EXECUTION_ID } from '../execution/schema';
+import { PublicationExecutor } from '../publish/execute';
+import { ClaudeMcpWriter, type McpWriter } from '../publish/mcpWriter';
+import { PublicationError, PublicationPlanner } from '../publish/plan';
+import { RegistryStore } from '../publish/registry';
+import { listRuns, listStories, readRunView, RunLoadError } from '../publish/runs';
+import { assertPublicationId, assertRunId, assertStoryId, hashOf, PUBLICATION_ID, RUN_ID, StaleRevisionError, StoreError } from '../publish/store';
+import { defaultActor, ResolutionKind, WorkspaceError, WorkspaceService } from '../publish/workspace';
+import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
+import { stageLabel } from '../runtime/session';
+import { JobConflictError, JobManager, type JobContext, type JobOutcome } from './jobs';
+import { CSRF_HEADER, securityHeaders, sessionGuard, type SessionSecrets } from './security';
+import { listPublications, overviewView, readPublicationRecord, sourceView, workspaceView } from './views';
+import { RESOURCE_ID } from '../resources/schema';
+import { parseSuiteReference, SUITE_ERROR_STATUS, SuiteProvider, SuiteSourceError } from '../resources/adoSuite';
+import { DOCUMENT_ERROR_STATUS, DocumentSourceError, documentSourceAvailability, parseWikiReference, previewUpload, uploadForSave, WikiProvider } from '../resources/externalDocument';
+import { DOCUMENT_LIMITS } from '../resources/schema';
+import { ResourceError, ResourceService } from '../resources/service';
+import { ReportError } from '../report/collect';
+import { PdfRenderError, type PdfRenderer } from '../report/pdf';
+import { REPORT_ID, ReportService } from '../report/service';
+import { buildPlanContext, readRunSnapshot, snapshotSummary, SnapshotError } from '../resources/snapshot';
+
+export interface ServerDeps {
+  repoRoot: string;
+  secrets: SessionSecrets;
+  allowedHosts: () => string[];
+  config?: GatekeeperConfig;
+  /** Milestone R.4: the selected project (default: the registry's default project, SM1). */
+  project?: import('../../projects/context').ProjectContext;
+  /** Configuration sources for the settings provenance display (Milestone R.2); tests inject synthetic ones. */
+  configurationSources?: ConfigSources;
+  /** undefined: load from environment / .env. null: not configured. */
+  tmConfig?: TestManagementConfig | null;
+  client?: AdoClient | null;
+  /** Claude CLI runner; tests inject fakes so no subscription usage is consumed. */
+  runClaude?: (request: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
+  /** Claude executable; resolved from SM1_CLAUDE_PATH or PATH at job time when omitted. */
+  claudeExecutable?: string;
+  writerFactory?: (run: (request: ClaudeRunRequest) => Promise<ClaudeRunOutcome>) => McpWriter;
+  actor?: string;
+  now?: () => Date;
+  /** Installed Microsoft Edge version (tests inject it); read from the installation folder otherwise. */
+  edgeVersion?: () => string | null;
+  /** Execution engine overrides (tests: fake browser server, MCP client and sessions). */
+  executionEngine?: EngineDeps;
+  /** Milestone 5: PDF renderer for QA reports (tests inject a fake; default: local headless Chromium). */
+  reportRenderer?: PdfRenderer;
+  dev?: boolean;
+  /** Static directory with the built UI (production mode). */
+  staticDir?: string;
+}
+
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string, readonly code = 'http') { super(message); }
+}
+
+// ------------------------------------------------------------ parameter and body validation
+
+const storyParam = (raw: string): number => {
+  if (!/^\d{1,10}$/.test(raw)) throw new HttpError(400, 'Invalid story ID.');
+  const id = Number(raw);
+  assertStoryId(id);
+  return id;
+};
+const runParam = (raw: string): string => { if (!RUN_ID.test(raw)) throw new HttpError(400, 'Invalid run ID.'); assertRunId(raw); return raw; };
+const pubParam = (raw: string): string => { if (!PUBLICATION_ID.test(raw)) throw new HttpError(400, 'Invalid publication ID.'); assertPublicationId(raw); return raw; };
+const caseParam = (raw: string): string => { if (!/^TC-\d{3}$/.test(raw)) throw new HttpError(400, 'Invalid case ID.'); return raw; };
+const findingParam = (raw: string): string => { if (!/^((AR\d+-)?RV-\d{2}|WS-[A-Z-]+)$/.test(raw)) throw new HttpError(400, 'Invalid finding ID.'); return raw; };
+const jobParam = (raw: string): string => { if (!/^J[0-9a-z]{6,16}$/.test(raw)) throw new HttpError(400, 'Invalid job ID.'); return raw; };
+const execParam = (raw: string): string => { if (!EXECUTION_ID.test(raw)) throw new HttpError(400, 'Invalid execution ID.'); return raw; };
+const actionParam = (raw: string): string => { if (!ACTION_ID.test(raw)) throw new HttpError(400, 'Invalid action ID.'); return raw; };
+const resourceParam = (raw: string): string => { if (!RESOURCE_ID.test(raw)) throw new HttpError(400, 'Invalid resource ID.'); return raw; };
+// R.8B-B1 resource bodies: sizes are bounded here; the exact limits and content rules are the service's.
+const ResStages = z.array(z.string().max(40)).max(8);
+const ResDraft = { title: z.string().max(400), stages: ResStages, text: z.string().max(20_000).optional(), knowledgePath: z.string().max(120).optional() };
+const SuiteRef = z.union([z.number(), z.string().max(300)]);
+const CaseIds = z.array(z.number().int()).max(50);
+const Sha = z.string().regex(/^[0-9a-f]{64}$/);
+// R.8B-B3: an uploaded file travels base64-encoded inside the existing JSON body limit (no new body parser).
+const B64_MAX = Math.ceil(DOCUMENT_LIMITS.maxUploadBytes / 3) * 4;
+const DocUpload = { name: z.string().min(1).max(400), dataBase64: z.string().min(1).max(B64_MAX).regex(/^[A-Za-z0-9+/]*={0,2}$/) };
+const DocWikiRef = { wiki: z.string().max(200).optional(), pageId: z.union([z.number().int(), z.string().max(12)]).optional(), path: z.string().max(1100).optional(), url: z.string().max(2000).optional() };
+
+const Rev = z.number().int().nonnegative();
+const Hash = z.string().regex(/^[0-9a-f]{64}$/);
+const Ids = z.array(z.number().int().positive()).max(200);
+const Bodies = {
+  input: z.object({ input: z.string().min(1).max(300) }).strict(),
+  rev: z.object({ expectedRevision: Rev }).strict(),
+  edit: z.object({ expectedRevision: Rev, expectedCaseRevision: z.number().int().positive(), content: z.record(z.string(), z.unknown()) }).strict(),
+  add: z.object({ expectedRevision: Rev, content: z.record(z.string(), z.unknown()) }).strict(),
+  validate: z.object({ content: z.record(z.string(), z.unknown()) }).strict(),
+  reason: z.object({ expectedRevision: Rev, reason: z.string().max(2000) }).strict(),
+  approve: z.object({ expectedRevision: Rev, expectedCaseRevision: z.number().int().positive(), expectedContentHash: Hash, note: z.string().max(1000).optional() }).strict(),
+  bulk: z.object({ expectedRevision: Rev, cases: z.array(z.object({ localCaseId: z.string().regex(/^TC-\d{3}$/), expectedCaseRevision: z.number().int().positive(), expectedContentHash: Hash }).strict()).min(1).max(150) }).strict(),
+  resolve: z.object({ expectedRevision: Rev, kind: ResolutionKind, rationale: z.string().max(4000) }).strict(),
+  clarify: z.object({ expectedRevision: Rev, text: z.string().min(1).max(4000), relatesTo: z.string().max(20).nullable() }).strict(),
+  reassess: z.object({ expectedRevision: Rev, toRevision: z.number().int().positive(), rationale: z.string().max(4000) }).strict(),
+  destination: z.object({ expectedRevision: Rev, destination: z.record(z.string(), z.unknown()) }).strict(),
+  preview: z.object({ runId: z.string().regex(RUN_ID) }).strict(),
+  pubApprove: z.object({ planSha256: Hash, extendIds: Ids.default([]), reuseLinkIds: Ids.default([]), suiteCreation: z.boolean().default(false), note: z.string().max(1000).optional() }).strict(),
+  apply: z.object({ planSha256: Hash, confirm: z.literal(true) }).strict(),
+  // Milestone 4B.1 execution planning and approval
+  execGenerate: z.object({ environment: z.string().max(40), caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional() }).strict(),
+  execRev: z.object({ expectedPlanRevision: z.number().int().positive() }).strict(),
+  execEdit: z.object({ expectedPlanRevision: z.number().int().positive(), expectedEntryRevision: z.number().int().positive(), draft: z.record(z.string(), z.unknown()) }).strict(),
+  execAssess: z.object({ expectedPlanRevision: z.number().int().positive(), kind: z.string().max(40), rationale: z.string().max(2000) }).strict(),
+  execApprove: z.object({ expectedPlanRevision: z.number().int().positive(), expectedEntryHash: Hash, note: z.string().max(1000).optional() }).strict(),
+  execApproveAction: z.object({
+    expectedPlanRevision: z.number().int().positive(), expectedActionHash: Hash, acknowledgedSideEffects: z.array(z.string().max(300)).max(10),
+    destructiveConfirmation: z.string().max(40).optional(), rationale: z.string().max(2000).optional(), note: z.string().max(1000).optional(),
+  }).strict(),
+  execBulk: z.object({ expectedPlanRevision: z.number().int().positive(), cases: z.array(z.object({ localCaseId: z.string().regex(/^TC-\d{3}$/), expectedEntryHash: Hash }).strict()).min(1).max(150), note: z.string().max(1000).optional() }).strict(),
+  execReason: z.object({ expectedPlanRevision: z.number().int().positive(), reason: z.string().max(2000) }).strict(),
+  execRevoke: z.object({ reason: z.string().max(2000) }).strict(),
+  execRun: z.object({ caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional(), retryOf: z.string().regex(ATTEMPT_ID).optional() }).strict(),
+  execAmend: z.object({ expectedPlanRevision: z.number().int().positive(), note: z.string().max(1000).optional() }).strict(),
+  execDecline: z.object({ note: z.string().max(1000).optional() }).strict(),
+  // Milestone 4B.4 result publication: no outcomes, points or destinations are accepted from the client.
+  resultPreview: z.object({}).strict(),
+  report: z.object({ executionId: z.string().regex(EXECUTION_ID).optional(), attemptId: z.string().regex(ATTEMPT_ID).optional() }).strict(),
+  resultApply: z.object({ previewSha256: z.string().regex(/^[0-9a-f]{64}$/), overrideNewer: z.boolean().optional() }).strict(),
+  // Milestone R.8B-B1 supplementary resources
+  resAdd: z.object({
+    expectedRevision: Rev, type: z.string().max(40), ...ResDraft, suite: z.object({ suite: SuiteRef, caseIds: CaseIds, expectedRetrievalSha256: Sha }).strict().optional(),
+    document: z.discriminatedUnion('source', [
+      z.object({ source: z.literal('upload'), ...DocUpload, expectedPreviewSha256: Sha }).strict(),
+      z.object({ source: z.literal('ado-wiki'), ...DocWikiRef, expectedPreviewSha256: Sha }).strict(),
+    ]).optional(),
+  }).strict(),
+  resEdit: z.object({
+    expectedRevision: Rev, expectedResourceRevision: z.number().int().positive(), ...ResDraft, suite: z.object({ caseIds: CaseIds, expectedRetrievalSha256: Sha }).strict().optional(),
+    document: z.discriminatedUnion('source', [
+      z.object({ source: z.literal('upload'), ...DocUpload, expectedPreviewSha256: Sha }).strict(),
+      z.object({ source: z.literal('ado-wiki'), expectedPreviewSha256: Sha }).strict(),
+    ]).optional(),
+  }).strict(),
+  // R.8B-B3: one uploaded file (bytes in the body, never a path) or one Wiki page reference (never a fetched URL).
+  docUpload: z.object(DocUpload).strict(),
+  docWiki: z.object(DocWikiRef).strict(),
+  // R.8B-B2: a suite reference is a numeric ID (a URL is refused by parseSuiteReference, never fetched).
+  suiteDiscover: z.object({ suite: SuiteRef }).strict(),
+  suiteRetrieve: z.object({ suite: SuiteRef, caseIds: CaseIds }).strict(),
+  resAccept: z.object({ expectedRevision: Rev, expectedResourceRevision: z.number().int().positive(), expectedContentSha256: Hash, note: z.string().max(2000).optional() }).strict(),
+  resReject: z.object({ expectedRevision: Rev, expectedResourceRevision: z.number().int().positive(), reason: z.string().max(2000) }).strict(),
+  resRetire: z.object({ expectedRevision: Rev, reason: z.string().max(2000) }).strict(),
+};
+const body = <T extends z.ZodTypeAny>(schema: T, req: Request): z.infer<T> => schema.parse(req.body ?? {});
+
+// ------------------------------------------------------------ app
+
+export function createApp(deps: ServerDeps) {
+  const repoRoot = deps.repoRoot;
+  const config = deps.config ?? loadConfig(frameworkEnvSources(repoRoot), repoRoot, deps.project);
+  if (deps.project && deps.project !== config.project) throw new Error('Workspace project context does not match the loaded configuration.');
+  // Names, sources and statuses only (never values), computed once like the configuration itself.
+  const configSources = deps.configurationSources ?? readConfigSources(repoRoot);
+  const configuration = configurationSummary(configSources);
+  let tmConfig: TestManagementConfig | null = null;
+  let tmConfigError: string | null = null;
+  if (deps.tmConfig !== undefined) tmConfig = deps.tmConfig;
+  else {
+    try { tmConfig = loadTestManagementConfig(readEnvSources(repoRoot)); } catch (error) { tmConfigError = error instanceof ConfigError ? error.message : 'Invalid ADO configuration.'; }
+  }
+  const client = deps.client !== undefined ? deps.client : tmConfig?.pat ? new AdoClient({ organization: tmConfig.organization, project: tmConfig.project, pat: tmConfig.pat }) : null;
+  const pat = tmConfig?.pat ?? null;
+  const actor = deps.actor ?? defaultActor();
+  const baseRun = deps.runClaude ?? runClaude;
+  const workspaces = new WorkspaceService(config, { now: deps.now });
+  // R.8B-B1: review uses the existing reviewer allowlist through the workspace's authorize rule (no second list).
+  const resources = new ResourceService(config, { authorize: (a, what, opts) => workspaces.authorize(a, what, opts), now: deps.now });
+  const registry = new RegistryStore(config.artifactRoot, deps.now, config.project);
+  const jobs = new JobManager(config.project.id, () => [pat ?? '', deps.secrets.token, deps.secrets.csrf], deps.now);
+
+  const ado = () => {
+    if (!tmConfig) throw new HttpError(503, tmConfigError ?? 'Azure DevOps is not configured.');
+    if (!client) throw new HttpError(503, 'ADO_PAT is not configured in the git-ignored .env file; Azure DevOps reads and publication are unavailable. Analysis and generation do not need it.');
+    const tm = new TestManagementService(client, tmConfig);
+    const planner = new PublicationPlanner({ config, tmConfig, client, tm, workspaces, registry, now: deps.now });
+    return { tmConfig, client, tm, planner };
+  };
+
+  /**
+   * Claude runner bound to a job: cancellation, sanitized progress and the current stage. The stage comes
+   * from the orchestrator's session descriptor (Milestone R.3), never from prompt text; a request without
+   * one is reported as Unknown. The descriptor is reporting only: the request is passed on unchanged.
+   */
+  const jobRunner = (ctx: JobContext) => (req: ClaudeRunRequest): Promise<ClaudeRunOutcome> => {
+    ctx.session(req.session);
+    ctx.stage(stageLabel(req.session));
+    return baseRun({ ...req, signal: ctx.signal, onProgress: (e) => ctx.log(`${e.kind === 'tool' ? 'tool call' : e.kind}: ${e.detail}`) });
+  };
+
+  /** Literal credential forms (raw, Basic-encoded, URL-encoded) that must never leave the process. */
+  const credentialForms = [pat, deps.secrets.token].filter((s): s is string => Boolean(s && s.length >= 8))
+    .flatMap((s) => [s, Buffer.from(`:${s}`).toString('base64'), Buffer.from(s).toString('base64'), encodeURIComponent(s)])
+    .sort((a, b) => b.length - a.length);
+  const scrub = (text: string): string => credentialForms.reduce((t, s) => (t.includes(s) ? t.split(s).join('<redacted>') : t), text);
+
+  /** Full URL in the configured organization and project, so a job re-resolves to exactly this story. */
+  const canonicalInput = (s: StoryInput): string => canonicalStoryUrl(s.storyId, config.target);
+  const resolveInput = (raw: string): StoryInput => parseStoryInput([raw.trim()], config.target);
+  const runStatusToJob = (status: string, failureKind: string | undefined): JobOutcome['state'] =>
+    (failureKind === 'cancelled' ? 'cancelled' : status === 'complete' ? 'completed' : status === 'incomplete' ? 'incomplete' : 'failed');
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('etag', false);
+  app.use(securityHeaders(Boolean(deps.dev)));
+  app.use(sessionGuard(deps.secrets, deps.allowedHosts));
+  app.use(express.json({ limit: '2mb' }));
+
+  // Every JSON response passes a literal credential check (defence in depth).
+  app.use((_req, res, next) => {
+    const json = res.json.bind(res);
+    res.json = (value: unknown) => json(JSON.parse(scrub(JSON.stringify(value))));
+    next();
+  });
+
+  const api = express.Router();
+
+  api.use((req, _res, next) => {
+    const headerProject = req.get('x-gatekeeper-project');
+    const streamProject = req.path.endsWith('/events') ? req.query.project : undefined;
+    const claimedProject = headerProject ?? streamProject;
+    if (claimedProject !== undefined && (typeof claimedProject !== 'string' || claimedProject.trim().toLowerCase() !== config.project.id)) {
+      next(new HttpError(409, `This Workspace is bound to project "${config.project.id}".`, 'project-mismatch'));
+      return;
+    }
+    next();
+  });
+
+  const requireCapability = (capability: string) => (_req: Request, _res: Response, next: NextFunction) => {
+    if (!config.project.capabilities.includes(capability)) {
+      next(new HttpError(403, `Project "${config.project.id}" does not support the "${capability}" capability.`, 'capability-unavailable'));
+      return;
+    }
+    next();
+  };
+  api.use('/jobs/analyze', requireCapability('analyze'));
+  api.use('/jobs/generate', requireCapability('generate'));
+  api.use('/stories/:storyId/runs/:runId/workspace', requireCapability('review'));
+  api.use('/stories/:storyId/publications', requireCapability('publish'));
+  api.use('/ado/hierarchy', requireCapability('publish'));
+  api.use('/stories/:storyId/runs/:runId/executions', requireCapability('execution-plan'));
+  // R.8B-B1: resources serve analysis, generation and execution planning; any one of them makes them available.
+  const requireAnyCapability = (names: string[]) => (_req: Request, _res: Response, next: NextFunction) => {
+    if (!names.some((n) => config.project.capabilities.includes(n))) { next(new HttpError(403, `Project "${config.project.id}" supports none of ${names.join(', ')}.`, 'capability-unavailable')); return; }
+    next();
+  };
+  api.use('/stories/:storyId/resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
+  api.use('/stories/:storyId/runs/:runId/resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
+
+  api.get('/session', (_req, res) => { res.json({ csrfToken: deps.secrets.csrf, csrfHeader: CSRF_HEADER, actor }); });
+
+  api.get('/settings', (_req, res) => {
+    let defaultStory: { storyId: number; project: string; input: string } | null = null;
+    let defaultStoryError: string | null = null;
+    try { const s = storyFromEnv(config.target, repoRoot); defaultStory = s ? { storyId: s.storyId, project: s.project, input: canonicalInput(s) } : null; } catch (error) { defaultStoryError = (error as Error).message; }
+    res.json({
+      product: productInfo(),
+      project: {
+        id: config.project.id,
+        displayName: config.project.displayName,
+        description: config.project.description,
+        registeredProjects: PROJECTS.map(({ id, displayName }) => ({ id, displayName })),
+        applications: config.project.applications.map((a) => a.displayName),
+        applicationDetails: config.project.applications.map(({ id, displayName }) => ({ id, displayName })),
+        environments: environmentChoices(config.project).map((choice) => {
+          const projectEnvironment = config.project.environments.find((e) => e.id === choice.key);
+          return {
+            id: choice.key, displayName: choice.label, available: Boolean(projectEnvironment),
+            selectable: choice.selectable && Boolean(projectEnvironment), syntheticData: projectEnvironment?.synthetic ?? false,
+            liveValidated: choice.liveValidated, restriction: choice.note,
+          };
+        }),
+        browser: {
+          channel: config.project.browserChannel, label: browserName(config.project.browserChannel),
+          required: config.project.policy.browser.channels.length === 1,
+          requirement: config.project.policy.browser.channelRequirement,
+        },
+        capabilities: PROJECT_CAPABILITIES.map((name) => ({ name, available: config.project.capabilities.includes(name) })),
+        policyVersions: { policy: config.project.policy.version, dataPolicy: config.project.policy.dataPolicy.version },
+        configurationPresence: {
+          adoConfigured: Boolean(tmConfig), adoPatConfigured: Boolean(tmConfig?.pat), claudePathConfigured: Boolean(config.claudePath),
+          applicationUrls: Object.fromEntries(config.project.environments.map((environment) => [environment.id, Object.fromEntries(config.project.applications.map((application) => {
+            const setting = application.urlSettings[environment.id] ?? `${environment.id.toUpperCase()}_${application.id.toUpperCase().replace(/-/g, '_')}`;
+          return [application.id, Boolean((configSources.process[setting] ?? configSources.dotenv[setting])?.trim())];
+          }))])),
+        },
+      },
+      ado: tmConfig ? {
+        organization: tmConfig.organization, project: tmConfig.project, planId: tmConfig.planId, planName: tmConfig.expectedPlanName,
+        patConfigured: Boolean(tmConfig.pat), writesEnabled: tmConfig.allowWrites,
+      } : null,
+      adoError: tmConfigError,
+      storyScope: { organization: config.target.organization, project: config.target.project },
+      defaultStory, defaultStoryEnv: STORY_ENV, defaultStoryError,
+      actor, authorizedReviewers: config.publish.authorizedReviewers, actorAuthorized: config.publish.authorizedReviewers.map((r) => r.toLowerCase()).includes(actor.toLowerCase()),
+      artifactRoot: path.relative(repoRoot, config.artifactRoot) || '.',
+      models: { analysis: config.model, publication: config.publish.model },
+      limits: { maxTestCases: config.generation.maxTestCases, allowTicketValues: config.generation.allowTicketValues, timeoutMs: config.timeoutMs },
+      integrations: { claudeCli: config.claudePath ? 'configured path' : 'resolved from PATH at run time', adoRest: client ? 'available' : 'unavailable (no PAT)', mcpConnector: 'used by Claude sessions (verified per run)' },
+      writeControls: 'Writes need ADO_ALLOW_WRITES=true in .env, an authorized reviewer, an approved plan and an explicit confirmation. These cannot be changed from the browser.',
+      configuration,
+    });
+  });
+
+  api.post('/story/resolve', (req, res) => {
+    const { input } = body(Bodies.input, req);
+    try { const s = resolveInput(input); res.json({ storyId: s.storyId, project: s.project, input: canonicalInput(s) }); } catch (error) { throw new HttpError(400, (error as Error).message); }
+  });
+
+  api.get('/stories', (_req, res) => {
+    res.json(listStories(config.artifactRoot).map((storyId) => { const runs = listRuns(config.artifactRoot, storyId); return { storyId, runs: runs.length, latest: runs.at(-1) ?? null }; }));
+  });
+
+  api.get('/stories/:storyId/runs', (req, res) => { res.json(listRuns(config.artifactRoot, storyParam(req.params.storyId))); });
+
+  const run = (req: Request) => ({ storyId: storyParam(String(req.params.storyId)), runId: runParam(String(req.params.runId)) });
+
+  api.get('/stories/:storyId/runs/:runId', (req, res) => {
+    const { storyId, runId } = run(req);
+    const view = readRunView(config.artifactRoot, storyId, runId);
+    const ws = view.design ? workspaces.read(storyId, runId) : null;
+    res.json(overviewView(view, ws, ws ? workspaces.evaluate(ws) : null, registry.read(storyId)));
+  });
+
+  api.get('/stories/:storyId/runs/:runId/source', (req, res) => {
+    const { storyId, runId } = run(req);
+    const view = readRunView(config.artifactRoot, storyId, runId);
+    if (!view.dossier) throw new HttpError(404, view.tampered.includes('discovery.json') ? 'discovery.json failed hash verification and is withheld.' : 'This run has no discovery data.');
+    res.json(sourceView(view.dossier));
+  });
+
+  api.get('/stories/:storyId/runs/:runId/source/raw', (req, res) => {
+    const { storyId, runId } = run(req);
+    const view = readRunView(config.artifactRoot, storyId, runId);
+    if (!view.dossier) throw new HttpError(404, 'This run has no discovery data.');
+    res.json(view.dossier);
+  });
+
+  api.get('/stories/:storyId/runs/:runId/analysis', (req, res) => {
+    const { storyId, runId } = run(req);
+    const view = readRunView(config.artifactRoot, storyId, runId);
+    res.json({ analysis: view.analysis, valid: view.analysisValid, issues: view.analysisIssues, problems: view.problems });
+  });
+
+  api.get('/stories/:storyId/runs/:runId/design', (req, res) => {
+    const { storyId, runId } = run(req);
+    const view = readRunView(config.artifactRoot, storyId, runId);
+    res.json({ design: view.design, valid: view.designValid, issues: view.designIssues, review: view.review, reviewStatus: view.reviewStatus, status: view.summary.status, statusReasons: view.summary.statusReasons });
+  });
+
+  // ---- supplementary resources (Milestone R.8B-B1): one story-scoped collection shared by Analyze, Generate and Execute
+  // R.8B-B3: the view also says which document sources are available; an unconfigured provider is never offered.
+  const resourcesView = (storyId: number) => ({ ...resources.view(storyId), documentSources: documentSourceAvailability(Boolean(tmConfig && client)) });
+  api.get('/stories/:storyId/resources', (req, res) => { res.json(resourcesView(storyParam(req.params.storyId))); });
+  // R.8B-B2: existing ADO test suites. Read-only provider operations, each started explicitly by the user, against
+  // the configured plan only (no organization, project, plan or URL from the client). Nothing here stores anything.
+  const suiteProvider = () => {
+    const a = ado();
+    return new SuiteProvider({ tm: a.tm, client: a.client, configured: a.tmConfig, target: config.target, now: deps.now });
+  };
+  const suiteOpts = (storyId: number) => ({ storyId, allowTicketValues: config.generation.allowTicketValues });
+  api.post('/stories/:storyId/resources/ado-suite/discover', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const b = body(Bodies.suiteDiscover, req);
+    workspaces.authorize(actor, 'look up an Azure DevOps suite for a supplementary resource');
+    res.json(await suiteProvider().discover(parseSuiteReference(b.suite), suiteOpts(storyId)));
+  });
+  api.post('/stories/:storyId/resources/ado-suite/retrieve', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const b = body(Bodies.suiteRetrieve, req);
+    workspaces.authorize(actor, 'retrieve Azure DevOps test cases for a supplementary resource');
+    const { content: _content, ...preview } = await suiteProvider().retrieve(parseSuiteReference(b.suite), b.caseIds, suiteOpts(storyId));
+    res.json(preview);
+  });
+
+  // R.8B-B3: external documents. Each read is an explicit user action; nothing is stored by a preview.
+  const wikiProvider = () => {
+    const a = ado();
+    return new WikiProvider({ client: a.client, configured: { organization: a.tmConfig.organization, project: a.tmConfig.project }, target: config.target, now: deps.now });
+  };
+  const decodeUpload = (b64: string): Buffer => {
+    if (b64.length % 4 !== 0) throw new HttpError(400, 'The uploaded file is not valid base64.');
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length > DOCUMENT_LIMITS.maxUploadBytes) throw new HttpError(422, `The file is larger than ${DOCUMENT_LIMITS.maxUploadBytes} bytes.`);
+    return buf;
+  };
+  const docOpts = (storyId: number) => ({ storyId, allowTicketValues: config.generation.allowTicketValues, now: deps.now });
+  api.post('/stories/:storyId/resources/external-document/upload/preview', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const b = body(Bodies.docUpload, req);
+    workspaces.authorize(actor, 'import a document for a supplementary resource');
+    const { content: _content, ...preview } = await previewUpload(b.name, decodeUpload(b.dataBase64), docOpts(storyId));
+    res.json(preview);
+  });
+  api.post('/stories/:storyId/resources/external-document/wiki/retrieve', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const b = body(Bodies.docWiki, req);
+    workspaces.authorize(actor, 'retrieve an Azure DevOps Wiki page for a supplementary resource');
+    const ref = parseWikiReference(b, config.target);
+    const { content: _content, ...preview } = await wikiProvider().retrieve(ref, docOpts(storyId));
+    res.json(preview);
+  });
+
+  api.post('/stories/:storyId/resources', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const { suite: ref, document: doc, ...b } = body(Bodies.resAdd, req);
+    if ((b.type === 'ado-suite') !== Boolean(ref)) throw new HttpError(400, b.type === 'ado-suite' ? 'A suite resource needs the suite, the selected cases and the preview you reviewed.' : 'Only a suite resource has suite details.');
+    if ((b.type === 'external-document') !== Boolean(doc)) throw new HttpError(400, b.type === 'external-document' ? 'A document resource needs the document and the preview you reviewed.' : 'Only a document resource has document details.');
+    // The stored content is retrieved again and must match the preview the user reviewed (never taken from the body).
+    const suite = ref ? (workspaces.authorize(actor, 'add a supplementary resource'), await suiteProvider().retrieveForSave(parseSuiteReference(ref.suite), ref.caseIds, ref.expectedRetrievalSha256, suiteOpts(storyId))) : undefined;
+    let document;
+    if (doc) {
+      workspaces.authorize(actor, 'add a supplementary resource');
+      if (doc.source === 'upload') document = await uploadForSave(doc.name, decodeUpload(doc.dataBase64), doc.expectedPreviewSha256, docOpts(storyId));
+      else { const { source: _s, expectedPreviewSha256, ...wref } = doc; document = await wikiProvider().retrieveForSave(parseWikiReference(wref, config.target), expectedPreviewSha256, docOpts(storyId)); }
+    }
+    const e = await resources.add(storyId, { actor, ...b, suite, document });
+    res.status(201).json({ resourceId: e.resourceId, ...resourcesView(storyId) });
+  });
+  api.put('/stories/:storyId/resources/:resourceId', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const resourceId = resourceParam(req.params.resourceId);
+    const { suite: ref, document: doc, ...b } = body(Bodies.resEdit, req);
+    let suite;
+    let document;
+    if (doc) {
+      const source = resources.documentSource(storyId, resourceId);
+      if (!source) throw new HttpError(400, `${resourceId} is not a document resource.`);
+      if (source.kind !== doc.source) throw new HttpError(400, `${resourceId} came from ${source.kind === 'upload' ? 'an uploaded file' : 'an Azure DevOps Wiki page'}; add a new resource for another source.`);
+      workspaces.authorize(actor, 'edit a supplementary resource');
+      // An upload is replaced by the re-sent file; a Wiki page is refreshed from its recorded wiki and page ID.
+      document = doc.source === 'upload'
+        ? await uploadForSave(doc.name, decodeUpload(doc.dataBase64), doc.expectedPreviewSha256, docOpts(storyId))
+        : source.kind === 'ado-wiki' ? await wikiProvider().retrieveForSave({ wiki: source.wikiId, page: { id: source.pageId } }, doc.expectedPreviewSha256, docOpts(storyId)) : undefined;
+    }
+    if (ref) {
+      const source = resources.suiteSource(storyId, resourceId);
+      if (!source) throw new HttpError(400, `${resourceId} is not a suite resource.`);
+      workspaces.authorize(actor, 'edit a supplementary resource');
+      suite = await suiteProvider().retrieveForSave(source.suiteId, ref.caseIds, ref.expectedRetrievalSha256, suiteOpts(storyId));
+    }
+    await resources.edit(storyId, { actor, resourceId, ...b, suite, document });
+    res.json(resourcesView(storyId));
+  });
+  api.post('/stories/:storyId/resources/:resourceId/:action', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const resourceId = resourceParam(req.params.resourceId);
+    const action = req.params.action;
+    if (action === 'accept') { const b = body(Bodies.resAccept, req); await resources.accept(storyId, { actor, resourceId, ...b }); }
+    else if (action === 'reject') { const b = body(Bodies.resReject, req); await resources.reject(storyId, { actor, resourceId, ...b }); }
+    else if (action === 'select') { const b = body(Bodies.rev, req); await resources.select(storyId, { actor, resourceId, ...b }); }
+    else if (action === 'deselect') { const b = body(Bodies.rev, req); await resources.deselect(storyId, { actor, resourceId, ...b }); }
+    else if (action === 'retire') { const b = body(Bodies.resRetire, req); await resources.retire(storyId, { actor, resourceId, ...b }); }
+    else throw new HttpError(404, 'Unknown resource action.');
+    res.json(resourcesView(storyId));
+  });
+  /** A run's frozen snapshot (never the current collection) and what a new plan of the run would use. */
+  api.get('/stories/:storyId/runs/:runId/resources', (req, res) => {
+    const { storyId, runId } = run(req);
+    const view = readRunView(config.artifactRoot, storyId, runId);
+    const r = readRunSnapshot(config.artifactRoot, storyId, runId, view.manifest);
+    const s = r.snapshot;
+    let planning: Record<string, unknown> | null = null;
+    let planningProblem: string | null = null;
+    if (!r.problem) {
+      try {
+        const ctx = buildPlanContext(s, resources.resolve(storyId, ['execution-planning']));
+        planning = { inherited: snapshotSummary(ctx?.inherited?.resources ?? []), additional: snapshotSummary(ctx?.additional?.resources ?? []), excluded: ctx?.additional?.excluded ?? [], digest: ctx?.digest ?? null };
+      } catch (error) { if (!(error instanceof ResourceError)) throw error; planningProblem = error.message; }
+    }
+    res.json({
+      recorded: view.manifest.supplementaryResources !== undefined, problem: r.problem,
+      snapshot: s ? { createdAt: s.createdAt, collectionRevision: s.collectionRevision, stagesRun: s.stagesRun, digest: s.digest, resources: snapshotSummary(s.resources), excluded: s.excluded } : null,
+      planning, planningProblem,
+    });
+  });
+
+  // ---- review workspace
+  const wsView =(storyId: number, runId: string) => {
+    const ws = workspaces.require(storyId, runId);
+    return workspaceView(ws, workspaces.evaluate(ws), readRunView(config.artifactRoot, storyId, runId), registry.read(storyId));
+  };
+
+  api.get('/stories/:storyId/runs/:runId/workspace', (req, res) => {
+    const { storyId, runId } = run(req);
+    const ws = workspaces.read(storyId, runId);
+    if (!ws) { res.json({ workspace: null }); return; }
+    res.json(wsView(storyId, runId));
+  });
+  api.post('/stories/:storyId/runs/:runId/workspace', async (req, res) => {
+    const { storyId, runId } = run(req);
+    await workspaces.init(storyId, runId, actor);
+    res.status(201).json(wsView(storyId, runId));
+  });
+  api.get('/stories/:storyId/runs/:runId/workspace/audit', (req, res) => {
+    const { storyId, runId } = run(req);
+    res.json(workspaces.audit(storyId, runId));
+  });
+  api.post('/stories/:storyId/runs/:runId/workspace/validate/:caseId', (req, res) => {
+    const { storyId, runId } = run(req);
+    const id = req.params.caseId === 'new' ? null : caseParam(req.params.caseId);
+    res.json({ issues: workspaces.validateDraft(storyId, runId, id, body(Bodies.validate, req).content) });
+  });
+  api.put('/stories/:storyId/runs/:runId/workspace/cases/:caseId', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.edit, req);
+    const r = await workspaces.editCase(storyId, runId, { actor, expectedRevision: b.expectedRevision, localCaseId: caseParam(req.params.caseId), expectedCaseRevision: b.expectedCaseRevision, content: b.content });
+    res.json({ issues: r.issues, ...wsView(storyId, runId) });
+  });
+  api.post('/stories/:storyId/runs/:runId/workspace/cases', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.add, req);
+    const r = await workspaces.addManualCase(storyId, runId, { actor, expectedRevision: b.expectedRevision, content: b.content });
+    res.status(201).json({ localCaseId: r.case.localCaseId, issues: r.issues, ...wsView(storyId, runId) });
+  });
+  api.post('/stories/:storyId/runs/:runId/workspace/cases/:caseId/:action', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const localCaseId = caseParam(req.params.caseId);
+    const action = req.params.action;
+    if (action === 'exclude') { const b = body(Bodies.reason, req); await workspaces.excludeCase(storyId, runId, { actor, expectedRevision: b.expectedRevision, localCaseId, reason: b.reason }); }
+    else if (action === 'restore') { const b = body(Bodies.rev, req); await workspaces.restoreCase(storyId, runId, { actor, expectedRevision: b.expectedRevision, localCaseId }); }
+    else if (action === 'revoke') { const b = body(Bodies.reason, req); await workspaces.revokeApproval(storyId, runId, { actor, expectedRevision: b.expectedRevision, localCaseId, reason: b.reason }); }
+    else if (action === 'approve') {
+      const b = body(Bodies.approve, req);
+      await approveOne(storyId, runId, b.expectedRevision, { localCaseId, expectedCaseRevision: b.expectedCaseRevision, expectedContentHash: b.expectedContentHash }, b.note);
+    } else throw new HttpError(404, 'Unknown case action.');
+    res.json(wsView(storyId, runId));
+  });
+
+  /** Approval of one reviewed revision: marks it ready (if needed) and approves it; both are audited. */
+  async function approveOne(storyId: number, runId: string, expectedRevision: number, c: { localCaseId: string; expectedCaseRevision: number; expectedContentHash: string }, note?: string): Promise<number> {
+    let rev = expectedRevision;
+    const current = workspaces.require(storyId, runId).cases.find((x) => x.localCaseId === c.localCaseId);
+    if (current && current.state !== 'ReadyForApproval') {
+      await workspaces.markReady(storyId, runId, { actor, expectedRevision: rev, localCaseId: c.localCaseId, expectedCaseRevision: c.expectedCaseRevision });
+      rev += 1;
+    }
+    await workspaces.approveCase(storyId, runId, { actor, expectedRevision: rev, ...c, note });
+    return rev + 1;
+  }
+
+  api.post('/stories/:storyId/runs/:runId/workspace/approve-selected', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.bulk, req);
+    const ws = workspaces.require(storyId, runId);
+    if (ws.revision !== b.expectedRevision) throw new StaleRevisionError(`Workspace changed since you loaded it (expected revision ${b.expectedRevision}, current ${ws.revision}).`, b.expectedRevision, ws.revision);
+    const ev = workspaces.evaluate(ws);
+    let rev = ws.revision;
+    const approved: string[] = [];
+    const skipped: Array<{ localCaseId: string; reason: string }> = [];
+    for (const c of b.cases) {
+      const wc = ws.cases.find((x) => x.localCaseId === c.localCaseId);
+      const reasons = !wc ? ['not in this workspace'] : wc.state === 'Approved' ? ['already approved'] : ev.readiness[c.localCaseId]?.ready ? [] : ev.readiness[c.localCaseId]?.reasons ?? ['not ready'];
+      if (wc && (wc.revision !== c.expectedCaseRevision || wc.contentHash !== c.expectedContentHash)) reasons.push('changed since you loaded it');
+      if (reasons.length) { skipped.push({ localCaseId: c.localCaseId, reason: reasons.join('; ') }); continue; }
+      try { rev = await approveOne(storyId, runId, rev, c); approved.push(c.localCaseId); } catch (error) {
+        skipped.push({ localCaseId: c.localCaseId, reason: (error as Error).message });
+        rev = workspaces.require(storyId, runId).revision;
+      }
+    }
+    res.json({ approved, skipped, ...wsView(storyId, runId) });
+  });
+
+  api.post('/stories/:storyId/runs/:runId/workspace/findings/:findingId/resolve', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.resolve, req);
+    await workspaces.resolveFinding(storyId, runId, { actor, expectedRevision: b.expectedRevision, findingId: findingParam(req.params.findingId), kind: b.kind, rationale: b.rationale });
+    res.json(wsView(storyId, runId));
+  });
+  api.post('/stories/:storyId/runs/:runId/workspace/clarifications', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.clarify, req);
+    await workspaces.addClarification(storyId, runId, { actor, expectedRevision: b.expectedRevision, text: b.text, relatesTo: b.relatesTo });
+    res.json(wsView(storyId, runId));
+  });
+  api.post('/stories/:storyId/runs/:runId/workspace/reassess', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.reassess, req);
+    await workspaces.recordStoryReassessment(storyId, runId, { actor, expectedRevision: b.expectedRevision, toRevision: b.toRevision, rationale: b.rationale });
+    res.json(wsView(storyId, runId));
+  });
+  api.put('/stories/:storyId/runs/:runId/workspace/destination', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.destination, req);
+    await workspaces.saveDestination(storyId, runId, { actor, expectedRevision: b.expectedRevision, destination: b.destination });
+    res.json(wsView(storyId, runId));
+  });
+
+  // ---- jobs (Claude workflows)
+  api.post('/jobs/analyze', (req, res) => {
+    const input = resolveOrThrow(body(Bodies.input, req).input);
+    const job = jobs.submit({ kind: 'analyze', storyId: input.storyId }, async (ctx) => {
+      const r = await analyzeStory(input, config, { run: jobRunner(ctx), executable: deps.claudeExecutable });
+      const runId = r.artifactDir ? path.basename(r.artifactDir) : null;
+      return { state: runStatusToJob(r.status, r.failure?.kind), runId, result: { status: r.status, issues: r.issues.length }, error: r.failure?.message ?? null };
+    });
+    res.status(202).json(job);
+  });
+  api.post('/jobs/generate', (req, res) => {
+    const input = resolveOrThrow(body(Bodies.input, req).input);
+    const job = jobs.submit({ kind: 'generate', storyId: input.storyId }, async (ctx) => {
+      const r = await generateForStory(input, config, 'generate', { run: jobRunner(ctx), executable: deps.claudeExecutable });
+      const runId = r.artifactDir ? path.basename(r.artifactDir) : null;
+      // Incomplete (CLI exit code 3) keeps every generated case reviewable.
+      return { state: runStatusToJob(r.status, r.failure?.kind), runId, result: { status: r.status, statusReasons: r.statusReasons, testCases: r.design?.testCases.length ?? 0 }, error: r.failure?.message ?? null };
+    });
+    res.status(202).json(job);
+  });
+  api.post('/stories/:storyId/runs/:runId/workspace/review', (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.rev, req);
+    const current = workspaces.require(storyId, runId);
+    // Checked before queueing so a stale page gets an immediate 409 instead of a failed job (re-checked by the service).
+    if (current.revision !== b.expectedRevision) throw new StaleRevisionError(`Workspace changed since you loaded it (expected revision ${b.expectedRevision}, current ${current.revision}).`, b.expectedRevision, current.revision);
+    const job = jobs.submit({ kind: 'review', storyId, runId }, async (ctx) => {
+      const reviewer = new WorkspaceService(config, { now: deps.now, run: jobRunner(ctx), executable: deps.claudeExecutable });
+      const r = await reviewer.runAdditionalReview(storyId, runId, { actor, expectedRevision: b.expectedRevision });
+      return { state: r.status === 'complete' ? 'completed' : runStatusToJob('failed', r.outcome.failure?.kind), runId, result: { reviewId: r.reviewId, status: r.status, findings: r.findings.length }, error: r.status === 'complete' ? null : r.outcome.failure?.message ?? `review ${r.status}` };
+    });
+    res.status(202).json(job);
+  });
+
+  function resolveOrThrow(raw: string): StoryInput {
+    try { return resolveInput(raw); } catch (error) { throw new HttpError(400, (error as Error).message); }
+  }
+
+  api.get('/jobs', (_req, res) => { res.json(jobs.list(config.project.id).map(({ logs, ...j }) => ({ ...j, logCount: logs.length }))); });
+  api.get('/jobs/:jobId', (req, res) => {
+    const job = jobs.get(jobParam(req.params.jobId), config.project.id);
+    if (!job) throw new HttpError(404, 'Job not found.');
+    res.json(job);
+  });
+  api.post('/jobs/:jobId/cancel', (req, res) => {
+    const id = jobParam(req.params.jobId);
+    if (!jobs.get(id, config.project.id)) throw new HttpError(404, 'Job not found.');
+    res.json(jobs.cancel(id, config.project.id));
+  });
+  api.get('/jobs/:jobId/events', (req, res) => {
+    const id = jobParam(req.params.jobId);
+    const job = jobs.get(id, config.project.id);
+    if (!job) throw new HttpError(404, 'Job not found.');
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+    const send = (type: string, data: unknown): void => { res.write(`event: ${type}\ndata: ${scrub(JSON.stringify(data))}\n\n`); };
+    const { logs, ...state } = job;
+    send('state', state);
+    for (const l of logs) send('log', l);
+    const unsubscribe = jobs.subscribe(id, (e) => send(e.type, e.data), config.project.id);
+    const heartbeat = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
+    req.on('close', () => { clearInterval(heartbeat); unsubscribe(); });
+  });
+
+  // ---- execution planning and approval (Milestone 4B.1) and execution (Milestone 4B.2). Nothing here
+  // writes to Azure DevOps. Execution runs only approved cases, through the engine and its gateway.
+  const executions = (ctx?: JobContext) => new ExecutionPlanService(config, workspaces, registry, { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
+  const exec = (req: Request) => ({ ...run(req), executionId: execParam(String(req.params.executionId)) });
+  const engine = (ctx?: JobContext) => new ExecutionEngine(config, executions(ctx), workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, run: ctx ? jobRunner(ctx) : baseRun, ...deps.executionEngine });
+  const envInfo = (key: string) => {
+    try {
+      const b = loadEnvironmentBrowserConfig(key, browserEnvSources(repoRoot, process.env, config.project), repoRoot, undefined, config.project);
+      return { configured: true, applications: Object.values(b.apps).map((a) => ({ id: a.key, label: a.label })), error: null };
+    } catch {
+      return { configured: false, applications: [], error: `${key} application settings could not be validated.` };
+    }
+  };
+  const browserInfo = () => ({
+    channel: config.project.browserChannel, label: browserName(config.project.browserChannel), mandatory: config.project.policy.browser.channels.length === 1,
+    installedVersion: config.project.browserChannel === 'msedge' ? (deps.edgeVersion ?? edgeVersion)() : null,
+    environments: Object.fromEntries(config.project.environments.map((e) => [e.id, { ...envInfo(e.id), liveValidated: e.liveValidated }])),
+  });
+
+  api.get('/stories/:storyId/runs/:runId/executions', (req, res) => {
+    const { storyId, runId } = run(req);
+    const svc = executions();
+    res.json({ context: svc.context(storyId, runId), browser: browserInfo(), executions: svc.list(storyId, runId), executionEngine: `available (Milestone 4B.2): approved cases only, ${browserName(config.project.browserChannel)}, no Azure DevOps writes` });
+  });
+  api.get('/stories/:storyId/runs/:runId/executions/:executionId', (req, res) => { res.json(executions().read(exec(req))); });
+  api.get('/stories/:storyId/runs/:runId/executions/:executionId/audit', (req, res) => { res.json(executions().audit(exec(req))); });
+
+  api.post('/stories/:storyId/runs/:runId/executions', (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.execGenerate, req);
+    executions().preflight({ storyId, runId, environment: b.environment, caseIds: b.caseIds });
+    const job = jobs.submit({ kind: 'execution-plan', storyId, runId }, async (ctx) => {
+      ctx.stage('execution planning');
+      const r = await executions(ctx).generate({ storyId, runId, environment: b.environment, caseIds: b.caseIds, actor, signal: ctx.signal });
+      return { state: 'completed', runId, result: { executionId: r.executionId, cases: r.plan.cases.length, revision: r.plan.revision }, error: null };
+    });
+    res.status(202).json(job);
+  });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/cases/:caseId/regenerate', (req, res) => {
+    const k = exec(req);
+    const localCaseId = caseParam(req.params.caseId);
+    const b = body(Bodies.execRev, req);
+    const job = jobs.submit({ kind: 'execution-plan', storyId: k.storyId, runId: k.runId }, async (ctx) => {
+      ctx.stage(`regenerating the plan entry for ${localCaseId}`);
+      const v = await executions(ctx).regenerateEntry({ ...k, actor, expectedPlanRevision: b.expectedPlanRevision, localCaseId, signal: ctx.signal });
+      return { state: 'completed', runId: k.runId, result: { executionId: k.executionId, localCaseId, revision: v.plan.revision }, error: null };
+    });
+    res.status(202).json(job);
+  });
+  api.put('/stories/:storyId/runs/:runId/executions/:executionId/cases/:caseId', async (req, res) => {
+    const b = body(Bodies.execEdit, req);
+    res.json(await executions().editEntry({ ...exec(req), actor, expectedPlanRevision: b.expectedPlanRevision, localCaseId: caseParam(req.params.caseId), expectedEntryRevision: b.expectedEntryRevision, draft: b.draft }));
+  });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/approve-read-only', async (req, res) => {
+    const b = body(Bodies.execBulk, req);
+    const r = await executions().approveReadOnly({ ...exec(req), actor, expectedPlanRevision: b.expectedPlanRevision, cases: b.cases, note: b.note });
+    res.json({ approved: r.approved, skipped: r.skipped, ...r.view });
+  });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/cases/:caseId/:action', async (req, res) => {
+    const k = { ...exec(req), actor };
+    const localCaseId = caseParam(req.params.caseId);
+    const action = req.params.action;
+    if (action === 'approve') { const b = body(Bodies.execApprove, req); res.json(await executions().approveCase({ ...k, expectedPlanRevision: b.expectedPlanRevision, localCaseId, expectedEntryHash: b.expectedEntryHash, note: b.note })); }
+    else if (action === 'revoke') { const b = body(Bodies.execRevoke, req); res.json(await executions().revoke({ ...k, localCaseId, actionId: null, reason: b.reason })); }
+    else if (action === 'exclude') { const b = body(Bodies.execReason, req); res.json(await executions().excludeCase({ ...k, expectedPlanRevision: b.expectedPlanRevision, localCaseId, reason: b.reason })); }
+    else if (action === 'restore') { const b = body(Bodies.execRev, req); res.json(await executions().restoreCase({ ...k, expectedPlanRevision: b.expectedPlanRevision, localCaseId })); }
+    else throw new HttpError(404, 'Unknown plan entry action.');
+  });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/cases/:caseId/actions/:actionId/:action', async (req, res) => {
+    const k = { ...exec(req), actor };
+    const localCaseId = caseParam(req.params.caseId);
+    const actionId = actionParam(req.params.actionId);
+    if (!actionId.startsWith(`${localCaseId}-`)) throw new HttpError(400, 'The action does not belong to this case.');
+    const action = req.params.action;
+    if (action === 'approve') {
+      const b = body(Bodies.execApproveAction, req);
+      res.json(await executions().approveAction({ ...k, expectedPlanRevision: b.expectedPlanRevision, localCaseId, actionId, expectedActionHash: b.expectedActionHash, acknowledgedSideEffects: b.acknowledgedSideEffects, destructiveConfirmation: b.destructiveConfirmation, rationale: b.rationale, note: b.note }));
+    } else if (action === 'assess') {
+      const b = body(Bodies.execAssess, req);
+      res.json(await executions().assessAction({ ...k, expectedPlanRevision: b.expectedPlanRevision, localCaseId, actionId, kind: b.kind, rationale: b.rationale }));
+    } else if (action === 'revoke') {
+      const b = body(Bodies.execRevoke, req);
+      res.json(await executions().revoke({ ...k, localCaseId, actionId, reason: b.reason }));
+    } else throw new HttpError(404, 'Unknown action operation.');
+  });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/reassess-data-policy', async (req, res) => {
+    const b = body(Bodies.execRev, req);
+    res.json(await executions().reassessDataPolicy({ ...exec(req), actor, expectedPlanRevision: b.expectedPlanRevision }));
+  });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/amendments/:amendmentId/:action', async (req, res) => {
+    const k = { ...exec(req), actor };
+    const amendmentId = String(req.params.amendmentId);
+    if (!/^XM-\d{4}$/.test(amendmentId)) throw new HttpError(400, 'Invalid amendment ID.');
+    if (req.params.action === 'accept') { const b = body(Bodies.execAmend, req); res.json(await executions().acceptAmendment({ ...k, amendmentId, expectedPlanRevision: b.expectedPlanRevision, note: b.note })); }
+    else if (req.params.action === 'decline') { const b = body(Bodies.execDecline, req); res.json(await executions().declineAmendment({ ...k, amendmentId, note: b.note })); }
+    else throw new HttpError(404, 'Unknown amendment operation.');
+  });
+
+  // Execution (Milestone 4B.2): results are read-only; a run executes only approved cases.
+  api.get('/stories/:storyId/runs/:runId/executions/:executionId/results', (req, res) => {
+    const k = exec(req);
+    const e = engine();
+    const r = e.readiness(k);
+    res.json({
+      results: e.results(k),
+      evidence: e.evidenceIndex(k).items,
+      amendments: executions().amendments(k).records,
+      readiness: { runnable: r.runnable.map((x) => x.localCaseId), skipped: r.skipped, blockers: r.blockers },
+    });
+  });
+  api.get('/stories/:storyId/runs/:runId/executions/:executionId/evidence/:evidenceId', (req, res) => {
+    const evidenceId = String(req.params.evidenceId);
+    if (!EVIDENCE_ID.test(evidenceId)) throw new HttpError(400, 'Invalid evidence ID.');
+    const { item, file } = engine().evidence(exec(req), evidenceId);
+    const data = readFileSync(file);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `inline; filename="${item.evidenceId}.${item.type === 'screenshot' ? 'png' : 'txt'}"`);
+    if (item.type === 'screenshot') res.type('image/png').send(data);
+    else res.type('text/plain; charset=utf-8').send(scrub(data.toString('utf8')));
+  });
+  api.post('/stories/:storyId/runs/:runId/executions/:executionId/run', requireCapability('execute'), (req, res) => {
+    const k = exec(req);
+    const b = body(Bodies.execRun, req);
+    if (!b.retryOf) {
+      const r = engine().readiness(k, b.caseIds);
+      if (r.blockers.length) throw new ExecutionError('invalid-state', r.blockers.join(' '));
+      if (!r.runnable.length) throw new ExecutionError('invalid-state', `No approved case is ready to execute: ${r.skipped.map((s) => `${s.localCaseId}: ${s.reason}`).join(' | ')}`);
+    }
+    const job = jobs.submit({ kind: 'execution-run', storyId: k.storyId, runId: k.runId }, async (ctx) => {
+      ctx.stage('test execution');
+      const a = await engine(ctx).execute({
+        ...k, actor, caseIds: b.caseIds, retryOf: b.retryOf, signal: ctx.signal,
+        onUpdate: (x) => { if (x.current) ctx.stage(`${x.current.localCaseId}: ${x.current.phase}${x.current.actionId ? ` (${x.current.actionId})` : ''}`); },
+      });
+      const state = a.status === 'failed' ? 'failed' : a.status === 'cancelled' ? 'cancelled' : a.counts.Passed === a.cases.length ? 'completed' : 'incomplete';
+      return { state, runId: k.runId, result: { executionId: k.executionId, attemptId: a.attemptId, status: a.status, counts: a.counts }, error: a.error };
+    });
+    res.status(202).json(job);
+  });
+
+  // ---- Milestone 4B.4: publication of one selected, completed attempt's Passed and Failed outcomes to the
+  // existing ADO test points. The target comes only from the persisted result and the verified publication
+  // registry; the client supplies the attempt, the confirmed preview hash and the override decision.
+  const resultPublications = () => new ResultPublicationService({ config, plans: executions(), engine: engine(), registry, workspaces, ado: () => { const a = ado(); return { tmConfig: a.tmConfig, client: a.client, tm: a.tm }; }, now: deps.now });
+  const attemptParam = (raw: string): string => { if (!ATTEMPT_ID.test(raw)) throw new HttpError(400, 'Invalid attempt ID.'); return raw; };
+  const resultPub = '/stories/:storyId/runs/:runId/executions/:executionId/attempts/:attemptId/result-publication';
+  api.get(resultPub, requireCapability('publish'), (req, res) => {
+    const s = resultPublications().status(exec(req), attemptParam(String(req.params.attemptId)));
+    res.json({ ...s, writesEnabled: Boolean(tmConfig?.allowWrites), adoAvailable: Boolean(tmConfig && client), actorAuthorized: config.publish.authorizedReviewers.map((r) => r.toLowerCase()).includes(actor.toLowerCase()) });
+  });
+  api.post(`${resultPub}/preview`, requireCapability('publish'), async (req, res) => {
+    body(Bodies.resultPreview, req);
+    res.json(await resultPublications().preview(exec(req), attemptParam(String(req.params.attemptId))));
+  });
+  api.post(`${resultPub}/apply`, requireCapability('publish'), async (req, res) => {
+    const b = body(Bodies.resultApply, req);
+    res.json(await resultPublications().apply(exec(req), { attemptId: attemptParam(String(req.params.attemptId)), actor, previewSha256: b.previewSha256, overrideNewer: b.overrideNewer }));
+  });
+
+  // ---- Milestone 5: consolidated QA report (PDF). Local only: it reads the stored records of one explicitly
+  // selected run (and optionally one plan and attempt), renders offline and writes only to the run's reports/
+  // folder. It needs no Azure DevOps configuration and never contacts ADO, Claude or an application browser.
+  const reports = () => new ReportService({ config, render: deps.reportRenderer, now: deps.now });
+  const reportView = (e: { record: import('../report/service').ReportRecord; valid: boolean; issue: string | null }) => ({
+    reportId: e.record.reportId, file: e.record.file, generatedAt: e.record.generatedAt, executionId: e.record.executionId, attemptId: e.record.attemptId,
+    sha256: e.record.sha256, bytes: e.record.bytes, pages: e.record.pages, sections: e.record.sections, valid: e.valid, issue: e.issue,
+  });
+  api.get('/stories/:storyId/runs/:runId/reports', (req, res) => {
+    const { storyId, runId } = run(req);
+    res.json({ reports: reports().list(storyId, runId).map(reportView) });
+  });
+  api.post('/stories/:storyId/runs/:runId/reports', async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.report, req);
+    if (b.attemptId && !b.executionId) throw new HttpError(400, 'An attempt can only be selected together with its execution plan.');
+    const r = await reports().generate({ storyId, runId, executionId: b.executionId ?? null, attemptId: b.attemptId ?? null });
+    res.status(201).json({ report: reportView({ record: r.record, valid: true, issue: null }), limitations: r.model.issues });
+  });
+  api.get('/stories/:storyId/runs/:runId/reports/:reportId', (req, res) => {
+    const { storyId, runId } = run(req);
+    const reportId = String(req.params.reportId);
+    if (!REPORT_ID.test(reportId)) throw new HttpError(400, 'Invalid report ID.');
+    const { record, file } = reports().file(storyId, runId, reportId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${record.file}"`);
+    res.type('application/pdf').send(readFileSync(file));
+  });
+
+  // ---- Azure DevOps (REST, read) and publication
+  api.get('/ado/hierarchy', async (_req, res) => {
+    const { tm, tmConfig: t } = ado();
+    const h = await tm.getHierarchy();
+    res.json({ organization: t.organization, project: t.project, plan: h.plan, suites: h.suites, warnings: h.warnings });
+  });
+
+  api.get('/stories/:storyId/registry', (req, res) => { res.json(registry.read(storyParam(req.params.storyId))); });
+  api.get('/stories/:storyId/publications', (req, res) => { res.json(listPublications(config.artifactRoot, storyParam(req.params.storyId), config.project)); });
+
+  api.post('/stories/:storyId/publications/preview', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const { runId } = body(Bodies.preview, req);
+    const ws = workspaces.require(storyId, runId);
+    const { planner } = ado();
+    const d = ws.publicationDestination ?? {};
+    const plan = await planner.build({ storyId, runId, actor, request: { suite: d.suite, newSuiteName: d.newSuiteName, parentSuite: d.parentSuite, configurationIds: d.configurationIds } });
+    res.json({ plan, planSha256: hashOf(plan) });
+  });
+
+  api.get('/stories/:storyId/publications/:publicationId', (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const publicationId = pubParam(req.params.publicationId);
+    ado();
+    // Milestone R.8C: the listing's validation (readPublicationRecord): authoritative schemas, folder, story, run,
+    // project and plan-hash identities, approval and results bindings and result case membership, read through
+    // ReadOnlyTree. A malformed or inconsistent record is a sanitized 422; nothing is repaired.
+    const r = readPublicationRecord(config.artifactRoot, storyId, publicationId, config.project);
+    if (!r) throw new PublicationError('not-found', `Publication ${publicationId} does not exist for story ${storyId}.`);
+    if (!r.entry.valid) throw new HttpError(422, `Publication ${publicationId} cannot be shown: ${r.entry.issues.join(' ')} The stored records were not changed.`, 'publication-invalid');
+    res.json({ plan: r.plan, planSha256: r.planSha256, approval: r.approval, results: r.results });
+  });
+
+  api.post('/stories/:storyId/publications/:publicationId/approve', (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const publicationId = pubParam(req.params.publicationId);
+    const b = body(Bodies.pubApprove, req);
+    const { planner } = ado();
+    res.json(planner.approve({ storyId, publicationId, planSha256: b.planSha256, actor, extendIds: b.extendIds, reuseLinkIds: b.reuseLinkIds, suiteCreation: b.suiteCreation, note: b.note }));
+  });
+
+  api.post('/stories/:storyId/publications/:publicationId/apply', async (req, res) => {
+    const storyId = storyParam(req.params.storyId);
+    const publicationId = pubParam(req.params.publicationId);
+    const b = body(Bodies.apply, req);
+    const { planner, tm, client: c, tmConfig: t } = ado();
+    if (!t.allowWrites) throw new PublicationError('writes-disabled', 'ADO_ALLOW_WRITES is not true; the workspace is read-only (dry run). It can only be enabled in .env by the user.');
+    const { sha256 } = planner.readPlan(storyId, publicationId);
+    if (sha256 !== b.planSha256) throw new PublicationError('stale', 'The plan you confirmed is not the stored plan; reload it.');
+    const approval = planner.readApproval(storyId, publicationId);
+    if (!approval || approval.planSha256 !== sha256) throw new PublicationError('unauthorized', 'This plan has not been approved.');
+    const job = jobs.submit({ kind: 'publish', storyId, publicationId, cancelMode: 'between-write-phases' }, async (ctx) => {
+      ctx.stage('publication');
+      const writer = deps.writerFactory ? deps.writerFactory(jobRunner(ctx)) : new ClaudeMcpWriter(config, { run: jobRunner(ctx), executable: deps.claudeExecutable });
+      const executor = new PublicationExecutor({ config, tmConfig: t, client: c, tm, workspaces, registry, planner, writer, now: deps.now });
+      const r = await executor.apply({ storyId, publicationId, apply: true, actor, shouldStop: ctx.cancelRequested, onProgress: (m) => ctx.stage(m) });
+      return {
+        state: r.cancelled ? 'cancelled' : r.status === 'complete' ? 'completed' : r.status === 'partial' ? 'incomplete' : 'failed',
+        result: { status: r.status, cancelled: r.cancelled, published: r.cases.filter((x) => x.outcome === 'published').length, failed: r.cases.filter((x) => x.outcome === 'failed').length },
+        error: r.errors.length ? r.errors.join(' | ') : null,
+      };
+    });
+    res.status(202).json(job);
+  });
+
+  app.use('/api', api);
+  app.use('/api', (_req, res) => { res.status(404).json({ error: 'Unknown API endpoint.' }); });
+
+  if (deps.staticDir) {
+    // Only the built UI is served; artifacts and repository files are reachable through the API alone.
+    app.use(express.static(deps.staticDir, { index: 'index.html', dotfiles: 'deny', fallthrough: true, redirect: false }));
+    // Client-side routes (no file extension) get the app shell; anything else that is not a built file is 404.
+    app.get(/^\/(?!api\/)[^.]*$/, (_req, res) => { res.sendFile(path.join(deps.staticDir!, 'index.html')); });
+    app.use((_req, res) => { res.status(404).type('text/plain').send('Not found.'); });
+  }
+
+  // Error mapping: messages are already redacted by the services; the PAT check above applies too.
+  app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const { status, message, code } = mapError(error);
+    // Unexpected errors are reported generically to the browser and logged (scrubbed) on the console.
+    if (status === 500) console.error(`Unexpected error on ${req.method} ${req.path}: ${scrub(error instanceof Error ? error.stack ?? error.message : String(error))}`);
+    res.status(status).json({ error: client ? client.redact(message) : message, code });
+  });
+
+  return { app, jobs, config, actor };
+}
+
+export function mapError(error: unknown): { status: number; message: string; code: string } {
+  if (error instanceof HttpError) return { status: error.status, message: error.message, code: error.code };
+  if (error instanceof ZodError) return { status: 400, message: `Invalid request: ${error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ')}`, code: 'invalid-request' };
+  if (error instanceof SyntaxError) return { status: 400, message: 'Malformed JSON body.', code: 'invalid-request' };
+  if (error instanceof StaleRevisionError) return { status: 409, message: error.message, code: 'stale' };
+  if (error instanceof JobConflictError) return { status: 409, message: error.message, code: 'job-conflict' };
+  if (error instanceof WorkspaceError) {
+    const status = { 'not-found': 404, exists: 409, 'invalid-input': 400, 'invalid-state': 409, 'validation-failed': 422, blocked: 422, unauthorized: 403 }[error.code];
+    return { status, message: error.message, code: error.code };
+  }
+  if (error instanceof PublicationError) {
+    const status = { 'run-selection': 400, 'not-found': 404, invalid: 400, blocked: 422, stale: 409, unauthorized: 403, 'writes-disabled': 403 }[error.code];
+    return { status, message: error.message, code: error.code };
+  }
+  if (error instanceof ResultPublicationError) {
+    const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, stale: 409, blocked: 422, unauthorized: 403, 'writes-disabled': 403, 'nothing-to-publish': 409 }[error.code];
+    return { status, message: error.message, code: error.code };
+  }
+  if (error instanceof ExecutionError) {
+    const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, blocked: 422, unauthorized: 403, 'planner-failed': 502 }[error.code];
+    return { status, message: error.message, code: error.code };
+  }
+  if (error instanceof ResourceError) {
+    const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, limit: 422 }[error.code];
+    return { status, message: error.message, code: error.code };
+  }
+  if (error instanceof ReportError) {
+    const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409 }[error.code];
+    return { status, message: error.message, code: `report-${error.code}` };
+  }
+  if (error instanceof PdfRenderError) return { status: 500, message: error.message, code: 'report-render' };
+  if (error instanceof SnapshotError) return { status: 409, message: error.message, code: 'resource-snapshot' };
+  if (error instanceof SuiteSourceError) return { status: SUITE_ERROR_STATUS[error.code], message: error.message, code: `suite-${error.code}` };
+  if (error instanceof DocumentSourceError) return { status: DOCUMENT_ERROR_STATUS[error.code], message: error.message, code: `document-${error.code}` };
+  if (error instanceof InputError) return { status: 400, message: error.message, code: 'invalid-input' };
+  if (error instanceof RunLoadError) return { status: 404, message: error.message, code: 'run' };
+  if (error instanceof StoreError) return { status: 400, message: error.message, code: 'store' };
+  if (error instanceof TestManagementError) return { status: 422, message: error.message, code: error.code };
+  if (error instanceof AdoApiError) return { status: 502, message: `Azure DevOps request failed: ${error.message}`, code: error.kind };
+  return { status: 500, message: 'Internal error.', code: 'internal' };
+}
