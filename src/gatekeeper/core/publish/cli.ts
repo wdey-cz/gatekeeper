@@ -2,12 +2,15 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { AdoApiError, AdoClient } from '../../../utils/ado/adoClient';
 import { TestManagementError, TestManagementService } from '../../../utils/ado/testManagement';
-import { ConfigError, describeConfig, loadTestManagementConfig, MissingPatError, readEnvSources, requirePat, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
+import { describeConfig, loadAdoConnection, MissingPatError, readEnvSources, requirePat, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
+import { ConfigError } from '../../../utils/ado/testManagementConfig';
 import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from '../config';
+import { AdoProjectError, resolveStoryForCommand } from '../adoTargets';
 import { InputError, STORY_ENV, storyFromEnv } from '../input';
+import { AdoTargetService } from './adoTarget';
 import { PublicationExecutor, type PublicationResults } from './execute';
 import { ClaudeMcpWriter, type McpWriter } from './mcpWriter';
-import { PublicationError, PublicationPlanner, selectRun, type PublicationPlan } from './plan';
+import { PublicationError, PublicationPlanner, readStoredPlan, selectRun, type PublicationPlan } from './plan';
 import { RegistryStore } from './registry';
 import { listRuns } from './runs';
 import { assertRunId, hashOf, StaleRevisionError, StoreError } from './store';
@@ -44,7 +47,7 @@ export interface CliDeps {
 
 interface Parsed { positionals: string[]; values: Record<string, string>; flags: Set<string> }
 
-export const VALUE_OPTS: ReadonlySet<string> = new Set(['--run', '--case', '--file', '--reason', '--expected-revision', '--expected-case-revision', '--expected-hash', '--note', '--finding', '--kind', '--rationale', '--revision', '--suite', '--new-suite', '--parent', '--configurations', '--publication', '--plan-sha', '--approve-extend', '--approve-link']);
+export const VALUE_OPTS: ReadonlySet<string> = new Set(['--run', '--case', '--file', '--reason', '--expected-revision', '--expected-case-revision', '--expected-hash', '--note', '--finding', '--kind', '--rationale', '--revision', '--suite', '--new-suite', '--parent', '--configurations', '--publication', '--plan-sha', '--approve-extend', '--approve-link', '--confirm-suite']);
 const FLAG_OPTS = new Set(['--json', '--apply', '--approve-suite-creation']);
 
 export function parse(argv: readonly string[]): Parsed {
@@ -82,6 +85,19 @@ function storyArg(raw: string | undefined, deps: CliDeps, io: Io): number {
 `);
   return fromEnv.storyId;
 }
+/**
+ * The story and the configuration to use for it. With several configured projects the project comes from the
+ * story: a full URL, or a bare ID whose stored runs record the project. It is never guessed.
+ */
+function storyAndConfig(raw: string | undefined, deps: CliDeps, io: Io): { storyId: number; config: GatekeeperConfig } {
+  const base = gatekeeperConfig(deps);
+  if (base.targets.length > 1) {
+    const r = resolveStoryForCommand(raw === undefined ? [] : [raw], base, 'existing', deps.repoRoot ?? process.cwd(), deps.env ?? process.env);
+    if (r.input.source === 'env') io.err(`Using story ${r.input.storyId} from ${STORY_ENV}.\n`);
+    return { storyId: r.input.storyId, config: r.config };
+  }
+  return { storyId: storyArg(raw, deps, io), config: base };
+}
 const caseRef = (raw: string): string => { if (!/^TC-\d{3,}$/.test(raw)) throw new UsageError('--case must be a local case ID such as TC-001.'); return raw; };
 const readJsonArg = (file: string, repoRoot: string): unknown => {
   const full = path.resolve(repoRoot, file);
@@ -96,7 +112,7 @@ function gatekeeperConfig(deps: CliDeps): GatekeeperConfig {
 }
 
 function codeFor(error: unknown): number {
-  if (error instanceof UsageError || error instanceof InputError) return EXIT.usage;
+  if (error instanceof UsageError || error instanceof InputError || error instanceof AdoProjectError) return EXIT.usage;
   if (error instanceof MissingPatError) return EXIT.auth;
   if (error instanceof ConfigError) return EXIT.usage;
   if (error instanceof StaleRevisionError) return EXIT.stale;
@@ -150,7 +166,7 @@ function renderPlan(plan: PublicationPlan, sha: string): string[] {
   const lines = [
     `Publication plan ${plan.publicationId} for story ${plan.storyId} "${plan.story.title ?? '?'}" (live revision ${plan.story.liveRevision ?? '?'}, designed from ${plan.story.analysedRevision ?? '?'})`,
     `Run ${plan.generationRunId} (${plan.runStatus}); workspace revision ${plan.workspaceRevision}`,
-    `Destination: ${d.organization}/${d.project}, plan ${d.planId} "${d.planName}"; application suite ${d.parentSuite ? `${d.parentSuite.id} ${d.parentSuite.path}` : 'not derived'}`,
+    `Destination: ${d.organization}/${d.project}, plan ${d.planId} "${d.planName}"; ${plan.adoTarget ? `selected parent suite ${plan.adoTarget.suiteId} ${plan.adoTarget.suitePath} (destination record revision ${plan.adoTarget.revision})` : `application suite ${d.parentSuite ? `${d.parentSuite.id} ${d.parentSuite.path}` : 'not derived'}`}`,
     d.mode === 'existing'
       ? `  Suite: reuse existing static suite ${d.suite ? `${d.suite.id} ${d.suite.path}` : '(unresolved)'} [${d.source}: ${d.rationale}]`
       : `  Suite: CREATE new static suite "${d.proposedSuite?.name}" under ${d.proposedSuite?.parentId} ${d.proposedSuite?.parentPath} [${d.source}: ${d.rationale}]`,
@@ -182,7 +198,7 @@ function renderPlan(plan: PublicationPlan, sha: string): string[] {
     const ext = plan.cases.filter((c) => c.extend).map((c) => c.extend!.adoTestCaseId);
     const links = plan.cases.filter((c) => c.relationship.status === 'needs-approval').flatMap((c) => c.relationship.targets);
     lines.push(`Approve: sm1:publish -- approve ${plan.storyId} --publication ${plan.publicationId} --plan-sha ${sha}${plan.writes.suiteCreation ? ' --approve-suite-creation' : ''}${ext.length ? ` [--approve-extend ${ext.join(',')}]` : ''}${links.length ? ` [--approve-link ${links.join(',')}]` : ''}`);
-    lines.push(`Then:    sm1:publish -- ${plan.storyId} --publication ${plan.publicationId} --apply`);
+    lines.push(`Then:    sm1:publish -- ${plan.storyId} --publication ${plan.publicationId} --apply${plan.adoTarget ? ` --confirm-suite ${plan.adoTarget.suiteId}` : ' --confirm-suite <selected suite ID>'}`);
   } else lines.push('The plan has blockers and cannot be approved.');
   return lines;
 }
@@ -208,9 +224,8 @@ export async function runWorkspaceCli(argv: readonly string[], io: Io, deps: Cli
     json = p.flags.has('--json');
     const [command, storyRaw] = p.positionals;
     if (!command) throw new UsageError('Usage: sm1:workspace -- <list-runs|init|show|edit|add-case|exclude|restore|ready|approve|revoke|resolve|reassess|review|audit> <storyId> [--run <runId>] ...');
-    const config = gatekeeperConfig(deps);
+    const { storyId, config } = storyAndConfig(storyRaw, deps, io);
     const workspaces = deps.workspaces ?? new WorkspaceService(config, { now: deps.now });
-    const storyId = storyArg(storyRaw, deps, io);
     const actor = deps.actor ?? defaultActor();
     const out = (data: unknown, lines: string[]): number => { io.out(json ? `${JSON.stringify(data, null, 2)}\n` : `${lines.join('\n')}\n`); return EXIT.ok; };
     if (command === 'list-runs') {
@@ -265,15 +280,23 @@ export async function runWorkspaceCli(argv: readonly string[], io: Io, deps: Cli
   }
 }
 
-function services(deps: CliDeps, config: GatekeeperConfig) {
-  const tmConfig = deps.tmConfig ?? loadTestManagementConfig(readEnvSources(config.repoRoot));
-  const client = deps.client ?? new AdoClient({ organization: tmConfig.organization, project: tmConfig.project, pat: requirePat(tmConfig) });
-  const tm = new TestManagementService(client, tmConfig);
+/**
+ * The services of one run. The plan is never read from the environment: the connection (organization, project, PAT,
+ * write switch) comes from the configuration, and the plan and suite come only from the run's selected destination,
+ * which a person confirmed in the Workspace. A run without one cannot be published from the command line.
+ */
+function services(deps: CliDeps, config: GatekeeperConfig, storyId: number, runId: string) {
+  // A configuration error (several projects, a missing key) surfaces before anything else.
+  const connection = deps.tmConfig ?? loadAdoConnection(readEnvSources(config.repoRoot), config.multiProject ? config.target.project : undefined);
+  const client = deps.client ?? new AdoClient({ organization: connection.organization, project: connection.project, pat: requirePat(connection) });
   const workspaces = deps.workspaces ?? new WorkspaceService(config, { now: deps.now });
   const registry = new RegistryStore(config.artifactRoot, deps.now, config.project);
-  const planner = new PublicationPlanner({ config, tmConfig, client, tm, workspaces, registry, now: deps.now });
-  const executor = new PublicationExecutor({ config, tmConfig, client, tm, workspaces, registry, planner, writer: deps.writer ?? new ClaudeMcpWriter(config), now: deps.now });
-  return { tmConfig, client, tm, workspaces, registry, planner, executor };
+  const adoTargets = new AdoTargetService(config, { client, authorize: (a, what, opts) => workspaces.authorize(a, what, opts), registry, now: deps.now });
+  const tmConfig = adoTargets.bind(storyId, runId, connection);
+  const tm = new TestManagementService(client, tmConfig);
+  const planner = new PublicationPlanner({ config, tmConfig, adoTargets, client, tm, workspaces, registry, now: deps.now });
+  const executor = new PublicationExecutor({ config, tmConfig, adoTargets, client, tm, workspaces, registry, planner, writer: deps.writer ?? new ClaudeMcpWriter(config), now: deps.now });
+  return { tmConfig, client, tm, workspaces, registry, planner, executor, adoTargets };
 }
 
 export async function runPublishCli(argv: readonly string[], io: Io, deps: CliDeps = {}): Promise<number> {
@@ -283,10 +306,13 @@ export async function runPublishCli(argv: readonly string[], io: Io, deps: CliDe
     const p = parse(argv);
     json = p.flags.has('--json');
     const sub = ['preview', 'approve', 'apply', 'status'].includes(p.positionals[0] ?? '') ? p.positionals[0] : null;
-    const storyId = storyArg(sub ? p.positionals[1] : p.positionals[0], deps, io);
+    const { storyId, config } = storyAndConfig(sub ? p.positionals[1] : p.positionals[0], deps, io);
     const mode = sub ?? (p.flags.has('--apply') ? 'apply' : 'preview');
-    const config = gatekeeperConfig(deps);
-    const s = services(deps, config);
+    // The run decides the destination: the run being previewed, or the run recorded in the stored plan.
+    const runId = mode === 'preview'
+      ? selectRun(config.artifactRoot, storyId, deps.workspaces ?? new WorkspaceService(config, { now: deps.now }), p.values['--run'])
+      : readStoredPlan(config, storyId, need(p, '--publication')).plan.generationRunId;
+    const s = services(deps, config, storyId, runId);
     redact = (t) => s.client.redact(t);
     const actor = deps.actor ?? defaultActor();
     const emit = (data: unknown, lines: string[], code: number = EXIT.ok): number => {
@@ -297,7 +323,7 @@ export async function runPublishCli(argv: readonly string[], io: Io, deps: CliDe
       if (p.values['--suite'] && p.values['--new-suite']) throw new UsageError('Use either --suite or --new-suite.');
       const suiteRef = (raw: string | undefined) => (raw === undefined ? undefined : /^\d+$/.test(raw) ? Number(raw) : raw);
       const plan = await s.planner.build({
-        storyId, runId: p.values['--run'], actor,
+        storyId, runId, actor,
         request: { suite: suiteRef(p.values['--suite']), newSuiteName: p.values['--new-suite'], parentSuite: suiteRef(p.values['--parent']), configurationIds: p.values['--configurations'] ? ids(p.values['--configurations'], '--configurations') : undefined },
       });
       const sha = hashOf(plan);
@@ -319,7 +345,7 @@ export async function runPublishCli(argv: readonly string[], io: Io, deps: CliDe
       return emit({ plan, planSha256: sha256, approval, results, registry: s.registry.read(storyId) }, [...renderPlan(plan, sha256), '', approval ? `Approved by ${approval.approvedBy} at ${approval.approvedAt}.` : 'Not approved.', ...(results ? renderResults(results) : ['Not applied yet.'])]);
     }
     // apply
-    const results = await s.executor.apply({ storyId, publicationId, apply: p.flags.has('--apply'), actor });
+    const results = await s.executor.apply({ storyId, publicationId, apply: p.flags.has('--apply'), actor, confirmSuiteId: int(need(p, '--confirm-suite'), '--confirm-suite') });
     return emit({ results }, renderResults(results), results.status === 'complete' ? EXIT.ok : results.status === 'partial' ? EXIT.partial : EXIT.failure);
   } catch (error) {
     const code = codeFor(error);

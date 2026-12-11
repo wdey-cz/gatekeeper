@@ -30,9 +30,9 @@ import { validateAnalysis } from '../validation/analysis';
 import { majorFinding, testCase, validDesign, validReview } from './fixtures/design';
 import { syntheticToolCalls, validAnalysis } from './fixtures/synthetic';
 
-import { ACTOR, FakeWriter, PublishFake, RUN_A, RUN_B, sha, STORY, wiUrl, newRepo, writeRun, type Json } from './fixtures/publishFakes';
+import { ACTOR, adoTargetsOf, FakeWriter, PublishFake, RUN_A, RUN_B, selectTarget, SELECTED_SUITE, sha, STORY, wiUrl, newRepo, writeRun, type Json } from './fixtures/publishFakes';
 
-function harness(opts: { env?: Record<string, string>; allowWrites?: boolean } = {}) {
+function harness(opts: { env?: Record<string, string>; allowWrites?: boolean; selectDestination?: boolean } = {}) {
   const { root, config } = newRepo(opts.env);
   const fake = new PublishFake();
   const tmConfig: TestManagementConfig = { organization: 'ExampleOrg', project: 'ExampleProject', planId: 500, expectedPlanName: 'Example Test Plan', pat: FAKE_PAT, allowWrites: opts.allowWrites ?? true };
@@ -40,10 +40,21 @@ function harness(opts: { env?: Record<string, string>; allowWrites?: boolean } =
   const tm = new TestManagementService(client, tmConfig);
   const workspaces = new WorkspaceService(config);
   const registry = new RegistryStore(config.artifactRoot);
-  const planner = new PublicationPlanner({ config, tmConfig, client, tm, workspaces, registry });
+  const adoTargets = adoTargetsOf(config, client, workspaces, registry);
+  const planner = new PublicationPlanner({ config, tmConfig, adoTargets, client, tm, workspaces, registry });
+  if (opts.selectDestination !== false) {
+    // Most tests are about planning and applying, not about choosing a destination: a run without a selection gets the
+    // standard one (as a person would confirm it) just before its plan is built. The destination tests pass `selectDestination: false`.
+    const build = planner.build.bind(planner);
+    planner.build = async (input) => {
+      const runId = input.runId ?? RUN_A;
+      if (adoTargets.read(input.storyId, runId) === null) await selectTarget(adoTargets, runId, { storyId: input.storyId });
+      return build(input);
+    };
+  }
   const writer = new FakeWriter(fake);
-  const executor = new PublicationExecutor({ config, tmConfig, client, tm, workspaces, registry, planner, writer });
-  return { root, config, fake, tmConfig, client, tm, workspaces, registry, planner, writer, executor };
+  const executor = new PublicationExecutor({ config, tmConfig, adoTargets, client, tm, workspaces, registry, planner, writer });
+  return { root, config, fake, tmConfig, client, tm, workspaces, registry, adoTargets, planner, writer, executor };
 }
 type H = ReturnType<typeof harness>;
 
@@ -62,6 +73,7 @@ async function ready(h: H, runId = RUN_A, approved = ['TC-001', 'TC-002', 'TC-00
   writeRun(h.config, runId);
   await h.workspaces.init(STORY, runId, ACTOR);
   await approve(h, runId, approved);
+  await selectTarget(h.adoTargets, runId);
 }
 
 const caseOf = (h: H, runId: string, id: string) => h.workspaces.require(STORY, runId).cases.find((c) => c.localCaseId === id)!;
@@ -389,12 +401,12 @@ describe('publication execution', () => {
     const h = harness({ allowWrites: false });
     await ready(h, RUN_A, ['TC-001']);
     const plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
-    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'writes-disabled');
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'writes-disabled');
     const w = harness();
     await ready(w, RUN_A, ['TC-001']);
     const p2 = await w.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
-    await assert.rejects(w.executor.apply({ storyId: STORY, publicationId: p2.publicationId, apply: false, actor: ACTOR }), /--apply/);
-    await assert.rejects(w.executor.apply({ storyId: STORY, publicationId: p2.publicationId, apply: true, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'unauthorized');
+    await assert.rejects(w.executor.apply({ storyId: STORY, publicationId: p2.publicationId, apply: false, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), /--apply/);
+    await assert.rejects(w.executor.apply({ storyId: STORY, publicationId: p2.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'unauthorized');
     assert.equal(workItemWrites(h.fake).length + workItemWrites(w.fake).length, 0);
     assert.equal(w.writer.sessions.length, 0);
   });
@@ -408,7 +420,7 @@ describe('publication execution', () => {
     const plan = await approvedPlan(h);
     assert.equal(plan.conventions.relationship.rel, 'System.LinkTypes.Related');
     assert.deepEqual(plan.conventions.relationship.counts, { 'System.LinkTypes.Related': 1 });
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.status, 'complete', JSON.stringify(r, null, 2));
     const links = h.writer.sessions.flat().filter((op) => op.tool === LINK_TOOL);
     assert.equal(links.length, 1);
@@ -430,7 +442,7 @@ describe('publication execution', () => {
     assert.equal(plan.conventions.relationship.source, 'default');
     assert.ok(plan.warnings.some((w) => /linked with the default System\.LinkTypes\.Related \(SM1_DEFAULT_LINK_TYPE\)/.test(w)));
     assert.equal(plan.cases[0].relationship.status, 'required');
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.status, 'complete', JSON.stringify(r, null, 2));
     const links = h.writer.sessions.flat().filter((op) => op.tool === LINK_TOOL);
     assert.deepEqual(links.map((op) => (op.input as Json).linkType), ['related']);
@@ -444,21 +456,21 @@ describe('publication execution', () => {
     h.fake.items.get(1004)!.relations = [];
     await ready(h, RUN_A, ['TC-001']);
     const first = await approvedPlan(h);
-    assert.equal((await h.executor.apply({ storyId: STORY, publicationId: first.publicationId, apply: true, actor: ACTOR })).status, 'complete');
+    assert.equal((await h.executor.apply({ storyId: STORY, publicationId: first.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR })).status, 'complete');
     const id = [...h.fake.items.keys()].filter((x) => x >= 7000)[0];
     // A person removes the story links in ADO, then SM1_DEFAULT_LINK_TYPE is changed to tests.
     h.fake.items.get(id)!.relations = h.fake.items.get(id)!.relations.filter((x) => !x.url.endsWith(`/${STORY}`));
     h.fake.items.get(STORY)!.relations = h.fake.items.get(STORY)!.relations.filter((x) => !x.url.endsWith(`/${id}`));
     const config = { ...h.config, publish: { ...h.config.publish, defaultLinkRel: 'Microsoft.VSTS.Common.TestedBy-Reverse' } };
-    const planner = new PublicationPlanner({ config, tmConfig: h.tmConfig, client: h.client, tm: h.tm, workspaces: h.workspaces, registry: h.registry });
-    const executor = new PublicationExecutor({ config, tmConfig: h.tmConfig, client: h.client, tm: h.tm, workspaces: h.workspaces, registry: h.registry, planner, writer: h.writer });
+    const planner = new PublicationPlanner({ config, tmConfig: h.tmConfig, adoTargets: h.adoTargets, client: h.client, tm: h.tm, workspaces: h.workspaces, registry: h.registry });
+    const executor = new PublicationExecutor({ config, tmConfig: h.tmConfig, adoTargets: h.adoTargets, client: h.client, tm: h.tm, workspaces: h.workspaces, registry: h.registry, planner, writer: h.writer });
     const second = await approvedPlan({ ...h, planner, executor });
     const pc = second.cases.find((c) => c.localCaseId === 'TC-001')!;
     assert.equal(pc.action, 'already-published');
     assert.equal(second.conventions.relationship.rel, 'Microsoft.VSTS.Common.TestedBy-Reverse');
     assert.equal(pc.relationship.status, 'needs-approval', 'a missing link is not reported as present');
     const before = h.writer.sessions.length;
-    const r = await executor.apply({ storyId: STORY, publicationId: second.publicationId, apply: true, actor: ACTOR });
+    const r = await executor.apply({ storyId: STORY, publicationId: second.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.status, 'complete', JSON.stringify(r, null, 2));
     const links = h.writer.sessions.slice(before).flat().filter((op) => op.tool === LINK_TOOL);
     assert.deepEqual(links.map((op) => (op.input as Json).linkType), ['tests'], 'the link is created again, not copied from the earlier publication');
@@ -500,7 +512,7 @@ describe('publication execution', () => {
     const h = harness();
     await ready(h);
     const plan = await approvedPlan(h, { extend: [1004] });
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.status, 'complete', JSON.stringify(r, null, 2));
     assert.ok(r.cases.every((c) => c.outcome === 'published' && c.verification === 'verified' && c.testPointIds.length > 0));
     const created = [...h.fake.items.keys()].filter((id) => id >= 7000);
@@ -535,7 +547,7 @@ describe('publication execution', () => {
     await ready(h, RUN_A, ['TC-002']);
     const plan = await approvedPlan(h);
     const before = JSON.stringify(h.fake.items.get(1004));
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.cases[0].outcome, 'skipped');
     assert.equal(JSON.stringify(h.fake.items.get(1004)), before);
     assert.equal(h.writer.sessions.length, 0);
@@ -546,7 +558,7 @@ describe('publication execution', () => {
     await ready(h, RUN_A, ['TC-002']);
     const plan = await approvedPlan(h, { extend: [1004] });
     h.fake.items.get(1004)!.rev = 4;
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.cases[0].outcome, 'failed');
     assert.match(r.cases[0].ops.extend!.detail, /changed since the preview/);
     assert.equal(parseTestSteps(String(h.fake.items.get(1004)!.fields['Microsoft.VSTS.TCM.Steps'])).steps.length, 1);
@@ -559,7 +571,7 @@ describe('publication execution', () => {
     const ws = h.workspaces.require(STORY, RUN_A);
     const c = caseOf(h, RUN_A, 'TC-001');
     await h.workspaces.editCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws.revision, localCaseId: 'TC-001', expectedCaseRevision: c.revision, content: { ...c.case, title: 'Changed after approval' } });
-    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'stale');
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'stale');
     assert.equal(h.writer.sessions.length, 0);
   });
 
@@ -568,14 +580,14 @@ describe('publication execution', () => {
     await ready(h, RUN_A, ['TC-001']);
     const plan = await approvedPlan(h);
     h.fake.items.get(STORY)!.rev = 8;
-    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR }), /Story 1001 changed/);
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), /Story 1001 changed/);
   });
 
   it('creates the approved new suite before the cases', async () => {
     const h = harness();
     await ready(h, RUN_A, ['TC-001']);
     const plan = await approvedPlan(h, { request: {}, suiteCreation: true });
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.status, 'complete', JSON.stringify(r.errors));
     assert.equal(r.suite.created, true);
     const suite = h.fake.suites.find((s) => s.name === 'Widgets')!;
@@ -589,7 +601,7 @@ describe('publication execution', () => {
     await ready(h, RUN_A, ['TC-001', 'TC-003', 'TC-004']);
     const plan = await approvedPlan(h);
     h.writer.failOps.add('create-TC-003');
-    const r1 = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r1 = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r1.status, 'partial');
     assert.equal(caseOf(h, RUN_A, 'TC-003').state, 'PublicationFailed');
     assert.equal(caseOf(h, RUN_A, 'TC-001').state, 'Published');
@@ -598,7 +610,7 @@ describe('publication execution', () => {
 
     const resume = await approvedPlan(h);
     assert.deepEqual(resume.cases.map((c) => [c.localCaseId, c.action]), [['TC-003', 'create'], ['TC-001', 'already-published'], ['TC-004', 'already-published']]);
-    const r2 = await h.executor.apply({ storyId: STORY, publicationId: resume.publicationId, apply: true, actor: ACTOR });
+    const r2 = await h.executor.apply({ storyId: STORY, publicationId: resume.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r2.status, 'complete', JSON.stringify(r2, null, 2));
     assert.equal([...h.fake.items.keys()].filter((id) => id >= 7000).length, 3, 'exactly one work item per case');
     assert.deepEqual(h.writer.sessions.at(-2)!.map((o) => o.opId), ['create-TC-003'], 'the resume only retries the failed create');
@@ -609,7 +621,7 @@ describe('publication execution', () => {
     await ready(h, RUN_A, ['TC-001']);
     const plan = await approvedPlan(h);
     h.writer.loseOutcome.add('create-TC-001');
-    const r1 = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r1 = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r1.cases[0].ops.create?.status, 'done', 'found by marker even though the session reported nothing');
     // Simulate a lost registry entry: the marker still prevents a second create.
     writeFileSync(h.registry.file(STORY), JSON.stringify({ schemaVersion: '1.0', storyId: STORY, entries: [], suites: [], updatedAt: '2026-01-01T00:00:00Z' }));
@@ -634,7 +646,7 @@ describe('publication execution', () => {
     const plan = await approvedPlan(h);
     assert.equal(plan.cases[0].action, 'adopt');
     assert.deepEqual(plan.cases[0].adoTestCaseIds, [id]);
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.status, 'complete', JSON.stringify(r, null, 2));
     assert.equal(h.writer.sessions.flat().filter((o) => o.opId.startsWith('create-')).length, 0);
   });
@@ -643,7 +655,7 @@ describe('publication execution', () => {
     const h = harness();
     await ready(h, RUN_A, ['TC-001']);
     const plan = await approvedPlan(h);
-    await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     writeRun(h.config, RUN_B);
     await h.workspaces.init(STORY, RUN_B, ACTOR);
     await approve(h, RUN_B, ['TC-001']);
@@ -654,6 +666,116 @@ describe('publication execution', () => {
 });
 
 // ------------------------------------------------------------------ design readiness (R.7B.4)
+
+describe('publishing destination selected for the run (plan and parent suite)', () => {
+  const writesOf = (h: H): number => workItemWrites(h.fake).length;
+
+  it('refuses to build a plan for a run with no selected destination, and writes nothing', async () => {
+    const h = harness({ selectDestination: false });
+    writeRun(h.config, RUN_A);
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await approve(h, RUN_A, ['TC-001']);
+    await assert.rejects(h.planner.build({ storyId: STORY, runId: RUN_A, request: {}, actor: ACTOR }), (e: unknown) => (e as { code?: string }).code === 'not-selected');
+    assert.equal(writesOf(h), 0);
+  });
+
+  it('records the selection in the plan and uses the selected suite as the parent of a new suite', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const selection = h.adoTargets.require(STORY, RUN_A);
+    const plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { newSuiteName: 'Story specific suite' }, actor: ACTOR });
+    assert.deepEqual(plan.blockers, []);
+    assert.deepEqual(plan.adoTarget, { revision: selection.revision, contentSha256: selection.contentSha256, planId: 500, suiteId: SELECTED_SUITE, suitePath: selection.content.suitePath });
+    assert.equal(plan.destination.mode, 'new');
+    assert.equal(plan.destination.parentSuite?.id, SELECTED_SUITE);
+    assert.equal(plan.destination.proposedSuite?.parentId, SELECTED_SUITE, 'the story-specific suite is created under the selected suite');
+    assert.equal(plan.writes.suiteCreation, true);
+    assert.equal(writesOf(h), 0, 'planning writes nothing');
+  });
+
+  it('blocks a suite or a parent outside the selected suite', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const outside = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 506 }, actor: ACTOR });
+    assert.deepEqual(codes(outside), ['destination']);
+    assert.match(outside.blockers[0].message, /outside the selected parent suite/);
+    const parent = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { newSuiteName: 'Elsewhere', parentSuite: 506 }, actor: ACTOR });
+    assert.deepEqual(codes(parent), ['destination']);
+    assert.match(parent.blockers[0].message, /new suite is created only under the selected suite/);
+    const inside = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
+    assert.deepEqual(inside.blockers, []);
+    const selected = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: SELECTED_SUITE }, actor: ACTOR });
+    assert.deepEqual(selected.blockers, [], 'the selected suite itself is a valid target');
+  });
+
+  it('refuses the plan when the plan name changed in Azure DevOps after the selection', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    h.fake.plan.name = 'Renamed Plan';
+    await assert.rejects(h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR }), (e: unknown) => (e as { code?: string }).code === 'drift');
+    assert.equal(writesOf(h), 0);
+  });
+
+  it('apply needs the typed ID of the selected suite and writes nothing without it', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const plan = await approvedPlan(h);
+    for (const wrong of [503, 506, 1, undefined as unknown as number]) {
+      await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: wrong, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && /typed suite ID does not match/.test(e.message));
+    }
+    assert.equal(workItemWrites(h.fake).length, 0);
+    assert.equal(h.writer.sessions.length, 0);
+    const done = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.equal(done.status, 'complete');
+  });
+
+  it('refuses to apply when the selected destination changed after the preview, or its plan name drifted', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const plan = await approvedPlan(h);
+    // The person selects another suite of the same plan before anything was written: the approved plan is stale.
+    await selectTarget(h.adoTargets, RUN_A, { suiteId: 503 });
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: 503, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'stale' && /destination of this run changed/.test(e.message));
+    assert.equal(workItemWrites(h.fake).length, 0);
+    // Back to the original selection: a new revision, so the old plan still does not match it.
+    await selectTarget(h.adoTargets, RUN_A, { suiteId: SELECTED_SUITE });
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'stale');
+    // A new preview and approval binds to the current revision; a renamed plan then refuses the write.
+    const fresh = await approvedPlan(h);
+    h.fake.plan.name = 'Renamed Plan';
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: fresh.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => (e as { code?: string }).code === 'drift');
+    assert.equal(workItemWrites(h.fake).length, 0);
+    assert.equal(h.writer.sessions.length, 0);
+  });
+
+  it('applies a historical plan that has no destination record when its suite lies inside the selected suite, and refuses one outside it', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
+    const file = path.join(h.planner.dir(STORY, plan.publicationId), 'publication-plan.json');
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Json;
+    delete raw.adoTarget;
+    writeFileSync(file, JSON.stringify(raw, null, 2));
+    const { sha256 } = h.planner.readPlan(STORY, plan.publicationId);
+    h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: sha256, actor: ACTOR });
+    // The selection moves to the other application suite: the plan's suite is no longer inside it.
+    await selectTarget(h.adoTargets, RUN_A, { suiteId: 506 });
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: 506, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && /not inside the selected suite/.test(e.message));
+    assert.equal(workItemWrites(h.fake).length, 0);
+    await selectTarget(h.adoTargets, RUN_A, { suiteId: SELECTED_SUITE });
+    const done = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.equal(done.status, 'complete');
+  });
+
+  it('once a publication has written, the run keeps its destination', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const plan = await approvedPlan(h);
+    assert.equal((await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR })).status, 'complete');
+    await assert.rejects(selectTarget(h.adoTargets, RUN_A, { suiteId: 506 }), (e: unknown) => (e as { code?: string }).code === 'locked');
+    assert.equal(h.adoTargets.require(STORY, RUN_A).content.suiteId, SELECTED_SUITE);
+  });
+});
 
 describe('design readiness presentation (R.7B.4)', () => {
   const readiness = (h: H, runId = RUN_A) => {
@@ -763,7 +885,7 @@ describe('story link verification from both ends (R.7B.4)', () => {
     if (faultyLink) h.fake.link = (caseId: number, storyId: number) => faultyLink(caseId, storyId);
     await ready(h, RUN_A, ['TC-001']);
     const plan = await approvedPlan(h);
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     const tc1 = r.cases.find((c) => c.localCaseId === 'TC-001')!;
     const entry = h.registry.read(STORY).entries.find((e) => e.localCaseId === 'TC-001')!;
     return { r, tc1, entry, id: tc1.adoTestCaseIds[0] };
@@ -829,7 +951,7 @@ describe('story link verification from both ends (R.7B.4)', () => {
     const h = harness();
     await ready(h, RUN_A, ['TC-002']);
     const plan = await approvedPlan(h, { extend: [1004] });
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     const tc2 = r.cases.find((c) => c.localCaseId === 'TC-002')!;
     assert.equal(tc2.ops.link?.status, 'skipped');
     assert.equal(tc2.ops.link?.verified, true);
@@ -843,7 +965,7 @@ describe('story link verification from both ends (R.7B.4)', () => {
     const plan = await approvedPlan(h, { extend: [1004] });
     assert.equal(plan.cases.find((c) => c.localCaseId === 'TC-002')!.relationship.status, 'present', 'the preview reads the story side');
     h.fake.items.get(1004)!.relations = [];
-    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     const tc2 = r.cases.find((c) => c.localCaseId === 'TC-002')!;
     assert.equal(tc2.ops.link?.status, 'unverified');
     assert.equal(linkWrites(h), 0, 'an unresolved link is reported, not written over');
@@ -868,13 +990,13 @@ describe('story link verification from both ends (R.7B.4)', () => {
     };
     const without = await setup();
     without.h.planner.approve({ storyId: STORY, publicationId: without.plan.publicationId, planSha256: hashOf(without.plan), actor: ACTOR });
-    const r1 = await without.h.executor.apply({ storyId: STORY, publicationId: without.plan.publicationId, apply: true, actor: ACTOR });
+    const r1 = await without.h.executor.apply({ storyId: STORY, publicationId: without.plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.match(r1.cases.find((c) => c.localCaseId === 'TC-002')!.ops.link!.detail, /linking existing case 1004 to the story was not approved/);
     assert.equal(linkWrites(without.h), 0, 'plan approval alone does not authorize linking a human-authored case');
 
     const withLink = await setup();
     withLink.h.planner.approve({ storyId: STORY, publicationId: withLink.plan.publicationId, planSha256: hashOf(withLink.plan), actor: ACTOR, reuseLinkIds: [1004] });
-    const r2 = await withLink.h.executor.apply({ storyId: STORY, publicationId: withLink.plan.publicationId, apply: true, actor: ACTOR });
+    const r2 = await withLink.h.executor.apply({ storyId: STORY, publicationId: withLink.plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     const link = r2.cases.find((c) => c.localCaseId === 'TC-002')!.ops.link!;
     assert.equal(link.status, 'done');
     assert.match(link.detail, /verified on the case and on the story/);
@@ -892,7 +1014,7 @@ describe('story link verification from both ends (R.7B.4)', () => {
     const pc = second.cases.find((c) => c.localCaseId === 'TC-001')!;
     assert.equal(pc.action, 'already-published');
     assert.equal(pc.relationship.status, 'needs-approval', 'the preview sees the story side is missing');
-    const r = await h.executor.apply({ storyId: STORY, publicationId: second.publicationId, apply: true, actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: second.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
     assert.equal(r.cases.find((c) => c.localCaseId === 'TC-001')!.ops.link?.status, 'unverified');
     assert.equal(h.registry.read(STORY).entries.find((e) => e.localCaseId === 'TC-001')!.ops.link?.status, 'unverified', 'the earlier "done" is replaced by the live state');
     assert.equal(linkWrites(h), 1, 'only the first publication wrote a link');
@@ -1035,12 +1157,26 @@ describe('sm1:publish and sm1:workspace CLI', () => {
     const h = harness();
     writeRun(h.config, RUN_A);
     await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await selectTarget(h.adoTargets, RUN_A);
     const c = io();
     const code = await runPublishCli([String(STORY), '--suite', '503'], c.io, { config: h.config, tmConfig: h.tmConfig, client: h.client, writer: h.writer, workspaces: h.workspaces, actor: ACTOR });
     assert.equal(code, 8);
     assert.match(c.out.join(''), /Preview only: nothing was written/);
     assert.match(c.out.join(''), /BLOCKER \[nothing-to-publish\]/);
     assert.equal(workItemWrites(h.fake).length, 0);
+  });
+
+  it('refuses to preview a run whose publishing destination was never selected, and writes nothing', async () => {
+    const h = harness({ selectDestination: false });
+    writeRun(h.config, RUN_A);
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await approve(h, RUN_A, ['TC-001']);
+    const c = io();
+    const code = await runPublishCli([String(STORY), '--suite', '503'], c.io, { config: h.config, tmConfig: h.tmConfig, client: h.client, writer: h.writer, workspaces: h.workspaces, actor: ACTOR });
+    assert.equal(code, 2);
+    assert.match(c.err.join(''), /No Azure DevOps test plan and suite are selected for run/);
+    assert.equal(workItemWrites(h.fake).length, 0);
+    assert.equal(h.fake.writes().length, 0);
   });
 
   it('runs preview, approve and apply end to end with clear errors', async () => {
@@ -1053,11 +1189,16 @@ describe('sm1:publish and sm1:workspace CLI', () => {
     assert.ok(!p.out.join('').includes(FAKE_PAT));
     const id = preview.plan.publicationId;
     const a = io();
-    assert.equal(await runPublishCli(['apply', String(STORY), '--publication', id], a.io, deps), 2, '--apply is required');
-    assert.equal(await runPublishCli(['apply', String(STORY), '--publication', id, '--apply'], a.io, deps), 4, 'not approved');
+    assert.equal(await runPublishCli(['apply', String(STORY), '--publication', id, '--confirm-suite', String(SELECTED_SUITE)], a.io, deps), 2, '--apply is required');
+    assert.equal(await runPublishCli(['apply', String(STORY), '--publication', id, '--apply'], a.io, deps), 64, 'the selected suite ID must be typed');
+    assert.equal(await runPublishCli(['apply', String(STORY), '--publication', id, '--apply', '--confirm-suite', String(SELECTED_SUITE)], a.io, deps), 4, 'not approved');
     assert.equal(await runPublishCli(['approve', String(STORY), '--publication', id, '--plan-sha', preview.planSha256], a.io, deps), 0);
+    const wrong = io();
+    assert.equal(await runPublishCli([String(STORY), '--publication', id, '--apply', '--confirm-suite', '503'], wrong.io, deps), 2, 'a different suite ID than the selected one');
+    assert.match(wrong.err.join(''), /typed suite ID does not match/);
+    assert.equal(workItemWrites(h.fake).length, 0, 'nothing is written on a wrong confirmation');
     const r = io();
-    assert.equal(await runPublishCli([String(STORY), '--publication', id, '--apply'], r.io, deps), 0, r.err.join(''));
+    assert.equal(await runPublishCli([String(STORY), '--publication', id, '--apply', '--confirm-suite', String(SELECTED_SUITE)], r.io, deps), 0, r.err.join(''));
     assert.match(r.out.join(''), /COMPLETE/);
     assert.equal(await runPublishCli(['status', String(STORY), '--publication', id], io().io, deps), 0);
   });

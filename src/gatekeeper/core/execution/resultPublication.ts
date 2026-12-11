@@ -139,7 +139,14 @@ export interface ResultPublicationDeps {
   registry: RegistryStore;
   workspaces: WorkspaceService;
   /** Azure DevOps access, resolved only for the live preview and apply (never for the local view). */
-  ado?: () => { tmConfig: TestManagementConfig; client: AdoClient; tm: TestManagementService };
+  ado?: (k: ExecutionKey) => { tmConfig: TestManagementConfig; client: AdoClient; tm: TestManagementService };
+  /**
+   * The run's selected publishing destination (local read, no Azure DevOps access). When given, the plan comes from it;
+   * a run without one cannot publish. Without it the plan comes from the bound configuration (tests).
+   */
+  destination?: (k: ExecutionKey) => Destination;
+  /** Re-reads the selected destination from Azure DevOps before a live preview or write; throws when it drifted. */
+  verify?: (k: ExecutionKey) => Promise<unknown>;
   now?: () => Date;
 }
 
@@ -180,9 +187,14 @@ export class ResultPublicationService {
     return a;
   }
 
-  private destination(): Destination {
+  /** The plan comes from the plan-bound Azure DevOps configuration (never from the environment); its project must be the framework target's. */
+  private destination(k: ExecutionKey): Destination {
     const t = this.deps.config.target;
-    return { organization: t.organization, project: t.project, planId: t.planId, planName: t.planName };
+    const c = this.deps.destination ? this.deps.destination(k) : this.adoAccess(k).tmConfig;
+    if (lc(c.organization) !== lc(t.organization) || lc(c.project) !== lc(t.project)) {
+      throw new ResultPublicationError('blocked', 'The Azure DevOps test management configuration does not match the configured framework target; nothing can be published.');
+    }
+    return { organization: c.organization, project: c.project, planId: c.planId, planName: 'planName' in c ? c.planName : c.expectedPlanName };
   }
 
   /** Every verified publication of the story's points, across all executions (for duplicates and conflicts). */
@@ -210,7 +222,7 @@ export class ResultPublicationService {
     const registry = this.deps.registry.read(k.storyId).entries.filter((e) => e.generationRunId === k.runId);
     const published = this.publishedPoints(k.storyId);
     const own = this.records(k).records.filter((r) => r.attemptId === a.attemptId);
-    const dest = this.destination();
+    const dest = this.destination(k);
     return a.cases.map((c: CaseResult): PreviewItem => {
       const base: PreviewItem = {
         localCaseId: c.localCaseId, title: c.title, executionOutcome: c.outcome, status: 'skipped', adoTestCaseId: c.ado.testCaseIds[0] ?? null, suiteId: null, suitePath: null,
@@ -249,7 +261,7 @@ export class ResultPublicationService {
     const n = (s: PreviewStatus) => items.filter((i) => i.status === s).length;
     return {
       schemaVersion: RESULT_PUBLICATION_SCHEMA_VERSION, project: this.deps.config.project.id, storyId: k.storyId, generationRunId: k.runId, executionId: k.executionId,
-      attemptId: a.attemptId, attemptStatus: a.status, attemptEndedAt: a.endedAt, sourceResultSha256: hashOf(a), destination: this.destination(), live, items,
+      attemptId: a.attemptId, attemptStatus: a.status, attemptEndedAt: a.endedAt, sourceResultSha256: hashOf(a), destination: this.destination(k), live, items,
       counts: {
         passed: a.counts.Passed, failed: a.counts.Failed, skipped: n('skipped'), eligible: items.filter((i) => i.proposedOutcome !== null).length,
         wouldUpdate: n('would-update'), alreadyMatching: n('already-matching'), alreadyPublished: n('already-published'), blocked: n('blocked'), conflicts: n('conflict'),
@@ -279,14 +291,15 @@ export class ResultPublicationService {
     return { preview, previewSha256: hashOf(preview) };
   }
 
-  private adoAccess() {
+  private adoAccess(k: ExecutionKey) {
     if (!this.deps.ado) throw new ResultPublicationError('blocked', 'Azure DevOps is not configured.');
-    return this.deps.ado();
+    return this.deps.ado(k);
   }
 
   private async livePreview(k: ExecutionKey, a: Attempt): Promise<Preview> {
-    const { tmConfig, tm } = this.adoAccess();
-    const dest = this.destination();
+    const { tmConfig, tm } = this.adoAccess(k);
+    const dest = this.destination(k);
+    if (this.deps.verify) await this.deps.verify(k);
     if (lc(tmConfig.organization) !== lc(dest.organization) || lc(tmConfig.project) !== lc(dest.project) || tmConfig.planId !== dest.planId || tmConfig.expectedPlanName !== dest.planName) {
       throw new ResultPublicationError('blocked', 'The Azure DevOps test management configuration does not match the configured framework target; nothing can be published.');
     }
@@ -323,7 +336,7 @@ export class ResultPublicationService {
    */
   async apply(k: ExecutionKey, input: { attemptId: string; actor: string; previewSha256: string; overrideNewer?: boolean }): Promise<PublicationRecord> {
     this.deps.workspaces.authorize(input.actor, 'publish execution results to Azure DevOps', { strict: true });
-    const { tmConfig, client, tm } = this.adoAccess();
+    const { tmConfig, client, tm } = this.adoAccess(k);
     if (!tmConfig.allowWrites) throw new ResultPublicationError('writes-disabled', 'Azure DevOps writes are disabled (ADO_ALLOW_WRITES is not true). Nothing was written.');
     if (!/^[0-9a-f]{64}$/.test(input.previewSha256)) throw new ResultPublicationError('invalid-input', 'A preview hash is required.');
     return withLock(this.deps.plans.dir(k), async () => {

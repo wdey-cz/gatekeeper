@@ -91,7 +91,7 @@ const EXECUTE_VALUE_OPTIONS = ['--run', '--execution', '--cases', '--retry', '--
 const RESULTS_VALUE_OPTIONS = ['--run', '--execution', '--attempt'];
 const REPORT_VALUE_OPTIONS = RESULTS_VALUE_OPTIONS;
 /** Mirrors VALUE_OPTS of src/sm1/publish/cli.ts (a test asserts they stay equal). */
-export const REVIEW_PUBLISH_VALUE_OPTIONS = ['--run', '--case', '--file', '--reason', '--expected-revision', '--expected-case-revision', '--expected-hash', '--note', '--finding', '--kind', '--rationale', '--revision', '--suite', '--new-suite', '--parent', '--configurations', '--publication', '--plan-sha', '--approve-extend', '--approve-link'];
+export const REVIEW_PUBLISH_VALUE_OPTIONS = ['--run', '--case', '--file', '--reason', '--expected-revision', '--expected-case-revision', '--expected-hash', '--note', '--finding', '--kind', '--rationale', '--revision', '--suite', '--new-suite', '--parent', '--configurations', '--publication', '--plan-sha', '--approve-extend', '--approve-link', '--confirm-suite'];
 const PUBLISH_SUBCOMMANDS = ['preview', 'approve', 'apply', 'status'];
 export const REVIEW_SUBCOMMANDS = ['list-runs', 'init', 'show', 'edit', 'add-case', 'exclude', 'restore', 'ready', 'approve', 'revoke', 'resolve', 'reassess', 'review', 'audit'];
 export const ADO_SUBCOMMANDS = ['list-suites', 'create-suite', 'add-cases', 'get-points', 'update-outcome'];

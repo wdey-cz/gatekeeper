@@ -103,7 +103,8 @@ describe('legacy npm scripts are unchanged', () => {
 
 describe('configuration and storage compatibility', () => {
   it('legacy SM1_* settings keep working unchanged (GATEKEEPER_* aliases added in R.2)', () => {
-    const env = sm1EnvSources(REPO, { ...TEST_TARGET_ENV, SM1_MODEL: 'sonnet', SM1_MAX_TEST_CASES: '12' });
+    // The repository's own .env may use either target form; the empty dictionary keys keep this test on the single-project keys.
+    const env = sm1EnvSources(REPO, { ...TEST_TARGET_ENV, ADO_PROJECTS: '', ADO_PLAN_IDS: '', ADO_PLAN_NAMES: '', SM1_MODEL: 'sonnet', SM1_MAX_TEST_CASES: '12' });
     const config = loadConfig(env, REPO);
     assert.equal(config.model, 'sonnet');
     assert.equal(config.generation.maxTestCases, 12);

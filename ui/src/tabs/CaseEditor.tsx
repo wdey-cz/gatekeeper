@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { get, post, put, runUrl, type AuditEntry, type TestCase, type ValidationIssue, type WorkingCase, type WorkspaceView } from '../api';
 import { useApp } from '../App';
-import { Badge, ErrorBox, Notice, Status, useAction } from '../components';
+import { Badge, ErrorBox, Notice, useAction } from '../components';
+import { CaseReasoning } from './CaseReasoning';
+import { auditLabel, DecisionBadge, DecisionControls } from './ReviewDecision';
 
 const CATEGORIES = ['positive', 'negative', 'boundary', 'state-transition', 'data-integrity', 'integration', 'permissions', 'regression'] as const;
 const FEASIBILITY = ['UI', 'API', 'backend', 'manual', 'mixed', 'unknown'] as const;
@@ -77,35 +79,24 @@ export function CaseEditor({ view, wc, onClose, onSaved }: Props) {
       onSaved(r, r.localCaseId);
     }
   });
-  const approve = () => act.run(async () => onSaved(await post<WorkspaceView>(`${base}/workspace/cases/${wc!.localCaseId}/approve`, { expectedRevision: view.workspace.revision, expectedCaseRevision: wc!.revision, expectedContentHash: wc!.contentHash }), wc!.localCaseId));
-  const revoke = () => act.run(async () => {
-    const reason = window.prompt('Reason for revoking the approval:', '') ?? '';
-    if (!reason.trim()) return;
-    onSaved(await post<WorkspaceView>(`${base}/workspace/cases/${wc!.localCaseId}/revoke`, { expectedRevision: view.workspace.revision, reason }), wc!.localCaseId);
-  });
-  const exclude = () => act.run(async () => {
-    const reason = window.prompt('Reason for excluding this case from publication (at least 10 characters):', '') ?? '';
-    if (!reason.trim()) return;
-    onSaved(await post<WorkspaceView>(`${base}/workspace/cases/${wc!.localCaseId}/exclude`, { expectedRevision: view.workspace.revision, reason }), wc!.localCaseId);
-  });
-  const restore = () => act.run(async () => onSaved(await post<WorkspaceView>(`${base}/workspace/cases/${wc!.localCaseId}/restore`, { expectedRevision: view.workspace.revision }), wc!.localCaseId));
-
-  const approvable = wc && !dirty && wc.state !== 'Approved' && !readOnly && ready?.ready && settings?.actorAuthorized;
 
   return (
     <div className="editor" data-testid="case-editor">
       <div className="editor-head">
-        <h2>{wc ? <>{wc.localCaseId} <Status value={wc.state} /> <Badge>{wc.origin}</Badge> <span className="muted small">rev {wc.revision}</span></> : 'New manual case'}</h2>
+        <h2>{wc ? <>{wc.localCaseId} <DecisionBadge wc={wc} /> <Badge>{wc.origin}</Badge> <span className="muted small">rev {wc.revision} · technical state: {wc.state}</span></> : 'New manual case'}</h2>
         <div className="row">
           {original && <button className="secondary small" onClick={() => setCompare((v) => !v)}>{compare ? 'Hide comparison' : 'Compare with original'}</button>}
           <button className="link" onClick={onClose}>Close</button>
         </div>
       </div>
-      {wc?.approval && <Notice tone="ok">Approved by {wc.approval.by} at {new Date(wc.approval.at).toLocaleString()} (revision {wc.approval.caseRevision}). Saving any edit revokes this approval.</Notice>}
-      {wc?.exclusion && <Notice tone="warn">Excluded by {wc.exclusion.by}: {wc.exclusion.reason}</Notice>}
+      {wc?.approval && <Notice tone="ok">Approved by {wc.approval.by} at {new Date(wc.approval.at).toLocaleString()} (revision {wc.approval.caseRevision}). Saving any edit withdraws this approval.</Notice>}
+      {wc?.exclusion && <Notice tone="warn">Rejected by {wc.exclusion.by}: {wc.exclusion.reason}</Notice>}
       {wc?.state === 'Published' && <Notice tone="info">Published; editing the ADO case requires a separately approved extension.</Notice>}
       {blocking.length > 0 && <Notice tone="bad">Blocked by unresolved major findings: {blocking.join(', ')}. Resolve them in Review & Approval.</Notice>}
       {ready && !ready.ready && !blocking.length && wc?.state !== 'Approved' && <Notice tone="warn">Not ready for approval: {ready.reasons.join('; ')}</Notice>}
+
+      {wc && <DecisionControls view={view} wc={wc} onSaved={onSaved} scope="editor" dirty={dirty} />}
+      {wc && <CaseReasoning view={view} wc={wc} />}
 
       <div className="validation" data-testid="validation">
         {validating ? <span className="muted small">Validating…</span> : errors.length ? <span className="bad">{errors.length} validation error(s)</span> : <span className="ok">Valid</span>}
@@ -180,15 +171,11 @@ export function CaseEditor({ view, wc, onClose, onSaved }: Props) {
       <ErrorBox error={act.error} onDismiss={act.clear} />
       <div className="toolbar sticky">
         <button onClick={() => void save()} disabled={act.busy || readOnly || !dirty || errors.length > 0} data-testid="save-draft">{wc ? 'Save draft' : 'Add manual case'}</button>
-        {wc && wc.state !== 'Approved' && <button onClick={() => void approve()} disabled={!approvable || act.busy} data-testid="approve" title={dirty ? 'Save your edits first' : !settings?.actorAuthorized ? 'You are not an authorized reviewer (GATEKEEPER_AUTHORIZED_REVIEWERS)' : ready?.reasons.join('; ')}>Approve this revision</button>}
-        {wc?.state === 'Approved' && <button className="secondary" onClick={() => void revoke()} disabled={act.busy} data-testid="revoke">Revoke approval</button>}
-        {wc && wc.state !== 'Excluded' && wc.state !== 'Published' && <button className="secondary" onClick={() => void exclude()} disabled={act.busy} data-testid="exclude">Exclude</button>}
-        {wc?.state === 'Excluded' && <button className="secondary" onClick={() => void restore()} disabled={act.busy}>Restore</button>}
         {dirty && <span className="muted small">Unsaved changes</span>}
       </div>
 
       {wc && <details className="section"><summary>Approval and change history ({history?.length ?? '…'})</summary>
-        <ol className="log">{(history ?? []).map((h) => <li key={h.seq}><span className="muted">{new Date(h.at).toLocaleString()}</span> {h.action} by {h.actor}{typeof h.details.reason === 'string' ? ` — ${h.details.reason}` : ''}</li>)}</ol>
+        <ol className="log">{(history ?? []).map((h) => <li key={h.seq}><span className="muted">{new Date(h.at).toLocaleString()}</span> {auditLabel(h.action)} by {h.actor}{typeof h.details.reason === 'string' ? ` — ${h.details.reason}` : ''}</li>)}</ol>
       </details>}
     </div>
   );

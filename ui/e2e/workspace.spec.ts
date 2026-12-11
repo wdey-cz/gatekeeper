@@ -143,8 +143,38 @@ test('Settings show canonical configuration names, their sources and conflicts, 
   expect(JSON.stringify(settings.configuration)).not.toContain('e2e-model');
 });
 
+test('opens on Generate Test Cases; run detail and diagnostics live in Run Details (Stage 1)', async ({ page }) => {
+  await openStory(page);
+  // One primary tab replaces Overview, Analyze and Generate; the diagnostics are one secondary tab.
+  await expect(page.getByRole('tab')).toHaveCount(7);
+  await expect(page.getByTestId('tab-generate')).toHaveText('Generate Test Cases');
+  await expect(page.getByTestId('tab-generate')).toHaveAttribute('aria-selected', 'true');
+  for (const gone of ['overview', 'analyze']) await expect(page.getByTestId(`tab-${gone}`)).toHaveCount(0);
+  await expect(page.getByTestId('generate-button')).toHaveText('Generate Test Cases');
+  await expect(page.getByTestId('test-resources-generate')).toBeVisible();
+  // A concise summary of the selected run, not the diagnostics.
+  await expect(page.getByTestId('run-summary')).toContainText(RUN_B);
+  await expect(page.getByTestId('run-summary-headline')).toBeVisible();
+  await expect(page.getByTestId('runs')).toHaveCount(0);
+  await expect(page.getByTestId('design-readiness')).toHaveCount(0);
+  // Everything that used to be on Overview and Analyze is still reachable.
+  await page.getByTestId('open-run-details').click();
+  await expect(page.getByTestId('details')).toBeVisible();
+  await expect(page.getByTestId('overview')).toBeVisible();
+  // The analysis-only action stays here; the generation action is no longer duplicated.
+  await expect(page.getByTestId('start-analysis')).toBeVisible();
+  await expect(page.getByTestId('start-generation')).toHaveCount(0);
+  await expect(page.getByTestId('design-readiness')).toBeVisible();
+  await page.getByTestId('details-analysis').click();
+  await expect(page.getByTestId('analyze')).toBeVisible();
+  await expect(page.getByTestId('limits')).toBeVisible();
+  // Opening a story and its views never starts Claude.
+  expect(await (await page.request.get('/api/jobs')).json()).toEqual([]);
+});
+
 test('opens a story and its previous runs without starting Claude', async ({ page }) => {
   await openStory(page);
+  await tab(page, 'details');
   const runs = page.getByTestId('runs');
   await expect(runs.locator('tbody tr')).toHaveCount(2);
   await expect(runs).toContainText(RUN_A);
@@ -160,8 +190,9 @@ test('opens a story and its previous runs without starting Claude', async ({ pag
 
 test('shows hostile ticket markup as inert text', async ({ page }) => {
   await openStory(page);
+  await tab(page, 'details');
   await expect(page.getByTestId('overview')).toContainText('Widgets show plain text <img src=x onerror=');
-  await tab(page, 'analyze');
+  await page.getByTestId('details-analysis').click();
   await expect(page.getByText('Story description with markup <img src=x onerror="window.__pwned=1"><script>', { exact: false })).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
   expect(await page.locator('main img, main script').count()).toBe(0);
@@ -209,7 +240,8 @@ test('creates the workspace, edits a case with validation and comparison, and ap
   await page.getByTestId('case-editor').getByTestId('field-title').fill('Synthetic case 1 (reviewed again)');
   await page.getByTestId('case-editor').getByTestId('save-draft').click();
   await expect(page.getByTestId('row-TC-001')).not.toContainText('Approved');
-  await expect(page.getByTestId('row-TC-001')).toContainText('NeedsReview');
+  await expect(page.getByTestId('decision-TC-001')).toContainText('—');
+  await expect(page.getByTestId('row-approve-TC-001')).toBeVisible();
 });
 
 test('adds a manual case', async ({ page }) => {
@@ -228,7 +260,7 @@ test('adds a manual case', async ({ page }) => {
   await expect(editor.getByTestId('validation')).toContainText('Valid', { timeout: 5000 });
   await editor.getByTestId('save-draft').click();
   await expect(page.getByTestId('row-TC-006')).toContainText('manual');
-  await expect(page.getByTestId('row-TC-006')).toContainText('Draft');
+  await expect(page.getByTestId('decision-TC-006')).toContainText('—');
 });
 
 test('resolves a blocking finding by a recorded human decision, then approves eligible cases', async ({ page }) => {
@@ -250,10 +282,10 @@ test('resolves a blocking finding by a recorded human decision, then approves el
   await expect(page.getByText('Approved: TC-003, TC-004')).toBeVisible();
   await tab(page, 'review');
   await page.getByTestId('approval-history').locator('summary').click();
-  await expect(page.getByTestId('approval-history')).toContainText('case-approved');
+  await expect(page.getByTestId('approval-history')).toContainText('Approved · TC-003');
 });
 
-test('recalculates coverage after excluding a case', async ({ page }) => {
+test('recalculates coverage after rejecting a case', async ({ page }) => {
   await openStory(page);
   await tab(page, 'coverage');
   const row = page.getByTestId('coverage-table').locator('tbody tr').filter({ has: page.locator('td:nth-child(5)', { hasText: 'TC-005' }) }).first();
@@ -262,17 +294,132 @@ test('recalculates coverage after excluding a case', async ({ page }) => {
   await tab(page, 'generate');
   await page.getByTestId('row-TC-005').getByRole('button', { name: 'TC-005' }).click();
   await page.getByTestId('case-editor').getByTestId('exclude').click();
-  await expect(page.getByTestId('row-TC-005')).toContainText('Excluded');
+  await page.getByTestId('reject-form-reason').fill('Covered by an existing regression case.');
+  await page.getByTestId('reject-form-confirm').click();
+  await expect(page.getByTestId('row-TC-005')).toContainText('Rejected');
   await tab(page, 'coverage');
   const after = page.getByTestId(target!);
   await expect(after.locator('td:nth-child(9)')).toContainText('TC-005');
   await expect(after.locator('td:nth-child(5)')).not.toContainText('TC-005');
 });
 
+test('review decisions are exactly Approve and Reject: reason required, audited, restorable, with no third outcome', async ({ page }) => {
+  await openStory(page);
+  await tab(page, 'generate');
+  const table = page.getByTestId('case-table');
+  const cell = (id: string) => page.getByTestId(`decision-${id}`);
+
+  // A case nobody has decided on shows no decision, and offers exactly the two decisions.
+  await expect(cell('TC-002')).toContainText('—');
+  await expect(page.getByTestId('row-approve-TC-002')).toBeVisible();
+  await expect(page.getByTestId('row-exclude-TC-002')).toHaveText('Reject');
+  await expect(table).not.toContainText('Pending');
+  await expect(table).not.toContainText('Excluded');
+  await expect(page.getByTestId('decision-filter').locator('option')).toHaveText(['All decisions', 'Approved', 'Rejected', 'No decision yet']);
+
+  // Reject needs a reason of at least 10 characters (inline, not a browser prompt).
+  await page.getByTestId('row-exclude-TC-002').click();
+  const confirm = page.getByTestId('row-reject-form-TC-002-confirm');
+  await expect(confirm).toBeDisabled();
+  await page.getByTestId('row-reject-form-TC-002-reason').fill('too short');
+  await expect(confirm).toBeDisabled();
+  await page.getByTestId('row-reject-form-TC-002-reason').fill('Covered by an existing regression case.');
+  await confirm.click();
+  await expect(cell('TC-002')).toContainText('Rejected');
+  await expect(page.getByTestId('row-restore-TC-002')).toBeVisible();
+  await expect(page.getByTestId('row-approve-TC-002')).toHaveCount(0);
+  await expect(page.getByTestId('decision-counts')).toContainText('rejected');
+
+  // The decision filter, and the reviewer's reason in the case editor.
+  await page.getByTestId('decision-filter').selectOption('rejected');
+  await expect(page.getByTestId('row-TC-002')).toBeVisible();
+  await expect(page.getByTestId('row-TC-003')).toHaveCount(0);
+  await page.getByTestId('decision-filter').selectOption('none');
+  await expect(page.getByTestId('row-TC-002')).toHaveCount(0);
+  await page.getByTestId('decision-filter').selectOption('');
+  await page.getByTestId('row-TC-002').getByRole('button', { name: 'TC-002' }).click();
+  await expect(page.getByTestId('case-editor')).toContainText('Rejected by');
+  await expect(page.getByTestId('case-editor')).toContainText('Covered by an existing regression case.');
+  await page.getByTestId('case-editor').getByRole('button', { name: 'Close' }).click();
+
+  // The decision is in the existing audit trail, under its friendly name; the Review tab shows who and why.
+  await tab(page, 'review');
+  await expect(page.getByTestId('review-decision-TC-002')).toContainText('Rejected');
+  await expect(page.getByTestId('approval-status')).toContainText('Covered by an existing regression case.');
+  await page.getByTestId('approval-history').locator('summary').click();
+  await expect(page.getByTestId('approval-history')).toContainText('Rejected · TC-002');
+  await expect(page.getByTestId('review')).not.toContainText('case-excluded');
+
+  // Restoring undoes the rejection: the case has no decision again.
+  await tab(page, 'generate');
+  await page.getByTestId('row-restore-TC-002').click();
+  await expect(cell('TC-002')).toContainText('—');
+  await expect(cell('TC-002')).not.toContainText('Rejected');
+
+  // Approve, then withdraw: withdrawing is an undo, not a third decision.
+  await page.getByTestId('row-approve-TC-002').click();
+  await expect(cell('TC-002')).toContainText('Approved');
+  await page.getByTestId('row-TC-002').getByRole('button', { name: 'TC-002' }).click();
+  await page.getByTestId('case-editor').getByTestId('revoke').click();
+  await page.getByTestId('withdraw-form-reason').fill('Needs another look.');
+  await page.getByTestId('withdraw-form-confirm').click();
+  await expect(cell('TC-002')).not.toContainText('Approved');
+  await page.getByTestId('case-editor').getByRole('button', { name: 'Close' }).click();
+
+  // Bulk reject records one reason for every selected case; bulk approve is unchanged.
+  await page.getByLabel('Select TC-006').check();
+  await page.getByTestId('reject-selected').click();
+  await page.getByTestId('reject-selected-form-reason').fill('Manual case is out of scope here.');
+  await page.getByTestId('reject-selected-form-confirm').click();
+  await expect(cell('TC-006')).toContainText('Rejected');
+  await page.getByTestId('row-restore-TC-006').click();
+  await expect(cell('TC-006')).toContainText('—');
+});
+
+test('shows requirement traceability, the reasoning of a case and an approved-cases CSV, all read-only', async ({ page }) => {
+  await openStory(page);
+  await tab(page, 'coverage');
+  const trace = page.getByTestId('traceability');
+  await expect(trace).toBeVisible();
+  await expect(trace).toContainText('does not show whether any test was run or passed');
+  await expect(trace).toContainText('Nothing was saved');
+  await expect(page.getByTestId('trace-summary')).toContainText('Needs review');
+  await expect(page.getByTestId('trace-REQ-003')).toContainText('Needs review');
+  await expect(page.getByTestId('trace-REQ-003')).toContainText('inferred');
+  await expect(page.getByTestId('trace-REQ-003')).toContainText('Only cases that depend on assumptions');
+  await expect(page.getByTestId('trace-SCN-02')).toContainText('review finding');
+  await expect(page.getByTestId('trace-REQ-001')).toContainText('Full');
+  await expect(trace).toContainText('Rejected (still shown as mapped here)');
+
+  // Reasoning stays out of the case table and opens on demand in the editor.
+  await tab(page, 'generate');
+  await expect(page.getByTestId('case-table')).not.toContainText('Depends on an assumption');
+  await page.getByTestId('row-TC-005').getByRole('button', { name: 'TC-005' }).click();
+  const reasoning = page.getByTestId('case-reasoning');
+  await expect(reasoning).toBeVisible();
+  await reasoning.locator('summary').click();
+  await expect(reasoning).toContainText('Depends on an assumption');
+  await expect(page.getByTestId('reasoning-REQ-003')).toContainText('Generator:');
+  await page.getByTestId('case-editor').getByRole('button', { name: 'Close' }).click();
+
+  // The export lists only approved, importable cases and leaves out a rejected one.
+  await page.getByTestId('export').locator('summary').click();
+  const link = page.getByTestId('export-csv');
+  await expect(link).toContainText('approved case(s) as CSV');
+  await expect(page.getByTestId('export')).toContainText('not been verified against a live import');
+  const csv = await page.request.get((await link.getAttribute('href'))!);
+  expect(csv.status()).toBe(200);
+  expect(csv.headers()['content-disposition']).toContain('attachment');
+  const text = await csv.text();
+  expect(text).toContain('Work Item Type,Title,Test Step,Step Action,Step Expected,Priority');
+  expect(text).toMatch(/^Test Case,.+,1,/m);
+  expect(text).not.toContain('Large widget loads in normal time');
+});
+
 test('shows run-scoped recorded publication provenance in Execute, without a new tab (R.8B-A)', async ({ page }) => {
   await openStory(page);
   // Contributor concept (PR #1) integrated into the existing Execute tab: no Execution Design tab, no second selector.
-  await expect(page.getByRole('tab')).toHaveCount(8);
+  await expect(page.getByRole('tab')).toHaveCount(7);
   await expect(page.getByRole('tab', { name: 'Execution Design' })).toHaveCount(0);
   await tab(page, 'execute');
   const ex = page.getByTestId('execute');
@@ -318,17 +465,18 @@ test('shows run-scoped recorded publication provenance in Execute, without a new
   await expect(prov.getByTestId('prov-warning-plans')).toHaveCount(0);
 });
 
-test('manages shared supplementary test resources in Analyze and Generate, apart from a run snapshot (R.8B-B1)', async ({ page }) => {
+test('manages shared supplementary test resources in Generate Test Cases, apart from a run snapshot (R.8B-B1)', async ({ page }) => {
   await openStory(page);
-  await expect(page.getByRole('tab')).toHaveCount(8);
+  await expect(page.getByRole('tab')).toHaveCount(7);
   const open = async (testId: string) => {
     const s = page.getByTestId(testId);
     await s.locator('> summary').click();
     return s;
   };
 
-  await tab(page, 'analyze');
-  let res = await open('test-resources-analyze');
+  // Stage 1: the one shared Test resources section is in the primary tab.
+  await tab(page, 'generate');
+  const res = await open('test-resources-generate');
   await expect(res.getByTestId('res-row-SR-0001')).toContainText('Synthetic design note');
   await expect(res.getByTestId('res-status-SR-0001')).toContainText('selected');
   await expect(res.getByTestId('res-effective-SR-0001')).toContainText('yes');
@@ -351,9 +499,7 @@ test('manages shared supplementary test resources in Analyze and Generate, apart
   await expect(res.getByTestId('res-frozen-SR-0002')).toHaveCount(0);
   await page.getByTestId('run-select').selectOption(RUN_B);
 
-  // Generate: the same collection. Add a draft, accept it, select and deselect it.
-  await tab(page, 'generate');
-  res = await open('test-resources-generate');
+  // Add a draft, accept it, select and deselect it.
   await expect(res.getByTestId('res-row-SR-0002')).toContainText('Synthetic planning note');
   await res.getByTestId('res-add').click();
   const form = res.getByTestId('res-form');
@@ -399,12 +545,18 @@ test('manages shared supplementary test resources in Analyze and Generate, apart
   await expect(res.getByTestId('res-row-SR-0005')).toContainText('Project knowledge reference');
   await expect(res.getByTestId('res-status-SR-0005')).toContainText('draft');
 
-  // The same collection is visible from Analyze.
-  await tab(page, 'analyze');
-  res = await open('test-resources-analyze');
-  await expect(res.getByTestId('res-row-SR-0004')).toContainText('Synthetic UI note');
-  await res.getByTestId('res-retire-SR-0004').click();
-  await expect(res.getByTestId('res-status-SR-0004')).toContainText('retired');
+  // Run Details no longer repeats the section; its analysis view points to the primary tab.
+  await tab(page, 'details');
+  await page.getByTestId('details-analysis').click();
+  await expect(page.getByTestId('analyze')).toContainText('managed in the Generate Test Cases tab');
+  await expect(page.getByTestId('test-resources-analyze')).toHaveCount(0);
+  // Back in the primary tab the same collection is still there (the section remounts collapsed).
+  await tab(page, 'generate');
+  const again = page.getByTestId('test-resources-generate');
+  if (!(await again.evaluate((d) => (d as HTMLDetailsElement).open))) await again.locator('> summary').click();
+  await expect(again.getByTestId('res-row-SR-0004')).toContainText('Synthetic UI note');
+  await again.getByTestId('res-retire-SR-0004').click();
+  await expect(again.getByTestId('res-status-SR-0004')).toContainText('retired');
 });
 
 test('manages resources before any run exists and never shows resources of another story (R.8B-B1)', async ({ page }) => {
@@ -413,8 +565,8 @@ test('manages resources before any run exists and never shows resources of anoth
   await page.getByRole('button', { name: 'Open story' }).click();
   await expect(page.getByTestId('selection')).toContainText('1002');
   await expect(page.getByTestId('run-select')).toHaveValue('');
-  await tab(page, 'analyze');
-  const res = page.getByTestId('test-resources-analyze');
+  await tab(page, 'generate');
+  const res = page.getByTestId('test-resources-generate');
   await res.locator('> summary').click();
   await expect(res).toContainText('No resources for this story');
   await expect(res.getByTestId('res-snapshot')).toHaveCount(0);
@@ -427,8 +579,8 @@ test('manages resources before any run exists and never shows resources of anoth
   await page.getByTestId('story-input').fill('1001');
   await page.getByRole('button', { name: 'Open story' }).click();
   await expect(page.getByTestId('selection')).toContainText('1001');
-  await tab(page, 'analyze');
-  const other = page.getByTestId('test-resources-analyze');
+  await tab(page, 'generate');
+  const other = page.getByTestId('test-resources-generate');
   if (!(await other.evaluate((d) => (d as HTMLDetailsElement).open))) await other.locator('> summary').click();
   await expect(other.getByTestId('res-row-SR-0001')).toContainText('Synthetic design note');
   await expect(other).not.toContainText('Synthetic early note');
@@ -456,15 +608,15 @@ test('shows inherited and additional resource context in Execute (R.8B-B1)', asy
 
 test('adds an existing ADO test suite as a reviewed supplementary resource, never as coverage (R.8B-B2)', async ({ page }) => {
   await openStory(page);
-  await expect(page.getByRole('tab')).toHaveCount(8);
+  await expect(page.getByRole('tab')).toHaveCount(7);
   const open = async (testId: string) => {
     const s = page.getByTestId(testId);
     if (!(await s.evaluate((d) => (d as HTMLDetailsElement).open))) await s.locator('> summary').click();
     return s;
   };
-  // Analyze offers the same functional type.
-  await tab(page, 'analyze');
-  let res = await open('test-resources-analyze');
+  // The primary tab offers the functional type.
+  await tab(page, 'generate');
+  let res = await open('test-resources-generate');
   await res.getByTestId('res-add').click();
   await expect(res.getByTestId('res-type').locator('option', { hasText: 'Existing ADO test suite' })).toHaveCount(1);
   await res.getByRole('button', { name: 'Cancel' }).click();
@@ -487,6 +639,7 @@ test('adds an existing ADO test suite as a reviewed supplementary resource, neve
   await form.getByTestId('res-title').fill('Synthetic research mode suite');
   await expect(form.getByTestId('res-save')).toBeDisabled();
   // A URL is refused and never fetched; an unknown suite is reported.
+  await suite.getByTestId('res-suite-plan').fill('500');
   await suite.getByTestId('res-suite-ref').fill('https://dev.azure.com/ExampleOrg/ExampleProject/_testPlans/define?planId=500&suiteId=503');
   await suite.getByTestId('res-suite-lookup').click();
   await expect(suite.getByRole('alert')).toContainText('Suite URLs are not supported');
@@ -577,7 +730,7 @@ test('adds an existing ADO test suite as a reviewed supplementary resource, neve
 
 test('imports an uploaded document and an Azure DevOps Wiki page as reviewed supplementary resources (R.8B-B3)', async ({ page }) => {
   await openStory(page);
-  await expect(page.getByRole('tab')).toHaveCount(8);
+  await expect(page.getByRole('tab')).toHaveCount(7);
   const open = async (testId: string) => {
     const s = page.getByTestId(testId);
     if (!(await s.evaluate((d) => (d as HTMLDetailsElement).open))) await s.locator('> summary').click();
@@ -687,6 +840,24 @@ test('imports an uploaded document and an Azure DevOps Wiki page as reviewed sup
 test('previews and publishes approved cases to a static suite with explicit confirmation', async ({ page }) => {
   await openStory(page);
   await tab(page, 'publish');
+  // Nothing can be previewed before a person chooses the publishing destination (plan ID and suite ID).
+  const target = page.getByTestId('ado-target');
+  await expect(target).toContainText('No test plan and suite are selected');
+  await expect(page.getByTestId('preview')).toBeDisabled();
+  await expect(page.getByTestId('load-suites')).toBeDisabled();
+  await target.getByTestId('target-plan-id').fill('500');
+  await target.getByTestId('target-suite-id').fill('502');
+  await target.getByTestId('target-lookup').click();
+  const found = target.getByTestId('target-preview');
+  await expect(found).toContainText('Example Test Plan');
+  await expect(found).toContainText('Example Test Plan > Orion');
+  await expect(target.getByTestId('target-select')).toBeDisabled();
+  await target.getByTestId('target-confirm').fill('Example Test Pla');
+  await expect(target.getByTestId('target-select')).toBeDisabled();
+  await target.getByTestId('target-confirm').fill('Example Test Plan');
+  await target.getByTestId('target-select').click();
+  await expect(target.getByTestId('target-plan')).toHaveText('Example Test Plan');
+  await expect(target.getByTestId('target-suite')).toHaveText('Example Test Plan > Orion');
   await page.getByTestId('load-suites').click();
   await expect(page.getByTestId('suite-504')).toBeDisabled();
   await expect(page.getByTestId('suite-505')).toBeDisabled();
@@ -700,9 +871,15 @@ test('previews and publishes approved cases to a static suite with explicit conf
   await expect(page.getByTestId('publication')).toContainText('Approved by');
   const confirm = page.getByTestId('confirm-box');
   await expect(confirm.getByTestId('publish-button')).toBeDisabled();
-  const id = (await confirm.locator('label code').innerText()).trim();
+  const id = (await confirm.locator('label code').first().innerText()).trim();
   expect(id).toMatch(/^P\d{8}T\d{6}Z/);
+  await expect(confirm).toContainText('Example Test Plan');
+  await expect(confirm).toContainText('suite ID 502');
   await confirm.getByTestId('confirm-input').fill(id);
+  await expect(confirm.getByTestId('publish-button')).toBeDisabled();
+  await confirm.getByTestId('confirm-suite-input').fill('503');
+  await expect(confirm.getByTestId('publish-button')).toBeDisabled();
+  await confirm.getByTestId('confirm-suite-input').fill('502');
   await confirm.getByTestId('publish-button').click();
   await expect(page.getByTestId('publication-results')).toBeVisible({ timeout: 15000 });
   await expect(page.getByTestId('preview-table')).toContainText('published');
@@ -799,6 +976,7 @@ test('shows the publication applied for the selected run as recorded, not as liv
 
 test('shows live job progress and cancels a running Claude job', async ({ page }) => {
   await openStory(page);
+  await tab(page, 'details');
   await page.getByTestId('start-analysis').click();
   const panel = page.getByTestId('job-panel').first();
   await expect(panel).toContainText('running');
@@ -810,37 +988,39 @@ test('shows live job progress and cancels a running Claude job', async ({ page }
   await expect(page.getByTestId('jobs-drawer')).toContainText('cancelled', { timeout: 15000 });
 });
 
-test('R.8C qualification: every tab and Settings render, resources stay shared, unavailable providers stay unavailable', async ({ page }) => {
+test('R.8C qualification (Stage 1 layout): every tab and Settings render, resources stay shared, unavailable providers stay unavailable', async ({ page }) => {
   await signIn(page);
   await page.getByTestId('story-input').fill('1001');
   await page.getByRole('button', { name: 'Open story' }).click();
   await expect(page.getByTestId('selection')).toContainText('1001');
-  await expect(page.getByRole('tab')).toHaveCount(8);
-  for (const id of ['overview', 'analyze', 'generate', 'review', 'coverage', 'publish', 'execute', 'results']) {
+  await expect(page.getByRole('tab')).toHaveCount(7);
+  for (const id of ['generate', 'review', 'coverage', 'publish', 'execute', 'results', 'details']) {
     await tab(page, id);
     // The tab's panel, or its documented empty state (for example no review workspace for this run); never an error.
     await expect(page.getByTestId(id).or(page.locator('main.main > .empty'))).toBeVisible();
     await expect(page.locator('main.main .alert-bad')).toHaveCount(0);
   }
-  // One shared collection in Analyze and Generate; current resources apart from the run's frozen snapshot.
-  await tab(page, 'analyze');
-  const a = page.getByTestId('test-resources-analyze');
-  if (!(await a.evaluate((d) => (d as HTMLDetailsElement).open))) await a.locator('> summary').click();
-  const analyzeRows = await a.locator('[data-testid^="res-row-"]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-testid')));
-  await expect(a.getByText('Current resources (used by new runs)')).toBeVisible();
-  await expect(a.getByTestId('res-snapshot')).toBeVisible();
-  await expect(a.getByTestId('res-doc-unavailable-sharepoint')).toContainText('Not available');
-  await expect(a.getByTestId('res-doc-unavailable-onedrive')).toContainText('Not available');
+  // One shared collection, in the primary tab; current resources apart from the run's frozen snapshot.
   await tab(page, 'generate');
   const g = page.getByTestId('test-resources-generate');
   if (!(await g.evaluate((d) => (d as HTMLDetailsElement).open))) await g.locator('> summary').click();
-  expect(await g.locator('[data-testid^="res-row-"]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-testid')))).toEqual(analyzeRows);
+  expect(await g.locator('[data-testid^="res-row-"]').count()).toBeGreaterThan(0);
+  await expect(g.getByText('Current resources (used by new runs)')).toBeVisible();
+  await expect(g.getByTestId('res-snapshot')).toBeVisible();
+  await expect(g.getByTestId('res-doc-unavailable-sharepoint')).toContainText('Not available');
+  await expect(g.getByTestId('res-doc-unavailable-onedrive')).toContainText('Not available');
+  // Run Details holds the former Analyze view and does not repeat the section.
+  await tab(page, 'details');
+  await page.getByTestId('details-analysis').click();
+  await expect(page.getByTestId('test-resources-analyze')).toHaveCount(0);
   // Recorded publication provenance remains in Execute and is run-scoped.
   await tab(page, 'execute');
   await expect(page.getByTestId('exec-provenance')).toBeVisible();
   await expect(page.getByTestId('exec-resources')).toBeVisible();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByTestId('settings')).toBeVisible();
+  // One configured Azure DevOps project: the multi-project rows do not appear and the story opens exactly as before.
+  await expect(page.getByTestId('settings')).not.toContainText('Test plan per project');
   await expect(page.getByRole('img', { name: 'Gatekeeper' })).toBeVisible();
 });
 

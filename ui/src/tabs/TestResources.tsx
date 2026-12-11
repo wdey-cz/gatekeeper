@@ -196,7 +196,7 @@ function ResourceForm({ view, item, storyId, onCancel, onSaved }: { view: Resour
       const ref = (!item || suite.refresh) && suite.preview?.retrievalSha256 ? { caseIds: [...suite.selected].sort((a, b) => a - b), expectedRetrievalSha256: suite.preview.retrievalSha256 } : null;
       next = item
         ? await put<ResourcesView>(`${resourcesUrl(storyId)}/${item.resourceId}`, { expectedRevision: view.revision, expectedResourceRevision: item.currentRevision, title: d.title, stages, ...(ref ? { suite: ref } : {}) })
-        : await post<ResourcesView>(resourcesUrl(storyId), { expectedRevision: view.revision, type: d.type, title: d.title, stages, suite: { suite: suite.ref.trim(), ...ref! } });
+        : await post<ResourcesView>(resourcesUrl(storyId), { expectedRevision: view.revision, type: d.type, title: d.title, stages, suite: { planId: Number(suite.plan.trim()), suite: suite.ref.trim(), ...ref! } });
     } else {
       const content = d.type === 'manual-instruction' ? { text: d.text } : { knowledgePath: d.knowledgePath };
       next = item
@@ -244,8 +244,9 @@ function ResourceForm({ view, item, storyId, onCancel, onSaved }: { view: Resour
   );
 }
 
-interface SuiteState { ref: string; refresh: boolean; discovery: SuiteDiscoveryView | null; selected: Set<number>; preview: SuitePreviewView | null }
+interface SuiteState { plan: string; ref: string; refresh: boolean; discovery: SuiteDiscoveryView | null; selected: Set<number>; preview: SuitePreviewView | null }
 const suiteStateOf = (item: ResourceItem | null): SuiteState => ({
+  plan: item?.content?.source ? String(item.content.source.planId) : '',
   ref: item?.content?.source ? String(item.content.source.suiteId) : '',
   refresh: false, discovery: null, preview: null,
   selected: new Set((item?.content?.cases ?? []).map((c) => c.testCaseId)),
@@ -264,12 +265,12 @@ function SuiteFields({ view, item, storyId, state, setState }: { view: Resources
   const active = !editingExisting || state.refresh;
   const base = `${resourcesUrl(storyId)}/ado-suite`;
   const lookUp = () => act.run(async () => {
-    const discovery = await post<SuiteDiscoveryView>(`${base}/discover`, { suite: state.ref.trim() });
+    const discovery = await post<SuiteDiscoveryView>(`${base}/discover`, { planId: Number(state.plan.trim()), suite: state.ref.trim() });
     const eligible = new Set(discovery.cases.filter((c) => c.eligible).map((c) => c.testCaseId));
     setState({ ...state, discovery, preview: null, selected: new Set([...state.selected].filter((id) => eligible.has(id))) });
   });
   const retrieve = () => act.run(async () => {
-    const preview = await post<SuitePreviewView>(`${base}/retrieve`, { suite: state.ref.trim(), caseIds: [...state.selected].sort((a, b) => a - b) });
+    const preview = await post<SuitePreviewView>(`${base}/retrieve`, { planId: Number(state.plan.trim()), suite: state.ref.trim(), caseIds: [...state.selected].sort((a, b) => a - b) });
     setState({ ...state, preview });
   });
   const toggle = (id: number, on: boolean) => {
@@ -282,7 +283,7 @@ function SuiteFields({ view, item, storyId, state, setState }: { view: Resources
   return (
     <div className="stack" data-testid="res-suite-form">
       <Notice tone="info">{SUITE_ATTRIBUTION}</Notice>
-      <span className="muted small">Static suites of the configured test plan only. Enter the numeric suite ID; suite URLs are not supported and nothing is fetched from a link. Only the cases you select are retrieved (at most {max}); attachments, images and links are never fetched.</span>
+      <span className="muted small">Static suites only, of the test plan whose ID you enter (its name is read from Azure DevOps and shown below). Enter the numeric plan ID and suite ID; suite URLs are not supported and nothing is fetched from a link. Only the cases you select are retrieved (at most {max}); attachments, images and links are never fetched.</span>
       {editingExisting && (
         <label className="small">
           <input type="checkbox" checked={state.refresh} data-testid="res-suite-refresh"
@@ -291,9 +292,11 @@ function SuiteFields({ view, item, storyId, state, setState }: { view: Resources
         </label>)}
       {active && <>
         <div className="row">
+          <input value={state.plan} disabled={editingExisting} onChange={(e) => setState({ ...state, plan: e.target.value, discovery: null, preview: null, selected: new Set() })}
+            placeholder="Test plan ID" aria-label="Test plan ID" inputMode="numeric" data-testid="res-suite-plan" />
           <input value={state.ref} disabled={editingExisting} onChange={(e) => setState({ ...state, ref: e.target.value, discovery: null, preview: null, selected: new Set() })}
             placeholder="Suite ID" aria-label="Suite ID" inputMode="numeric" data-testid="res-suite-ref" />
-          <button className="secondary" onClick={() => void lookUp()} disabled={act.busy || !state.ref.trim()} data-testid="res-suite-lookup">Look up suite</button>
+          <button className="secondary" onClick={() => void lookUp()} disabled={act.busy || !state.ref.trim() || !/^[1-9]\d{0,9}$/.test(state.plan.trim())} data-testid="res-suite-lookup">Look up suite</button>
         </div>
         <ErrorBox error={act.error} onDismiss={act.clear} />
         {state.discovery && <>

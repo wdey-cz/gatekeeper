@@ -26,7 +26,7 @@ import { executionDesign, plannerOutput } from '../core/__tests__/fixtures/execu
 import { outcome, scripted } from '../core/__tests__/fixtures/fakeClaude';
 import { ACTOR, newRepo, RUN_A, STORY, writeRun } from '../core/__tests__/fixtures/publishFakes';
 import { validAnalysis } from '../core/__tests__/fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
 
 // Fake credentials (never real values).
 const FAKE_PAT = 'fakepat0000000000000000000000000000000000000000000';
@@ -180,7 +180,7 @@ describe('R.3 job-stage metadata (trusted session descriptor)', () => {
     const input = { storyId: 1001, source: 'id' as const, project: TEST_TARGET.project };
 
     const a = scripted(outcome(validAnalysis(), { ado: true }));
-    await analyzeStory(input, cfg(), { run: a.run, executable: 'unused' });
+    await analyzeStory(input, cfg(), { run: a.run, executable: 'unused', plan: TEST_PLAN });
     assert.equal(a.requests[0].session?.stage, 'RequirementAnalysis');
     assert.equal(a.requests[0].session?.storyId, 1001);
 
@@ -188,7 +188,7 @@ describe('R.3 job-stage metadata (trusted session descriptor)', () => {
     const bad = validDesign() as Record<string, any>;
     bad.testCases[0].sourceRefs = [{ workItemId: 4242, field: 'System.Description', section: null, commentId: null }];
     const g = scripted(outcome(validAnalysis(), { ado: true }), outcome(bad), outcome(validDesign()), outcome(validReview()));
-    await generateForStory(input, cfg(), 'generate', { run: g.run, executable: 'unused' });
+    await generateForStory(input, cfg(), 'generate', { run: g.run, executable: 'unused', plan: TEST_PLAN });
     assert.deepEqual(g.requests.map((r) => [r.session?.stage, r.session?.attempt ?? null]), [['RequirementAnalysis', null], ['TestGeneration', 1], ['TestRepair', 2], ['TestReview', null]]);
     assert.ok(g.requests.every((r) => r.session?.runId === g.requests[0].session?.runId));
 

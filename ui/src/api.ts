@@ -14,6 +14,15 @@ export class ApiError extends Error {
 
 let csrf: { header: string; token: string } | null = null;
 let activeProjectId: string | null = null;
+let activeAdoProject: string | null = null;
+
+/**
+ * The Azure DevOps project of the story that is open. Several projects can be configured; the server resolves
+ * a story's project from its stored runs and checks it against this selection, so a mismatch is refused.
+ */
+export function setActiveAdoProject(project: string | null): void {
+  activeAdoProject = project;
+}
 
 export function setActiveProjectId(projectId: string | null): void {
   activeProjectId = projectId;
@@ -29,6 +38,7 @@ async function session(): Promise<{ header: string; token: string }> {
 export async function request<T>(method: 'GET' | 'POST' | 'PUT', url: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (activeProjectId) headers['x-gatekeeper-project'] = activeProjectId;
+  if (activeAdoProject) headers['x-gatekeeper-ado-project'] = activeAdoProject;
   if (method !== 'GET') {
     const c = await session();
     headers[c.header] = c.token;
@@ -76,9 +86,15 @@ export interface Settings {
     policyVersions: { policy: string; dataPolicy: string };
     configurationPresence: { adoConfigured: boolean; adoPatConfigured: boolean; claudePathConfigured: boolean; applicationUrls: Record<string, Record<string, boolean>> };
   };
-  ado: { organization: string; project: string; planId: number; planName: string; patConfigured: boolean; writesEnabled: boolean } | null;
+  /** The test plan is not configured: planId and planName are null (it is chosen when publishing). */
+  ado: { organization: string; project: string; planId: number | null; planName: string | null; patConfigured: boolean; writesEnabled: boolean } | null;
   adoError: string | null;
+  /** Additive: warnings about settings that are set but ignored (for example the legacy test plan settings). */
+  adoWarnings?: string[];
   storyScope: { organization: string; project: string };
+  /** Additive: every enabled Azure DevOps project, and whether several are configured. */
+  adoProjects?: Array<{ project: string }>;
+  multiProject?: boolean;
   defaultStory: { storyId: number; project: string; input: string } | null;
   defaultStoryEnv: string;
   defaultStoryError: string | null;
@@ -200,6 +216,40 @@ export interface WorkspaceView {
   publication: Record<string, { adoTestCaseId: number | null; status: string; verification: string; testPointIds: number[]; suiteId: number | null; suitePath: string | null }>;
 }
 
+// ---------------------------------------------------------------- Stage 4: traceability and export (display only)
+
+export type CoverageClass = 'full' | 'partial' | 'uncovered' | 'review';
+export interface TraceSourceRef { workItemId: number; field: string; section: string | null; commentId: number | null }
+export interface TraceTarget {
+  targetId: string; kind: 'scenario' | 'requirement'; classification: string; scope: string | null; inDenominator: boolean; sourceRefs: TraceSourceRef[];
+  claimedStatus: string | null; reviewStatus: string | null; reviewAgrees: boolean | null;
+  coverageClass: CoverageClass; uncertain: boolean; reasons: string[]; reviewFindingIds: string[];
+  cases: Array<{ localCaseId: string; basis: string; corroboration: 'section' | 'field' | null; confirmed: boolean; blocked: boolean; assumptionDependent: boolean; hasExpectedResults: boolean }>;
+  existingTestCaseIds: number[];
+}
+export interface TraceCase {
+  localCaseId: string; disposition: string; blocked: boolean; assumptionDependent: boolean;
+  targets: Array<{ targetId: string; basis: string }>; unknownTargetIds: string[]; suggestedTargets: string[]; orphan: boolean; flags: string[];
+}
+export interface TraceabilityResponse {
+  source: 'stored' | 'computed';
+  notes: string[];
+  record: {
+    basis: { ruleSet: string; coverageRulesRecorded: number; note: string };
+    reviewAvailable: boolean;
+    targets: TraceTarget[];
+    cases: TraceCase[];
+    gaps: { uncoveredTargetIds: string[]; needsReviewTargetIds: string[]; orphanCaseIds: string[]; suggestedLinkCaseIds: string[] };
+    summary: {
+      targetsTotal: number; inDenominator: number; outOfScopeExcluded: number;
+      counts: Record<CoverageClass, number>;
+      percent: { full: number | null; fullOrPartial: number | null; uncovered: number | null; needsReview: number | null };
+    };
+  };
+}
+export interface ExportSummary { included: string[]; skipped: Array<{ localCaseId: string; reason: string }>; notApproved: number }
+export const exportCsvUrl = (storyId: number, runId: string) => `${runUrl(storyId, runId)}/workspace/export.csv`;
+
 export type JobState = 'queued' | 'running' | 'completed' | 'incomplete' | 'failed' | 'cancelled';
 export interface JobLog { at: string; level: 'info' | 'warn' | 'error'; message: string }
 export interface Job {
@@ -209,6 +259,15 @@ export interface Job {
 }
 
 export interface Suite { id: number; name: string; suiteType: string; parentId: number | null; path: string; depth: number; childIds: number[] }
+/** The publishing destination of a run: a test plan and a static parent suite, as Azure DevOps reported them when a person confirmed them. */
+export interface AdoTargetContent { organization: string; project: string; planId: number; planName: string; suiteId: number; suiteName: string; suitePath: string; suiteType: 'static'; rootSuiteId: number | null }
+export interface AdoTargetSelection { revision: number; contentSha256: string; content: AdoTargetContent; selectedBy: string; selectedAt: string; verifiedAt: string }
+export interface AdoTargetView { selection: AdoTargetSelection | null; locked: boolean; lockedReason: string | null; adoAvailable: boolean; organization: string | null; project: string | null; writesEnabled: boolean }
+export interface AdoTargetPreview {
+  organization: string; project: string; planId: number; planName: string; planState: string | null;
+  suite: { id: number; name: string; path: string; isRoot: boolean }; previewSha256: string;
+  current: { revision: number; planId: number; suiteId: number } | null; unchanged: boolean; locked: boolean; lockedReason: string | null; warnings: string[];
+}
 export interface Hierarchy { organization: string; project: string; plan: { id: number; name: string; rootSuiteId: number | null } & Record<string, unknown>; suites: Suite[]; warnings: string[] }
 
 export interface PlanCase {
@@ -223,6 +282,8 @@ export interface Plan {
   publicationId: string; createdAt: string; createdBy: string; storyId: number;
   story: { title: string | null; project: string | null; analysedRevision: number | null; liveRevision: number | null; reassessedRevision: number | null };
   generationRunId: string; runStatus: string; workspaceRevision: number;
+  /** The run's selected destination this plan was built against (absent on historical plans). */
+  adoTarget?: { revision: number; contentSha256: string; planId: number; suiteId: number; suitePath: string };
   destination: {
     organization: string; project: string; planId: number; planName: string; rootSuiteId: number | null; application: string | null;
     parentSuite: { id: number; path: string } | null; mode: 'existing' | 'new'; suite: { id: number; path: string } | null;

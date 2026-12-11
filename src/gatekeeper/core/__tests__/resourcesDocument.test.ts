@@ -30,7 +30,7 @@ import { executionDesign, plannerOutput } from './fixtures/execution';
 import { outcome, scripted } from './fixtures/fakeClaude';
 import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json } from './fixtures/publishFakes';
 import { validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
 const AUTHOR = 'qa.author';
 const OTHER = 'someone.else';
@@ -441,7 +441,7 @@ describe('R.8B-B3 document resources in the existing review lifecycle', () => {
 // ------------------------------------------------------------------ lifecycle integration (fake Claude)
 
 const input = { storyId: STORY, source: 'id' as const, project: TEST_TARGET.project };
-const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused' }).then((r) => ({ r, requests: s.requests })); };
+const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN }).then((r) => ({ r, requests: s.requests })); };
 
 describe('R.8B-B3 document resources in analysis, generation, repair, review and planning', () => {
   it('only accepted, selected documents reach their stages; generation, repair and review share the evidence; never coverage or tools', async () => {

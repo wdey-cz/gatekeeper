@@ -54,7 +54,7 @@ describe('compatibility: a valid synthetic tree', () => {
     const r = inspect(t);
     assert.deepEqual(fails(r), []);
     assert.equal(r.overallStatus, 'PASS');
-    assert.deepEqual({ ...r.counts, records: 0 }, { stories: 1, runs: 2, workspaces: 1, cases: 5, caseApprovals: 5, publications: 4, registries: 1, executionPlans: 2, attempts: 0, evidence: 0, auditChains: 3, records: 0 });
+    assert.deepEqual({ ...r.counts, records: 0 }, { stories: 1, runs: 2, workspaces: 1, cases: 5, caseApprovals: 5, publications: 4, registries: 1, executionPlans: 2, attempts: 0, evidence: 0, auditChains: 4, records: 0 });
     assert.equal(r.externalOperations, 0);
     assert.equal(r.localWrites, 0);
     assert.doesNotThrow(() => CompatibilityReport.parse(r));
@@ -426,6 +426,50 @@ describe('compatibility: audit chains, links and root isolation', () => {
     assert.ok(!r.findings.some((f) => f.publicationId === 'P20260101T000000Z-ffffff' && f.check !== 'no symbolic links'), 'the linked folder was not inspected');
     assert.equal(r.counts.publications, 4);
     assert.ok(has(r, 'FAIL', 'reference containment'));
+  });
+});
+
+// ------------------------------------------------------------------ the selected Azure DevOps destination (ado-target/)
+
+describe('compatibility: the run destination record (ado-target)', () => {
+  it('recognizes a consistent record, writes nothing and tolerates runs without one', async () => {
+    const t = await freshTree();
+    const before = snapshot(t.artifactRoot);
+    const r = inspect(t);
+    assert.deepEqual(fails(r), []);
+    assert.ok(has(r, 'PASS', 'destination record consistent', 'ado-target'));
+    assert.ok(!r.findings.some((f) => f.runId === RUN_B && f.artifactType === 'ado-target'), 'a run without a destination is not flagged');
+    assert.deepEqual(snapshot(t.artifactRoot), before);
+    assert.equal(r.localWrites, 0);
+  });
+
+  it('fails a revision changed after it was written, and a broken audit chain, without repairing either', async () => {
+    const t = await freshTree();
+    const dir = path.join(runDir(t.config), 'ado-target');
+    const rev = path.join(dir, 'revisions', 'R0001.json');
+    const original = readFileSync(rev, 'utf8');
+    writeFileSync(rev, `${original}\n`);
+    let r = inspect(t);
+    assert.ok(has(r, 'FAIL', 'revision file hash', 'ado-target'));
+    assert.equal(readFileSync(rev, 'utf8'), `${original}\n`, 'nothing was repaired');
+    writeFileSync(rev, original);
+    appendFileSync(path.join(dir, 'audit.jsonl'), 'not json\n');
+    r = inspect(t);
+    assert.ok(has(r, 'FAIL', 'valid JSON lines', 'ado-target'));
+  });
+
+  it('fails a pointer for another run, a missing revision and records without a pointer', async () => {
+    const t = await freshTree();
+    const dir = path.join(runDir(t.config), 'ado-target');
+    const pointer = path.join(dir, 'current.json');
+    const original = readFileSync(pointer, 'utf8');
+    editJson(pointer, (p) => { p.runId = '20260101T000000Z-bbbbbb'; });
+    assert.ok(has(inspect(t), 'FAIL', 'story and run identity', 'ado-target'));
+    writeFileSync(pointer, original);
+    rmSync(path.join(dir, 'revisions', 'R0001.json'));
+    assert.ok(has(inspect(t), 'FAIL', 'required record present', 'ado-target'));
+    rmSync(pointer);
+    assert.ok(has(inspect(t), 'FAIL', 'current pointer present', 'ado-target'));
   });
 });
 

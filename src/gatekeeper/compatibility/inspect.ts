@@ -16,6 +16,7 @@ import { Registry, type RegistryEntry } from '../core/publish/registry';
 import { readRunView } from '../core/publish/runs';
 import { inspectAuditChain, PUBLICATION_ID, RUN_ID, within } from '../core/publish/store';
 import { caseHash, reviewerStanding, Workspace } from '../core/publish/workspace';
+import { ADO_TARGET_SCHEMA_VERSION, AdoTargetPointer, AdoTargetRevision } from '../core/publish/adoTarget';
 import { ReadOnlyTree } from './fsread';
 import { REPORT_FOLDER, ReportRecord } from '../core/report/service';
 import { hashOf } from '../core/publish/store';
@@ -242,6 +243,8 @@ class Inspector {
     const execDir = entries.find((e) => e.name === 'executions' && e.kind === 'dir');
     const reportDir = entries.find((e) => e.name === REPORT_FOLDER && e.kind === 'dir');
     if (reportDir) this.qaReports(ids, reportDir.abs);
+    const targetDir = entries.find((e) => e.name === 'ado-target');
+    if (targetDir) this.adoTarget(ids, targetDir);
     if (isObj(raw)) { this.projectTag(ids, 'run-manifest', mf, raw.gatekeeperProject, `Run ${runId}`); this.runManifest(ids, dir, mf, raw); }
     if (execDir) {
       const ex = this.tree.list(execDir.abs);
@@ -883,6 +886,47 @@ class Inspector {
   }
 
   /** Milestone 5: QA report records and their PDFs (schema, identity and the recorded SHA-256 of the PDF bytes). */
+  /**
+   * The Azure DevOps plan and suite selected for a run (`ado-target/`). Read-only: the pointer, its revision file
+   * (schema, content hash, file hash, identity) and the audit chain must agree. A run without the folder is fine.
+   */
+  private adoTarget(ids: Required<Pick<Ids, 'storyId' | 'runId'>>, entry: ReturnType<ReadOnlyTree['list']>[number]): void {
+    const dir = entry.abs;
+    const fail = (abs: string, check: string, why: string): void => { this.add(ids, 'ado-target', abs, check, 'FAIL', `${why} Nothing was repaired.`); };
+    if (!this.c(entry.kind === 'dir')) { fail(dir, 'regular folder', 'The Azure DevOps destination record is not a regular folder (or is a link).'); return; }
+    const list = this.tree.list(dir);
+    this.linkCheck(ids, list);
+    this.lockCheck(ids, dir);
+    const pointerFile = path.join(dir, 'current.json');
+    const rawPointer = this.record(ids, 'ado-target', pointerFile, false);
+    if (rawPointer === null) {
+      if (this.c(this.tree.kind(pointerFile) === 'missing' && list.some((e) => e.name === 'revisions' || e.name === 'audit.jsonl'))) {
+        fail(dir, 'current pointer present', 'The destination records exist without a current pointer.');
+      }
+      return;
+    }
+    const pointer = AdoTargetPointer.safeParse(rawPointer);
+    if (!pointer.success) { this.checks += 1; fail(pointerFile, 'recognized pointer', `The destination pointer does not match destination schema ${ADO_TARGET_SCHEMA_VERSION}.`); return; }
+    const ptr = pointer.data;
+    this.projectTag(ids, 'ado-target', pointerFile, ptr.project, `Destination of run ${ids.runId}`);
+    if (!this.c(ptr.storyId === ids.storyId && ptr.runId === ids.runId)) { fail(pointerFile, 'story and run identity', 'The destination pointer names a different story or run than its folder.'); return; }
+    const revFile = path.join(dir, 'revisions', `R${String(ptr.revision).padStart(4, '0')}.json`);
+    const rawRev = this.record(ids, 'ado-target', revFile, true);
+    if (rawRev === null) return;
+    const rev = AdoTargetRevision.safeParse(rawRev);
+    if (!rev.success) { this.checks += 1; fail(revFile, 'recognized revision', `Destination revision ${ptr.revision} does not match destination schema ${ADO_TARGET_SCHEMA_VERSION}.`); return; }
+    const r = rev.data;
+    if (!this.c(r.project === ptr.project && r.storyId === ids.storyId && r.runId === ids.runId && r.revision === ptr.revision)) { fail(revFile, 'revision identity', `Destination revision ${ptr.revision} names a different project, story, run or revision than the pointer.`); return; }
+    if (!this.c(hashOf(r.content) === r.contentSha256 && r.contentSha256 === ptr.contentSha256)) { fail(revFile, 'content hash', `Destination revision ${ptr.revision} does not match its content hash or the pointer.`); return; }
+    if (!this.c(this.tree.sha256(revFile) === ptr.revisionFileSha256)) { fail(revFile, 'revision file hash', `Destination revision ${ptr.revision} was changed after it was written.`); return; }
+    for (let n = 1; n < ptr.revision; n += 1) {
+      const earlier = path.join(dir, 'revisions', `R${String(n).padStart(4, '0')}.json`);
+      if (!this.c(this.tree.kind(earlier) === 'file')) { fail(earlier, 'earlier revision present', `Destination revision ${n} is missing.`); return; }
+    }
+    this.audit(ids, path.join(dir, 'audit.jsonl'), true, ptr.revision);
+    this.add(ids, 'ado-target', dir, 'destination record consistent', 'PASS', `Destination revision ${ptr.revision} (plan ${r.content.planId}, suite ${r.content.suiteId}) matches its pointer, hash and audit chain.`);
+  }
+
   private qaReports(ids: Required<Pick<Ids, 'storyId' | 'runId'>>, dir: string): void {
     const list = this.tree.list(dir);
     this.linkCheck(ids, list);

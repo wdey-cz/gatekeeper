@@ -1,11 +1,12 @@
 import { readdirSync } from 'node:fs';
 import { z } from 'zod';
 import type { AdoClient, WorkItemModel } from '../../../utils/ado/adoClient';
-import { isStaticSuite, type TestManagementService } from '../../../utils/ado/testManagement';
+import { isStaticSuite, type SuiteHierarchy, type TestManagementService } from '../../../utils/ado/testManagement';
 import type { TestManagementConfig } from '../../../utils/ado/testManagementConfig';
 import { parseTestSteps } from '../ado/steps';
 import type { GatekeeperConfig } from '../config';
 import { INVERSE_REL, MCP_LINK_TYPE, workItemIdFromUrl } from './adoFormat';
+import type { AdoTargetSelection, AdoTargetService } from './adoTarget';
 import type { McpOperation, McpOperationOutcome, McpWriter } from './mcpWriter';
 import { assertWorkspaceMatchesPlan, LINK_TOOL, PlanCase, PublicationError, type PublicationApproval, type PublicationPlan, type PublicationPlanner } from './plan';
 import { OpState, RegistryStore, type RegistryEntry } from './registry';
@@ -74,9 +75,25 @@ type ParsedResults = z.infer<typeof PublicationResultsRecord>;
 const _resultsMatch: [PublicationResults] extends [ParsedResults] ? ([ParsedResults] extends [PublicationResults] ? true : never) : never = true;
 void _resultsMatch;
 
+/** Whether suite `id` is the selected suite or one of its descendants in the live hierarchy. */
+function inSelectedScope(h: SuiteHierarchy, selectedId: number, id: number): boolean {
+  const seen = new Set<number>();
+  let cur = h.suites.find((s) => s.id === id);
+  while (cur && !seen.has(cur.id)) {
+    if (cur.id === selectedId) return true;
+    seen.add(cur.id);
+    const parentId: number | null = cur.parentId;
+    cur = parentId === null ? undefined : h.suites.find((s) => s.id === parentId);
+  }
+  return false;
+}
+
 export interface ExecutorDeps {
   config: GatekeeperConfig;
+  /** Bound to the run's selected plan (never read from the environment). */
   tmConfig: TestManagementConfig;
+  /** The run's selected destination, re-verified live before every apply. */
+  adoTargets: AdoTargetService;
   client: AdoClient;
   tm: TestManagementService;
   workspaces: WorkspaceService;
@@ -107,7 +124,7 @@ export class PublicationExecutor {
   readResults(storyId: number, publicationId: string): PublicationResults | null { return readJsonIfExists(this.resultsFile(storyId, publicationId)) as PublicationResults | null; }
 
   /** Checks every precondition without writing; throws PublicationError with the reason. */
-  async preflight(storyId: number, publicationId: string, apply: boolean): Promise<{ plan: PublicationPlan; planSha256: string; approval: PublicationApproval }> {
+  async preflight(storyId: number, publicationId: string, apply: boolean, confirmSuiteId: number | undefined): Promise<{ plan: PublicationPlan; planSha256: string; approval: PublicationApproval; selection: AdoTargetSelection }> {
     const { tmConfig, client, workspaces, planner } = this.d;
     if (!apply) throw new PublicationError('invalid', 'Publication writes need --apply. Without it only the preview runs.');
     if (!tmConfig.allowWrites) throw new PublicationError('writes-disabled', 'ADO_ALLOW_WRITES is not true; no publication write is possible.');
@@ -119,6 +136,19 @@ export class PublicationExecutor {
     if (plan.blockers.length) throw new PublicationError('blocked', `The plan has blockers: ${plan.blockers.map((b) => b.message).join(' | ')}`);
     if (tmConfig.planId !== plan.destination.planId || tmConfig.project.toLowerCase() !== plan.destination.project.toLowerCase()) {
       throw new PublicationError('invalid', `The plan targets ${plan.destination.project} plan ${plan.destination.planId}, but the configured plan is ${tmConfig.project} plan ${tmConfig.planId}.`);
+    }
+    // The run's selected destination: re-read from Azure DevOps (a changed plan name or suite path is refused), the
+    // bound configuration must be exactly it, the plan must have been built against this very selection, and the
+    // person must have typed the selected suite's ID.
+    const selection = await this.d.adoTargets.verifyLive(storyId, plan.generationRunId);
+    if (selection.content.planId !== tmConfig.planId || selection.content.planName !== tmConfig.expectedPlanName || selection.content.project.toLowerCase() !== tmConfig.project.toLowerCase() || selection.content.organization.toLowerCase() !== tmConfig.organization.toLowerCase()) {
+      throw new PublicationError('invalid', 'The Azure DevOps configuration is not the one bound to the run\'s selected destination.');
+    }
+    if (plan.adoTarget && (plan.adoTarget.revision !== selection.revision || plan.adoTarget.contentSha256 !== selection.contentSha256)) {
+      throw new PublicationError('stale', 'The publishing destination of this run changed after the plan was previewed. Create and approve a new preview.');
+    }
+    if (confirmSuiteId === undefined || !Number.isSafeInteger(confirmSuiteId) || confirmSuiteId !== selection.content.suiteId) {
+      throw new PublicationError('invalid', 'The typed suite ID does not match the selected destination suite. Nothing was written.');
     }
     const ws = workspaces.require(storyId, plan.generationRunId);
     const problems = assertWorkspaceMatchesPlan(ws, plan);
@@ -136,11 +166,12 @@ export class PublicationExecutor {
     if (story.rev !== plan.story.liveRevision) {
       throw new PublicationError('stale', `Story ${storyId} changed since the preview (revision ${plan.story.liveRevision} -> ${story.rev}). Reassess the change and create a new preview.`);
     }
-    return { plan, planSha256: sha256, approval };
+    return { plan, planSha256: sha256, approval, selection };
   }
 
-  async apply(input: { storyId: number; publicationId: string; apply: boolean; actor: string; shouldStop?: () => boolean; onProgress?: (message: string) => void }): Promise<PublicationResults> {
-    const { plan, planSha256, approval } = await this.preflight(input.storyId, input.publicationId, input.apply);
+  /** `confirmSuiteId` is the suite ID the person typed; it must be the run's selected suite. */
+  async apply(input: { storyId: number; publicationId: string; apply: boolean; actor: string; confirmSuiteId: number; shouldStop?: () => boolean; onProgress?: (message: string) => void }): Promise<PublicationResults> {
+    const { plan, planSha256, approval, selection } = await this.preflight(input.storyId, input.publicationId, input.apply, input.confirmSuiteId);
     const { tm, client, registry, workspaces, tmConfig } = this.d;
     const at = (): string => this.now().toISOString();
     const previous = this.readResults(input.storyId, input.publicationId);
@@ -165,6 +196,12 @@ export class PublicationExecutor {
     // Live verification of the destination.
     await tm.verifyPlan();
     const hierarchy = await tm.getHierarchy();
+    // Whatever the plan targets (an existing suite, or the parent of a new one) must lie inside the selected suite,
+    // also for plans that were built before destinations were selected. Checked before any write.
+    const planTarget = plan.destination.mode === 'existing' ? plan.destination.suite?.id : plan.destination.proposedSuite?.parentId;
+    if (planTarget === undefined || !inSelectedScope(hierarchy, selection.content.suiteId, planTarget)) {
+      throw new PublicationError('stale', `The plan's destination is not inside the selected suite ${selection.content.suiteId} (${selection.content.suitePath}). Nothing was written; create a new preview.`);
+    }
     let suiteId: number | null = results.suite.id;
     let suitePath: string | null = results.suite.path;
     if (plan.destination.mode === 'existing') {

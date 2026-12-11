@@ -14,7 +14,7 @@ import { CANCELLED } from '../../runtime/process';
 import { majorFinding, validDesign, validReview } from '../../__tests__/fixtures/design';
 import { act, pcase, readAction } from '../../__tests__/fixtures/execution';
 import { outcome } from '../../__tests__/fixtures/fakeClaude';
-import { ACTOR, FakeWriter, newRepo, PublishFake, RUN_A, RUN_B, sha, STORY, writeRun, type Json } from '../../__tests__/fixtures/publishFakes';
+import { ACTOR, adoTargetsOf, FakeWriter, newRepo, PublishFake, RUN_A, RUN_B, selectTarget, sha, STORY, writeRun, type Json } from '../../__tests__/fixtures/publishFakes';
 import { approvalRecord, planRecord, resultsRecord, writePublication } from '../../__tests__/fixtures/publications';
 import { createApp } from '../app';
 import { WorkspaceService } from '../../publish/workspace';
@@ -25,7 +25,7 @@ import { EXECUTION_TOOL_NAMES } from '../../browser/gateway';
 import { McpHttpClient, type McpCallResult } from '../../browser/mcpClient';
 import type { EngineDeps } from '../../execution/engine';
 import { TEST_ENVIRONMENTS } from '../../__tests__/fixtures/environments';
-import { TEST_TARGET, TEST_TARGET_ENV } from '../../__tests__/fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../../__tests__/fixtures/target';
 import { SOURCE_REPO_ROOT } from '../../../identity';
 import { sandboxContext } from '../../../__tests__/fixtures/sandbox/policy';
 import { seedSuite } from '../../__tests__/fixtures/suites';
@@ -144,7 +144,7 @@ const executionEngine: EngineDeps = {
 
 const { app } = createApp({
   repoRoot: repo.root, secrets: { token: E2E_TOKEN, csrf: 'e2e-csrf-0123456789abcdefghijklmnopqrstuvwxyz' },
-  allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, tmConfig, client, runClaude: fakeClaude, writerFactory: () => writer,
+  allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, tmConfig, client, runClaude: fakeClaude, analysisPlan: TEST_PLAN, writerFactory: () => writer,
   actor: ACTOR, claudeExecutable: 'unused', edgeVersion: () => '158.0.0.0', staticDir: path.join(repoRoot, 'ui', 'dist'), executionEngine,
   // Synthetic configuration provenance (Milestone R.2): one canonical, one legacy, one conflicting setting.
   configurationSources: { process: { GATEKEEPER_MODEL: 'e2e-model' }, dotenv: { SM1_UI_PORT: '5174', GATEKEEPER_BROWSER_HEADLESS: 'true', SM1_BROWSER_HEADLESS: 'false' }, dotenvPresent: true },
@@ -194,7 +194,7 @@ const sandboxConfig = {
 const sandboxApp = createApp({
   repoRoot: sandboxRoot, secrets: { token: E2E_TOKEN, csrf: 'sandbox-e2e-csrf-0123456789abcdefghijklmnopqrstuvwxyz' },
   allowedHosts: () => [`127.0.0.1:${sandboxPort}`, `localhost:${sandboxPort}`], config: sandboxConfig, project: sandboxProject,
-  tmConfig: null, client: null, actor: ACTOR, runClaude: fakeClaude, claudeExecutable: 'unused',
+  tmConfig: null, client: null, actor: ACTOR, runClaude: fakeClaude, analysisPlan: TEST_PLAN, claudeExecutable: 'unused',
   staticDir: path.join(repoRoot, 'ui', 'dist'),
 });
 http.createServer(sandboxApp.app).listen(sandboxPort, '127.0.0.1', () => console.log(`Sandbox e2e fixture server on http://127.0.0.1:${sandboxPort}/`));
@@ -204,7 +204,9 @@ http.createServer(sandboxApp.app).listen(sandboxPort, '127.0.0.1', () => console
 // in-memory ADO fake. port + 2 has writes enabled, port + 3 has them disabled. Separate from the main fixture,
 // so its runs and tests are unchanged.
 const resultPort = port + 2;
-void rpSetup().then((e) => {
+void rpSetup().then(async (e) => {
+  // The run's publishing destination (plan 500) is chosen by a person in production; the fixture records it once.
+  await selectTarget(adoTargetsOf(e.config, e.client, e.ws, e.registry), RUN_A);
   e.writeAttempts([
     attempt('X001', 'completed', [caseResult('TC-001', 'Blocked')]),
     attempt('X002', 'completed', [caseResult('TC-001', 'Passed'), caseResult('TC-002', 'Failed'), caseResult('TC-003', 'NotAutomatable')]),
@@ -213,7 +215,7 @@ void rpSetup().then((e) => {
     const a = createApp({
       repoRoot: e.root, secrets: { token: E2E_TOKEN, csrf: `rp-e2e-csrf-${p}-0123456789abcdefghijklmnopqrstuvwxyz` },
       allowedHosts: () => [`127.0.0.1:${p}`, `localhost:${p}`], config: e.config, tmConfig: { ...e.tmConfig, allowWrites }, client: e.client,
-      actor: ACTOR, runClaude: fakeClaude, claudeExecutable: 'unused', staticDir: path.join(repoRoot, 'ui', 'dist'),
+      actor: ACTOR, runClaude: fakeClaude, analysisPlan: TEST_PLAN, claudeExecutable: 'unused', staticDir: path.join(repoRoot, 'ui', 'dist'),
     });
     http.createServer(a.app).listen(p, '127.0.0.1', () => console.log(`Result publication e2e fixture server on http://127.0.0.1:${p}/ (writes ${allowWrites ? 'enabled' : 'disabled'})`));
   }

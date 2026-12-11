@@ -24,12 +24,12 @@ import { validateReview } from '../validation/review';
 import { coverageConcerns, coverageRulesOf, CURRENT_COVERAGE_RULES, validateTestDesign } from '../validation/testDesign';
 import { majorFinding, validDesign, validReview } from './fixtures/design';
 import { syntheticToolCalls, validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
 type Json = Record<string, unknown>;
 
 const limits: Limits = loadConfig(TEST_TARGET_ENV, process.cwd()).limits;
-const dossier = (): Dossier => harvestDossier(syntheticToolCalls(), { rootId: 1001, limits, target: TEST_TARGET, retrievedAt: '2026-01-01T00:00:00.000Z' });
+const dossier = (): Dossier => harvestDossier(syntheticToolCalls(), { rootId: 1001, limits, target: TEST_TARGET, plan: TEST_PLAN, retrievedAt: '2026-01-01T00:00:00.000Z' });
 const analysis = (d = dossier()): Analysis => {
   const v = validateAnalysis(validAnalysis(), d);
   assert.ok(v.analysis, 'synthetic analysis must be valid');
@@ -536,8 +536,55 @@ describe('generateForStory pipeline with an injected runtime', () => {
   };
   const analyzeOk = () => outcome(validAnalysis(), { ado: true });
   const go = (run: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>, cfg = config()) =>
-    generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run, executable: 'unused' });
+    generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run, executable: 'unused', plan: TEST_PLAN });
   const readJson = (dir: string, name: string) => JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
+
+  // No test plan is selected (the normal case: the plan is not configured). The analysis session is told not to use
+  // test plan tools, plan-dependent coverage is not searched, and the run does not need a plan to be complete.
+  const goNoPlan = (run: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>, cfg = config()) =>
+    generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run, executable: 'unused' });
+  const noPlanAnalysis = () => outcome({ ...validAnalysis(), suiteCandidates: [] }, { ado: true });
+
+  it('analyzes, generates and reviews without any test plan, and the run is complete', async () => {
+    const s = scripted(noPlanAnalysis(), outcome(validDesign()), outcome(validReview()));
+    const result = await goNoPlan(s.run);
+    assert.equal(result.status, 'complete', result.statusReasons.join('; '));
+    assert.deepEqual(s.requests.map((r) => r.toolProfile), ['ado-read', 'none', 'none']);
+    assert.match(s.requests[0].appendSystemPrompt!, /No test plan is selected for this analysis\. Do not call any testplan tool/);
+    assert.doesNotMatch(s.requests[0].appendSystemPrompt!, /Existing coverage comes only from test plan/);
+    const discovery = readJson(result.artifactDir!, 'discovery.json');
+    assert.equal(discovery.testPlan, null);
+    assert.deepEqual(discovery.suites, []);
+    assert.deepEqual(discovery.suiteCases, []);
+    assert.equal(discovery.completeness.testPlanFound, false, 'recorded as it was: no plan was searched');
+    assert.equal(discovery.completeness.suitesListed, false);
+    assert.equal(discovery.completeness.complete, true, 'no plan is not an incompleteness');
+    assert.ok(discovery.retrievalWarnings.some((w: string) => /No test plan is selected.*not searched/.test(w)));
+    assert.deepEqual(discovery.existingCoverage.map((c: { testCaseId: number }) => c.testCaseId), [1004], 'Test Case items linked to the story are still listed');
+    assert.ok(!discovery.retrievalWarnings.some((w: string) => /configured plan/.test(w)), 'no warning about a configured plan');
+  });
+
+  it('ignores test plan tool calls that a session makes anyway, and says so', async () => {
+    const s = scripted(noPlanAnalysis(), outcome(validDesign()), outcome(validReview()));
+    const result = await goNoPlan(s.run);
+    const discovery = readJson(result.artifactDir!, 'discovery.json');
+    assert.deepEqual(discovery.suites, [], 'the synthetic session listed plan 50, but no plan was selected');
+    assert.ok(discovery.retrievalWarnings.some((w: string) => /test plan tool call\(s\) in the session were ignored/.test(w)));
+  });
+
+  it('refuses an analysis that cites a suite, because no suite was listed without a plan', async () => {
+    const result = await goNoPlan(scripted(outcome(validAnalysis(), { ado: true })).run);
+    assert.equal(result.status, 'invalid');
+    assert.ok(result.statusReasons.length > 0);
+  });
+
+  it('still reports an incomplete dossier as incomplete when a plan is not the cause', async () => {
+    const calls = syntheticToolCalls().filter((c) => !(c.name.endsWith('wit_work_item') && JSON.stringify(c.input).includes('list_comments')));
+    const o = noPlanAnalysis();
+    const result = await goNoPlan(scripted({ ...o, toolCalls: calls }, outcome(validDesign()), outcome(validReview())).run);
+    assert.notEqual(result.status, 'complete');
+    assert.equal(readJson(result.artifactDir!, 'discovery.json').completeness.complete, false);
+  });
 
   it('runs analysis, tool-less generation and a fresh tool-less review, and writes all artifacts', async () => {
     const s = scripted(analyzeOk(), outcome(validDesign()), outcome(validReview()));
@@ -627,7 +674,7 @@ describe('generateForStory pipeline with an injected runtime', () => {
   });
 
   it('sm1 prints the full analysis report; generate prints a brief one', async () => {
-    const full = await generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, config(), 'sm1', { run: scripted(analyzeOk(), outcome(validDesign()), outcome(validReview())).run, executable: 'unused' });
+    const full = await generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, config(), 'sm1', { run: scripted(analyzeOk(), outcome(validDesign()), outcome(validReview())).run, executable: 'unused', plan: TEST_PLAN });
     assert.match(full.report, /## Connected ticket inventory/);
     const brief = await go(scripted(analyzeOk(), outcome(validDesign()), outcome(validReview())).run);
     assert.doesNotMatch(brief.report, /## Connected ticket inventory/);

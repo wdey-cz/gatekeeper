@@ -4,7 +4,14 @@ import { readEnvSources } from '../../utils/ado/testManagementConfig';
 export interface StoryScope {
   organization: string;
   project: string;
+  /**
+   * Several configured projects (ADO_PROJECT lists more than one). Then `project` is not used: a bare ID is
+   * refused (the project is never guessed) and a URL must name one of these projects.
+   */
+  projects?: readonly string[];
 }
+
+const isMulti = (scope: StoryScope): boolean => (scope.projects?.length ?? 0) > 1;
 
 export interface StoryInput {
   storyId: number;
@@ -29,7 +36,12 @@ export function parseStoryInput(args: readonly string[], scope: StoryScope): Sto
   const raw = args[0].trim();
   if (raw.length === 0 || raw.length > MAX_INPUT_LENGTH) throw new InputError('Story input is empty or too long.');
 
-  if (/^\d+$/.test(raw)) return { storyId: toId(raw), source: 'id', project: scope.project };
+  if (/^\d+$/.test(raw)) {
+    if (isMulti(scope)) {
+      throw new InputError(`Several Azure DevOps projects are configured (${scope.projects!.join(', ')}); use the full story URL so the project is not guessed.`);
+    }
+    return { storyId: toId(raw), source: 'id', project: scope.project };
+  }
 
   let url: URL;
   try {
@@ -50,14 +62,19 @@ export function parseStoryInput(args: readonly string[], scope: StoryScope): Sto
   if (org.toLowerCase() !== scope.organization.toLowerCase()) {
     throw new InputError(`Organization "${org}" is not the configured ADO_ORG (${scope.organization}).`);
   }
-  if (project.toLowerCase() !== scope.project.toLowerCase()) {
-    throw new InputError(`Project "${project}" is not the configured ADO_PROJECT (${scope.project}).`);
+  let resolvedProject = scope.project;
+  if (isMulti(scope)) {
+    const match = scope.projects!.find((p) => p.toLowerCase() === project.toLowerCase());
+    if (!match) throw new InputError(`Project "${project}" is not one of the configured ADO_PROJECT projects (${scope.projects!.join(', ')}). Only the projects enabled in ADO_PROJECTS are accepted.`);
+    resolvedProject = match;
+  } else if (project.toLowerCase() !== scope.project.toLowerCase()) {
+    throw new InputError(`Project "${project}" is not the configured ADO_PROJECT (${scope.project}). Only the projects enabled in the configuration (ADO_PROJECTS, or ADO_PROJECT) are accepted.`);
   }
   if (workitems.toLowerCase() !== '_workitems' || edit.toLowerCase() !== 'edit') {
     throw new InputError('URL path must be /<org>/<project>/_workitems/edit/<id>.');
   }
   if (!/^\d+$/.test(id)) throw new InputError('Work item ID in URL must be a positive integer.');
-  return { storyId: toId(id), source: 'url', project: scope.project };
+  return { storyId: toId(id), source: 'url', project: resolvedProject };
 }
 
 /** Name of the variable that holds the current example story (environment or git-ignored .env). */
@@ -94,5 +111,6 @@ function toId(digits: string): number {
 }
 
 export function canonicalStoryUrl(id: number, scope: StoryScope): string {
+  if (isMulti(scope) || scope.project === '') throw new InputError('A story URL needs one project; several are configured.');
   return `https://dev.azure.com/${encodeURIComponent(scope.organization)}/${encodeURIComponent(scope.project)}/_workitems/edit/${id}`;
 }

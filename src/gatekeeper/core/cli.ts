@@ -1,6 +1,7 @@
 import { analyzeStory } from './analyze';
 import { loadConfig, frameworkEnvSources } from './config';
-import { InputError, resolveStoryInput, STORY_ENV } from './input';
+import { AdoProjectError, resolveStoryForCommand } from './adoTargets';
+import { InputError, STORY_ENV } from './input';
 import { generateForStory, type PipelineCommand } from './pipeline';
 import { ExecutableNotFoundError } from './runtime/executable';
 import { SkillError } from './prompt';
@@ -59,8 +60,8 @@ export async function runGatekeeperCli(argv: readonly string[], deps: Gatekeeper
   let input;
   let config;
   try {
-    config = loadConfig(frameworkEnvSources(repoRoot, env), repoRoot, deps.project);
-    input = resolveStoryInput(rest, config.target, repoRoot, env);
+    // Several configured projects: creating a run needs the story's full URL, and the project comes from it.
+    ({ input, config } = resolveStoryForCommand(rest, loadConfig(frameworkEnvSources(repoRoot, env), repoRoot, deps.project), 'create', repoRoot, env));
   } catch (error) {
     if (!(error instanceof InputError) && !(error instanceof Error)) throw error;
     err(`${error.message}\n${USAGE}\n`);
@@ -82,6 +83,10 @@ export async function runGatekeeperCli(argv: readonly string[], deps: Gatekeeper
   } catch (error) {
     if (error instanceof ExecutableNotFoundError || error instanceof SkillError) {
       err(`${error.message}\nInterim fallback: run ${FALLBACK[cmd]} ${input.storyId} in Claude Code (VS Code).\n`);
+      return EXIT.failed;
+    }
+    if (error instanceof AdoProjectError) {
+      err(`${error.message}\n`);
       return EXIT.failed;
     }
     if (error instanceof ResourceError) {

@@ -9,7 +9,7 @@ import { buildChildEnv } from './core/runtime/childEnv';
 import { resolveClaudeExecutable } from './core/runtime/executable';
 import { runProcess } from './core/runtime/process';
 import { resolveUiPort } from './core/server/main';
-import { ADO_TARGET_KEYS, loadTestManagementConfig, readEnvSources } from '../utils/ado/testManagementConfig';
+import { legacyPlanSettings, legacyPlanWarning, loadAdoConnection, loadAdoProjects, readEnvSources } from '../utils/ado/testManagementConfig';
 import { CONFIGURATION_ALIASES, ConfigurationConflictError, presentInternalNames, readConfigSources, resolveSettings, SOURCE_LABEL, unknownGatekeeperNames, type SettingProvenance } from './env';
 import { PRODUCT_NAME, productVersion, type ProjectIdentity } from './identity';
 
@@ -122,8 +122,10 @@ export async function collectChecks(deps: DoctorDeps): Promise<Check[]> {
   add('Configuration', '.env file', existsSync(envFile) ? 'OK' : 'WARNING', existsSync(envFile) ? 'present (contents not shown)' : 'not found; only the process environment is used (see .env.example)');
   const all = readEnvSources(repoRoot, env);
   const set = (k: string): boolean => Boolean(all[k]?.trim());
-  const missingTarget = ADO_TARGET_KEYS.filter((k) => !set(k));
-  add('Configuration', 'Required keys', missingTarget.length ? 'ERROR' : 'OK', missingTarget.length ? `missing: ${missingTarget.join(', ')}` : `${ADO_TARGET_KEYS.join(', ')} set`);
+  // The organization and the enabled project(s): ADO_PROJECTS (a list) or ADO_PROJECT. No test plan is configured.
+  const requiredKeys: readonly string[] = ['ADO_ORG', set('ADO_PROJECTS') ? 'ADO_PROJECTS' : 'ADO_PROJECT'];
+  const missingTarget = requiredKeys.filter((k) => !set(k));
+  add('Configuration', 'Required keys', missingTarget.length ? 'ERROR' : 'OK', missingTarget.length ? `missing: ${missingTarget.join(', ')}` : `${requiredKeys.join(', ')} set`);
   // Settings whose value a loader rejected (legacy names, as tagged by the loaders).
   const invalidSettings = new Set<string>();
   const noteInvalid = (e: unknown): void => { const k = (e as { setting?: unknown }).setting; if (typeof k === 'string') invalidSettings.add(k); };
@@ -143,8 +145,12 @@ export async function collectChecks(deps: DoctorDeps): Promise<Check[]> {
 
   // ---------------------------------------------------------------- Azure DevOps (no network)
   try {
-    const tm = loadTestManagementConfig(all);
-    add('Azure DevOps', 'Configuration', 'OK', 'complete (organization, project and test plan set)');
+    const targets = loadAdoProjects(all);
+    // The PAT and the write switch do not depend on the project, so the first target stands for them.
+    const tm = loadAdoConnection(all, targets[0].project);
+    add('Azure DevOps', 'Configuration', 'OK', targets.length > 1 ? `complete (organization and ${targets.length} enabled projects; the test plan is chosen when publishing)` : 'complete (organization and project; the test plan is chosen when publishing)');
+    const ignored = legacyPlanSettings(all);
+    if (ignored.length) add('Azure DevOps', 'Legacy test plan settings', 'WARNING', legacyPlanWarning(ignored)!);
     add('Azure DevOps', 'Personal access token', tm.pat ? 'OK' : 'WARNING', tm.pat ? 'configured (value not shown)' : 'not configured; publication and gatekeeper ado need ADO_PAT (analysis and generation do not)');
     add('Azure DevOps', 'Writes', tm.allowWrites ? 'WARNING' : 'OK', tm.allowWrites ? 'ADO_ALLOW_WRITES is enabled; every write still needs an approved plan and --apply' : 'disabled (ADO_ALLOW_WRITES is not true)');
   } catch (e) {

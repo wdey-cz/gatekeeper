@@ -26,7 +26,7 @@ import { executionDesign, plannerOutput } from './fixtures/execution';
 import { outcome, scripted } from './fixtures/fakeClaude';
 import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json } from './fixtures/publishFakes';
 import { validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
 // ------------------------------------------------------------------ fixtures
 
@@ -90,7 +90,7 @@ const block = (prompt: string, label: string): string | null => {
   return m ? m[1] : null;
 };
 const input = { storyId: STORY, source: 'id' as const, project: TEST_TARGET.project };
-const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused' }).then((r) => ({ r, requests: s.requests })); };
+const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN }).then((r) => ({ r, requests: s.requests })); };
 const analyzeOk = () => outcome(validAnalysis(), { ado: true });
 const runDir = (env: Env, artifactDir: string | null) => { assert.ok(artifactDir); return artifactDir!; };
 const manifestOf = (dir: string): Json => JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
@@ -338,7 +338,7 @@ describe('R.8B-B1 analysis, generation, repair and review integration', () => {
     await effective(env, { title: 'Analysis hint', text: 'Synthetic analysis hint.', stages: ['analysis'] });
     await effective(env, { title: 'Design note', text: TEXT_B });
     const s = scripted(analyzeOk());
-    const r = await analyzeStory(input, env.config, { run: s.run, executable: 'unused' });
+    const r = await analyzeStory(input, env.config, { run: s.run, executable: 'unused', plan: TEST_PLAN });
     assert.ok(block(s.requests[0].prompt, 'SUPPLEMENTARY_RESOURCES')!.includes('Synthetic analysis hint'));
     assert.ok(!s.requests[0].prompt.includes('placeholder value'));
     const m = manifestOf(r.artifactDir!);

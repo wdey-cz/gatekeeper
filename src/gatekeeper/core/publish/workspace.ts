@@ -251,6 +251,14 @@ export class WorkspaceService {
     const run = loadRun(this.config.artifactRoot, storyId, runId);
     // Milestone R.4: run manifests name their Gatekeeper project as gatekeeperProject (inputProject is the ADO project).
     try { checkRecordProject(this.config.project, run.manifest.gatekeeperProject, `Run ${runId}`); } catch (error) { if (error instanceof ProjectBindingError) throw new WorkspaceError('invalid-state', error.message); throw error; }
+    // Several configured projects: a run that records its ADO project is only usable under that project. A run
+    // that records none was bound to its project by an explicit selection, never by a guess (core/adoTargets.ts).
+    if (this.config.multiProject) {
+      const recorded = run.manifest.inputProject;
+      if (typeof recorded === 'string' && recorded.trim().toLowerCase() !== this.config.target.project.toLowerCase()) {
+        throw new WorkspaceError('invalid-state', `Run ${runId} was created for project "${recorded}", not "${this.config.target.project}".`);
+      }
+    }
     return run;
   }
 

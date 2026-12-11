@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { get, post, put, runUrl, type Hierarchy, type Overview, type Plan, type PublicationResults, type PublicationSummary, type Suite, type WorkspaceView } from '../api';
+import { get, post, put, runUrl, type AdoTargetPreview, type AdoTargetSelection, type AdoTargetView, type Hierarchy, type Overview, type Plan, type PublicationResults, type PublicationSummary, type Suite, type WorkspaceView } from '../api';
 import { useApp, JobPanel } from '../App';
 import { Badge, Empty, ErrorBox, fmtTime, KV, List, Notice, Section, Spinner, Status, useAction, useLoad } from '../components';
 import { useWorkspace } from './GenerateTab';
@@ -12,6 +12,8 @@ export function PublishTab() {
   const ws = useWorkspace();
   const overview = useLoad(storyId && runId ? () => get<Overview>(runUrl(storyId, runId)) : null, [storyId, runId]);
   const pubs = useLoad(storyId ? () => get<PublicationSummary[]>(`/api/stories/${storyId}/publications`) : null, [storyId, version]);
+  const target = useLoad(storyId && runId ? () => get<AdoTargetView>(`${runUrl(storyId, runId)}/ado-target`) : null, [storyId, runId, version]);
+  const selection = target.data?.selection ?? null;
   const [hierarchy, setHierarchy] = useState<Hierarchy | null>(null);
   const hAct = useAction();
   const act = useAction();
@@ -26,6 +28,9 @@ export function PublishTab() {
   const ado = settings?.ado ?? null;
   const writesEnabled = Boolean(ado?.writesEnabled);
 
+  // A suite tree belongs to the selected plan: a changed selection discards it.
+  useEffect(() => { setHierarchy(null); }, [selection?.contentSha256]);
+
   // Saved destination preference pre-fills the form.
   useEffect(() => {
     const d = view?.workspace.publicationDestination;
@@ -37,7 +42,7 @@ export function PublishTab() {
 
   if (ws.loading && !ws.data) return <Spinner />;
   if (ws.error) return <ErrorBox error={ws.error} />;
-  if (!view) return <Empty>Publication starts from approved cases in a review workspace. Create it in the Generate tab.</Empty>;
+  if (!view) return <Empty>Publication starts from approved cases in a review workspace. Create it in the Generate Test Cases tab.</Empty>;
   if (!ado) return <Notice tone="warn">{settings?.adoError ?? 'Azure DevOps is not configured.'}</Notice>;
 
   const approved = view.workspace.cases.filter((c) => c.state === 'Approved').length;
@@ -48,7 +53,7 @@ export function PublishTab() {
     ? { ...(suite ? { suite } : {}), ...(configurationIds.length ? { configurationIds } : {}) }
     : { newSuiteName: newName.trim(), ...(parent ? { parentSuite: parent } : {}), ...(configurationIds.length ? { configurationIds } : {}) };
 
-  const loadSuites = () => hAct.run(async () => setHierarchy(await get<Hierarchy>('/api/ado/hierarchy')));
+  const loadSuites = () => hAct.run(async () => setHierarchy(await get<Hierarchy>(`${runUrl(storyId!, runId!)}/ado-target/hierarchy`)));
   const saveDestination = () => act.run(async () => { ws.setData(await put<WorkspaceView>(`${runUrl(storyId!, runId!)}/workspace/destination`, { expectedRevision: view.workspace.revision, destination })); });
   const buildPreview = () => act.run(async () => {
     let v = view;
@@ -66,10 +71,13 @@ export function PublishTab() {
       {!ado.patConfigured && <Notice tone="warn">ADO_PAT is not configured; suite lookup, preview and publication are unavailable.</Notice>}
       <div className="muted small">{approved} approved case(s) in workspace revision {view.workspace.revision}. Only approved revisions are published.</div>
 
+      <TargetSection storyId={storyId!} runId={runId!} target={target} />
+
       <Section title="Destination" testId="destination">
         <KV rows={[
           ['Organization', ado.organization], ['Project', ado.project],
-          ['Test plan', <>{ado.planName} <span className="muted">(plan ID {ado.planId})</span></>],
+          ['Test plan', selection ? <>{selection.content.planName} <span className="muted">(plan ID {selection.content.planId})</span></> : <span className="muted">not selected: choose the publishing destination above</span>],
+          ['Parent suite', selection ? <>{selection.content.suitePath} <span className="muted">(suite ID {selection.content.suiteId})</span></> : <span className="muted">not selected</span>],
           ['Application (from story)', app ?? <span className="warn">unknown: the story has no application</span>],
           ['Functional area (from story)', area],
           ['Work item defaults', <>State <strong>Design</strong>, Automation status <strong>Not Automated</strong> <span className="muted small">(confirmed against observed conventions in the preview)</span></>],
@@ -77,26 +85,26 @@ export function PublishTab() {
         <div className="row">
           <label className="check"><input type="radio" name="mode" checked={mode === 'existing'} onChange={() => setMode('existing')} />Existing suite</label>
           <label className="check"><input type="radio" name="mode" checked={mode === 'new'} onChange={() => setMode('new')} />Propose a new static suite</label>
-          <button className="secondary small" onClick={() => void loadSuites()} disabled={hAct.busy || !ado.patConfigured} data-testid="load-suites">{hierarchy ? 'Reload suites' : 'Load suite tree'}</button>
+          <button className="secondary small" onClick={() => void loadSuites()} disabled={hAct.busy || !ado.patConfigured || !selection} data-testid="load-suites">{hierarchy ? 'Reload suites' : 'Load suite tree'}</button>
         </div>
         <ErrorBox error={hAct.error} onDismiss={hAct.clear} />
         {mode === 'existing' && <p className="small">Selected suite: {suite ? <code>{suite}</code> : <span className="muted">none — the preview suggests one from the application and functional area</span>}</p>}
         {mode === 'new' && <div className="row">
           <label>New suite name<input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={256} data-testid="new-suite-name" /></label>
-          <p className="small">Parent: {parent ? <code>{parent}</code> : <span className="muted">the application suite (static suite named after the story's product, directly under the root suite) by default</span>}</p>
+          <p className="small">Parent: {parent ? <code>{parent}</code> : <span className="muted">the selected suite{selection ? ` (${selection.content.suitePath})` : ''} by default; a parent must be inside it</span>}</p>
         </div>}
         <label>Configurations<input value={configs} onChange={(e) => setConfigs(e.target.value)} placeholder="Empty = inherit the suite's configurations" /></label>
         {hierarchy && <SuiteTree h={hierarchy} selected={mode === 'existing' ? suite : parent} onSelect={(id) => (mode === 'existing' ? setSuite(id) : setParent(id))} />}
         <div className="toolbar">
           <button className="secondary" onClick={() => void saveDestination()} disabled={act.busy || (mode === 'new' && !newName.trim())}>Save destination</button>
-          <button onClick={() => void buildPreview()} disabled={act.busy || !ado.patConfigured || (mode === 'new' && !newName.trim())} data-testid="preview">Preview publication</button>
+          <button onClick={() => void buildPreview()} disabled={act.busy || !ado.patConfigured || !selection || (mode === 'new' && !newName.trim())} data-testid="preview" title={selection ? '' : 'Choose the publishing destination first'}>Preview publication</button>
           <span className="muted small">Preview is read-only: it resolves the destination live and writes nothing to Azure DevOps.</span>
         </div>
         <ErrorBox error={act.error} onDismiss={act.clear} />
       </Section>
 
       {activeJob && activeJob.kind === 'publish' && activeJob.storyId === storyId && <JobPanel job={activeJob} />}
-      {openPub && <PublicationView key={`${openPub}-${version}`} storyId={storyId!} publicationId={openPub} fresh={preview?.plan.publicationId === openPub ? preview : null} writesEnabled={writesEnabled} onApply={(sha) => startJob(`/api/stories/${storyId}/publications/${openPub}/apply`, { planSha256: sha, confirm: true })} />}
+      {openPub && <PublicationView key={`${openPub}-${version}`} storyId={storyId!} publicationId={openPub} fresh={preview?.plan.publicationId === openPub ? preview : null} writesEnabled={writesEnabled} selection={selection} onApply={(sha, suiteId) => startJob(`/api/stories/${storyId}/publications/${openPub}/apply`, { planSha256: sha, confirm: true, confirmSuiteId: suiteId })} />}
 
       <Section title="Publications" count={pubs.data?.length ?? 0} defaultOpen={!openPub}>
         {pubs.data?.length ? <table className="table compact"><thead><tr><th>Publication</th><th>Created</th><th>Run</th><th>Cases</th><th>Blockers</th><th>Status</th><th>Suite</th><th /></tr></thead>
@@ -104,6 +112,79 @@ export function PublishTab() {
           : <span className="muted">No publications yet.</span>}
       </Section>
     </div>
+  );
+}
+
+/**
+ * The publishing destination of the run: a test plan ID and a suite ID typed by the person. The plan name shown is what
+ * Azure DevOps reports; selecting needs it typed back. The selection is read-only toward Azure DevOps and is bound to the
+ * run (it survives restarts); once a publication has written, it cannot change.
+ */
+function TargetSection({ storyId, runId, target }: { storyId: number; runId: string; target: ReturnType<typeof useLoad<AdoTargetView>> }) {
+  const { settings, bump } = useApp();
+  const act = useAction();
+  const [planText, setPlanText] = useState('');
+  const [suiteText, setSuiteText] = useState('');
+  const [preview, setPreview] = useState<AdoTargetPreview | null>(null);
+  const [typed, setTyped] = useState('');
+  const [changing, setChanging] = useState(false);
+  const base = `${runUrl(storyId, runId)}/ado-target`;
+  const view = target.data;
+  const selection: AdoTargetSelection | null = view?.selection ?? null;
+  const asId = (t: string): number | null => (/^[1-9]\d{0,9}$/.test(t.trim()) ? Number(t.trim()) : null);
+  const planId = asId(planText);
+  const suiteId = asId(suiteText);
+  const showForm = !selection || changing;
+  const locked = Boolean(view?.locked);
+
+  if (target.loading && !view) return <Spinner />;
+  if (target.error && !view) return <ErrorBox error={target.error} />;
+
+  const lookup = () => act.run(async () => { setTyped(''); setPreview(await post<AdoTargetPreview>(`${base}/preview`, { planId, suiteId })); });
+  const choose = () => act.run(async () => {
+    if (!preview) return;
+    await put(base, { planId: preview.planId, suiteId: preview.suite.id, previewSha256: preview.previewSha256, typedPlanName: typed, expectedRevision: selection?.revision ?? 0 });
+    setPreview(null); setTyped(''); setChanging(false); setPlanText(''); setSuiteText('');
+    target.reload(); bump();
+  });
+  const canChoose = Boolean(preview) && typed.trim() === preview!.planName.trim() && !preview!.unchanged && Boolean(settings?.actorAuthorized) && Boolean(view?.adoAvailable);
+
+  return (
+    <Section title="Publishing destination" testId="ado-target">
+      {selection ? (
+        <KV rows={[
+          ['Organization / project', `${selection.content.organization} / ${selection.content.project}`],
+          ['Test plan', <><strong data-testid="target-plan">{selection.content.planName}</strong> <span className="muted">(plan ID {selection.content.planId})</span></>],
+          ['Parent suite', <><strong data-testid="target-suite">{selection.content.suitePath}</strong> <span className="muted">(suite ID {selection.content.suiteId})</span></>],
+          ['Selected', `revision ${selection.revision}, ${fmtTime(selection.selectedAt)} (read from Azure DevOps)`],
+        ]} />
+      ) : <Notice tone="warn">No test plan and suite are selected for this run. Enter the IDs of the plan and the static suite that should receive the cases. New cases go into a story-specific suite created under that suite, after your approval.</Notice>}
+      {locked && <Notice tone="info">{view?.lockedReason} The destination of this run cannot be changed; a different destination needs a new run.</Notice>}
+      {selection && !changing && !locked && <div><button className="secondary small" onClick={() => setChanging(true)} data-testid="target-change">Change destination</button></div>}
+      {showForm && (!locked || !selection) && <div className="stack" data-testid="target-form">
+        <div className="row">
+          <label>Test plan ID<input value={planText} onChange={(e) => { setPlanText(e.target.value); setPreview(null); }} inputMode="numeric" data-testid="target-plan-id" autoComplete="off" /></label>
+          <label>Test suite ID<input value={suiteText} onChange={(e) => { setSuiteText(e.target.value); setPreview(null); }} inputMode="numeric" data-testid="target-suite-id" autoComplete="off" /></label>
+          <button className="secondary" onClick={() => void lookup()} disabled={act.busy || planId === null || suiteId === null || !view?.adoAvailable} data-testid="target-lookup">Look up in Azure DevOps</button>
+          {selection && <button className="secondary small" onClick={() => { setChanging(false); setPreview(null); }}>Cancel</button>}
+        </div>
+        {!view?.adoAvailable && <Notice tone="warn">Azure DevOps is not available (ADO_PAT is not configured), so a destination cannot be looked up.</Notice>}
+        {preview && <div className="stack" data-testid="target-preview">
+          <KV rows={[
+            ['Organization / project', `${preview.organization} / ${preview.project}`],
+            ['Test plan (as Azure DevOps reports it)', <><strong>{preview.planName}</strong> <span className="muted">(plan ID {preview.planId}{preview.planState ? `, ${preview.planState}` : ''})</span></>],
+            ['Parent suite', <><strong>{preview.suite.path}</strong> <span className="muted">(suite ID {preview.suite.id}{preview.suite.isRoot ? ', the plan\'s root suite' : ''})</span></>],
+          ]} />
+          {preview.warnings.length > 0 && <Notice tone="warn"><List items={preview.warnings} /></Notice>}
+          {preview.unchanged && <Notice tone="info">This is already the selected destination.</Notice>}
+          {preview.locked && <Notice tone="info">{preview.lockedReason}</Notice>}
+          <label>Type the plan name <code>{preview.planName}</code> to confirm it<input value={typed} onChange={(e) => setTyped(e.target.value)} data-testid="target-confirm" autoComplete="off" /></label>
+          <div><button onClick={() => void choose()} disabled={act.busy || !canChoose} data-testid="target-select" title={settings?.actorAuthorized ? '' : 'Only authorized reviewers can select the destination'}>Use this destination</button>
+            <span className="muted small"> Reading and selecting write nothing to Azure DevOps.</span></div>
+        </div>}
+      </div>}
+      <ErrorBox error={act.error} onDismiss={act.clear} />
+    </Section>
   );
 }
 
@@ -127,7 +208,7 @@ function SuiteTree({ h, selected, onSelect }: { h: Hierarchy; selected: number |
   );
 }
 
-function PublicationView({ storyId, publicationId, fresh, writesEnabled, onApply }: { storyId: number; publicationId: string; fresh: { plan: Plan; planSha256: string } | null; writesEnabled: boolean; onApply: (sha: string) => Promise<unknown> }) {
+function PublicationView({ storyId, publicationId, fresh, writesEnabled, selection, onApply }: { storyId: number; publicationId: string; fresh: { plan: Plan; planSha256: string } | null; writesEnabled: boolean; selection: AdoTargetSelection | null; onApply: (sha: string, suiteId: number) => Promise<unknown> }) {
   const { settings, bump } = useApp();
   const data = useLoad(() => get<{ plan: Plan; planSha256: string; approval: { approvedBy: string; approvedAt: string; planSha256: string; approvedExtendIds: number[]; approvedReuseLinkIds: number[]; approvedSuiteCreation: boolean } | null; results: PublicationResults | null }>(`/api/stories/${storyId}/publications/${publicationId}`), [publicationId]);
   const act = useAction();
@@ -135,6 +216,7 @@ function PublicationView({ storyId, publicationId, fresh, writesEnabled, onApply
   const [linkIds, setLinkIds] = useState<number[]>([]);
   const [suiteCreation, setSuiteCreation] = useState(false);
   const [confirmText, setConfirmText] = useState('');
+  const [suiteText, setSuiteText] = useState('');
   const d = data.data ?? (fresh ? { ...fresh, approval: null, results: null } : null);
   if (data.loading && !d) return <Spinner />;
   if (data.error && !d) return <ErrorBox error={data.error} />;
@@ -151,7 +233,7 @@ function PublicationView({ storyId, publicationId, fresh, writesEnabled, onApply
     await post(`/api/stories/${storyId}/publications/${publicationId}/approve`, { planSha256: d.planSha256, extendIds, reuseLinkIds: linkIds, suiteCreation });
     data.reload(); bump();
   });
-  const apply = () => act.run(async () => { await onApply(d.planSha256); setConfirmText(''); });
+  const apply = () => act.run(async () => { await onApply(d.planSha256, Number(suiteText.trim())); setConfirmText(''); setSuiteText(''); });
 
   return (
     <Section title={`Publication ${publicationId}`} testId="publication">
@@ -216,11 +298,12 @@ function PublicationView({ storyId, publicationId, fresh, writesEnabled, onApply
         </>}
 
         <h3>Publish approved cases</h3>
-        {!writesEnabled ? <Notice tone="info">Publication is disabled: ADO writes are off (read-only mode).</Notice> : !approvedMatch ? <p className="muted small">Approve the plan first.</p> : (
+        {!writesEnabled ? <Notice tone="info">Publication is disabled: ADO writes are off (read-only mode).</Notice> : !approvedMatch ? <p className="muted small">Approve the plan first.</p> : !selection ? <Notice tone="warn">No publishing destination is selected for this run. Select it first.</Notice> : (
           <div className="confirm" data-testid="confirm-box">
-            <p>This writes to Azure DevOps <strong>{dest.organization}/{dest.project}</strong>, plan <strong>{dest.planName}</strong> ({dest.planId}), suite <strong>{dest.suite?.path ?? dest.proposedSuite?.name}</strong>. Writes are permanent; nothing is rolled back automatically.</p>
+            <p>This writes to Azure DevOps project <strong>{selection.content.organization}/{selection.content.project}</strong>, test plan <strong>{selection.content.planName}</strong> (plan ID {selection.content.planId}), under the selected suite <strong>{selection.content.suitePath}</strong> (suite ID {selection.content.suiteId}); target <strong>{dest.suite?.path ?? (dest.proposedSuite ? `${dest.proposedSuite.parentPath}/${dest.proposedSuite.name} (new)` : '?')}</strong>. Writes are permanent; nothing is rolled back automatically.</p>
             <label>Type the publication ID <code>{publicationId}</code> to confirm<input value={confirmText} onChange={(e) => setConfirmText(e.target.value)} data-testid="confirm-input" autoComplete="off" /></label>
-            <button className="danger" onClick={() => void apply()} disabled={act.busy || confirmText !== publicationId} data-testid="publish-button">{results && results.status !== 'complete' ? 'Retry publication' : 'Publish approved cases'}</button>
+            <label>Type the ID of the selected suite <code>{selection.content.suiteId}</code> to confirm the destination<input value={suiteText} onChange={(e) => setSuiteText(e.target.value)} data-testid="confirm-suite-input" inputMode="numeric" autoComplete="off" /></label>
+            <button className="danger" onClick={() => void apply()} disabled={act.busy || confirmText !== publicationId || suiteText.trim() !== String(selection.content.suiteId)} data-testid="publish-button">{results && results.status !== 'complete' ? 'Retry publication' : 'Publish approved cases'}</button>
           </div>)}
       </div>}
       <ErrorBox error={act.error} onDismiss={act.clear} />

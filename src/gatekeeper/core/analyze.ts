@@ -3,6 +3,7 @@ import { WRITE_TOOL_PATTERN, type GatekeeperConfig } from './config';
 import type { StoryInput } from './input';
 import { ArtifactRun, newRunId } from './output/artifacts';
 import { renderReport, type RunSummary } from './output/render';
+import { AdoProjectError } from './adoTargets';
 import { projectBlock, runtimeSystemPrompt, skillPrompt } from './prompt';
 import { promptProjectContext } from '../projects/context';
 import { runClaude, type ClaudeRunOutcome, type RuntimeFailure } from './runtime/claude';
@@ -35,6 +36,12 @@ export interface AnalyzeDeps {
   executablePrefixArgs?: readonly string[];
   now?: () => Date;
   writeArtifacts?: boolean;
+  /**
+   * A test plan whose suites and cases may count as existing coverage. No production caller supplies one: the plan
+   * is not configured, so analysis does not search plan-dependent coverage. It exists so that the harvest and prompt
+   * behavior for a given plan stays exercised by tests.
+   */
+  plan?: { planId: number; planName: string };
 }
 
 export interface AnalyzeStage {
@@ -80,7 +87,7 @@ export async function runAnalyzeStage(input: StoryInput, config: GatekeeperConfi
     executablePrefixArgs: deps.executablePrefixArgs,
     cwd: config.repoRoot,
     prompt: [skillPrompt(config.skillPath, input.storyId), '', ...projectBlock(promptProjectContext(config.project, 'analysis')), ...resourcePromptBlock(resources)].join('\n'),
-    appendSystemPrompt: runtimeSystemPrompt(input.storyId, config.limits, config.target, config.project.displayName) + (resources.length ? `\n${RESOURCE_SYSTEM_LINE}` : ''),
+    appendSystemPrompt: runtimeSystemPrompt(input.storyId, config.limits, config.target, config.project.displayName, deps.plan) + (resources.length ? `\n${RESOURCE_SYSTEM_LINE}` : ''),
     jsonSchema: analysisJsonSchema(),
     model: config.model,
     timeoutMs: config.timeoutMs,
@@ -90,7 +97,11 @@ export async function runAnalyzeStage(input: StoryInput, config: GatekeeperConfi
     session: { stage: 'RequirementAnalysis', storyId: input.storyId, runId, project: input.project, toolProfile: 'ado-read' },
   });
 
-  const dossier = harvestDossier(outcome.toolCalls, { rootId: input.storyId, limits: config.limits, target: config.target, retrievedAt: startedAt.toISOString(), fields: { product: config.project.fields.product, functionalArea: config.project.fields.functionalArea } });
+  const dossier = harvestDossier(outcome.toolCalls, { rootId: input.storyId, limits: config.limits, target: config.target, plan: deps.plan, retrievedAt: startedAt.toISOString(), fields: { product: config.project.fields.product, functionalArea: config.project.fields.functionalArea } });
+  // Several configured projects: refuse a root story that reports another project, before anything is written
+  // (a recorded run would otherwise become false project evidence for later requests).
+  const wrongProject = rootProjectProblem(dossier, config);
+  if (wrongProject) throw new AdoProjectError('mismatch', wrongProject);
   const validation: AnalysisValidation = outcome.result?.structuredOutput != null
     ? validateAnalysis(outcome.result.structuredOutput, dossier)
     : { valid: false, analysis: null, issues: [] };
@@ -114,6 +125,19 @@ export async function runAnalyzeStage(input: StoryInput, config: GatekeeperConfi
     artifactDir: null,
   };
   return { status, outcome, dossier, validation, summary };
+}
+
+/** With several configured projects: a message when the root story reports a project other than the run's project. */
+export function rootProjectProblem(dossier: Dossier, config: GatekeeperConfig): string | null {
+  if (!config.multiProject) return null;
+  const root = dossier.items.find((i) => i.id === dossier.rootId);
+  const segment = root?.sourceUrl.split('/')[4];
+  if (!segment) return null; // an unretrieved root is reported by the existing completeness checks
+  let reported: string;
+  try { reported = decodeURIComponent(segment); } catch { return null; }
+  return reported.toLowerCase() === config.target.project.toLowerCase()
+    ? null
+    : `Story ${dossier.rootId} belongs to project "${reported}", not "${config.target.project}". Nothing was recorded; open the story with its own project's URL.`;
 }
 
 export const sourceRevisions = (dossier: Dossier): Record<string, number> =>

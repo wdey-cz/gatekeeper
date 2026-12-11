@@ -23,6 +23,8 @@ export const ArtifactType = z.enum([
   'result-publication',
   // Milestone 5
   'qa-report',
+  // Plan and suite chosen at publication time
+  'ado-target',
 ]);
 export type ArtifactType = z.infer<typeof ArtifactType>;
 

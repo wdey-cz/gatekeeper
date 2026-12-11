@@ -22,7 +22,7 @@ import { chromiumPdf } from '../report/pdf';
 import { countPdfPages, REPORT_ID, ReportRecord, ReportService } from '../report/service';
 import { attempt, caseResult, rpSetup, type RpEnv } from './fixtures/resultPublication';
 import { fakeRenderer, reportSetup, writeRecordedCoverage, writeTwoAttempts } from './fixtures/report';
-import { ACTOR, newRepo, PublishFake, RUN_A, RUN_B, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { ACTOR, adoTargetsOf, newRepo, PublishFake, RUN_A, RUN_B, selectTarget, STORY, writeRun, type Json } from './fixtures/publishFakes';
 
 const NOW = new Date('2026-12-09T20:30:00.000Z');
 const PRODUCT = { name: 'Gatekeeper', description: 'Agentic Quality Assurance Framework', version: '0.1.0' };
@@ -185,7 +185,8 @@ function publicationHarness(env: RpEnv) {
   const tmConfig: TestManagementConfig = { organization: 'ExampleOrg', project: 'ExampleProject', planId: 500, expectedPlanName: 'Example Test Plan', pat: FAKE_PAT, allowWrites: false };
   const client = new AdoClient({ organization: 'ExampleOrg', project: 'ExampleProject', pat: FAKE_PAT }, { fetch: fake.fetch as typeof fetch, sleep: async () => {} });
   const tm = new TestManagementService(client, tmConfig);
-  return new PublicationPlanner({ config: env.config, tmConfig, client, tm, workspaces: env.ws, registry: env.registry });
+  const adoTargets = adoTargetsOf(env.config, client, env.ws, env.registry);
+  return { planner: new PublicationPlanner({ config: env.config, tmConfig, adoTargets, client, tm, workspaces: env.ws, registry: env.registry }), adoTargets };
 }
 
 describe('report: publications', () => {
@@ -219,7 +220,8 @@ describe('report: publications', () => {
   it('15. an unapplied publication plan is never shown as completed', async () => {
     const e = await rpSetup();
     e.writeRegistry([]);
-    const planner = publicationHarness(e);
+    const { planner, adoTargets } = publicationHarness(e);
+    await selectTarget(adoTargets, RUN_A);
     const plan = await planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
     const m = collect(e.config, { storyId: STORY, runId: RUN_A });
     assert.equal(m.publications.state, 'available');

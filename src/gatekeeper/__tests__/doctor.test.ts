@@ -153,7 +153,7 @@ describe('gatekeeper doctor', () => {
     const r = await doctor(f, { nodeVersion: 'v18.20.0' });
     assert.equal(r.code, 1);
     assert.equal(find(r.checks, '.env file').status, 'WARNING');
-    assert.match(find(r.checks, 'Required keys').detail, /missing: ADO_ORG, ADO_PROJECT, ADO_PLAN_ID, ADO_PLAN_NAME/);
+    assert.match(find(r.checks, 'Required keys').detail, /missing: ADO_ORG, ADO_PROJECT$/);
     assert.equal(find(r.checks, 'Framework settings').status, 'ERROR');
     assert.equal(find(r.checks, 'Node.js').status, 'ERROR');
     assert.equal(find(r.checks, 'TypeScript runtime (tsx)').status, 'ERROR');
@@ -283,5 +283,72 @@ describe('gatekeeper doctor configuration resolution (Milestone R.2)', () => {
     assert.match(find(r.checks, 'SM1_GUARD_AUTH_FILE').detail, /^set in the repository \.env; internal guard variable, ignored/);
     assert.match(find(r.checks, 'SM1_BROWSER_GUARD_POLICY').detail, /^set in the process environment; internal guard variable/);
     assert.ok(!r.out.includes('synthetic\auth') && !r.out.includes('haiku'));
+  });
+});
+
+describe('gatekeeper doctor with several configured Azure DevOps projects', () => {
+  const multiEnv = (extra: string[] = []): string => [
+    'ADO_ORG=ExampleOrg', 'ADO_PROJECTS=Sandbox,Portfolio', `ADO_PAT=${SECRET_PAT}`, ...extra,
+  ].join('\n');
+  const adoCheck = (checks: Check[], name: string): Check => {
+    const c = checks.find((x) => x.area === 'Azure DevOps' && x.name === name);
+    assert.ok(c, `Azure DevOps check ${name}`);
+    return c;
+  };
+
+  it('accepts the list of enabled projects, counts them and exits 0', async () => {
+    const f = fixture({ env: multiEnv() });
+    mkdirSync(path.join(f.repo, 'artifacts', 'sm1'), { recursive: true });
+    const r = await doctor(f);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(adoCheck(r.checks, 'Configuration').status, 'OK');
+    assert.match(adoCheck(r.checks, 'Configuration').detail, /2 enabled projects; the test plan is chosen when publishing/);
+    assert.ok(!r.checks.some((c) => c.name === 'Legacy test plan settings'), 'no plan setting: nothing to warn about');
+    assert.equal(find(r.checks, 'Required keys').status, 'OK');
+    assert.equal(find(r.checks, 'Framework settings').status, 'OK');
+    assert.equal(adoCheck(r.checks, 'Personal access token').detail, 'configured (value not shown)');
+    assert.equal(adoCheck(r.checks, 'Connectivity').status, 'NOT CHECKED');
+    assert.ok(!r.out.includes(SECRET_PAT), 'PAT not printed');
+  });
+
+  it('accepts one enabled project alone and does not ask for any other', async () => {
+    const f = fixture({ env: ['ADO_ORG=ExampleOrg', 'ADO_PROJECTS=Sandbox', `ADO_PAT=${SECRET_PAT}`].join('\n') });
+    mkdirSync(path.join(f.repo, 'artifacts', 'sm1'), { recursive: true });
+    const r = await doctor(f);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(adoCheck(r.checks, 'Configuration').status, 'OK');
+    assert.match(adoCheck(r.checks, 'Configuration').detail, /complete \(organization and project; the test plan is chosen when publishing\)/);
+    assert.equal(find(r.checks, 'Required keys').detail, 'ADO_ORG, ADO_PROJECTS set');
+    assert.ok(!/Portfolio/.test(r.out), 'nothing about any other project is asked for');
+  });
+
+  it('warns about legacy test plan settings, names only, and does not fail or read them', async () => {
+    // Stale and even invalid plan settings are ignored without being parsed: the plan is chosen when publishing.
+    const f = fixture({ env: multiEnv(['ADO_PLAN_IDS={"Sandbox":"101"}', 'ADO_PLAN_NAMES=not json', 'ADO_PLAN_ID=7', 'ADO_PLAN_NAME=Secret Plan Name']) });
+    mkdirSync(path.join(f.repo, 'artifacts', 'sm1'), { recursive: true });
+    const r = await doctor(f);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(adoCheck(r.checks, 'Configuration').status, 'OK');
+    const w = adoCheck(r.checks, 'Legacy test plan settings');
+    assert.equal(w.status, 'WARNING');
+    assert.match(w.detail, /ADO_PLAN_ID, ADO_PLAN_NAME, ADO_PLAN_IDS, ADO_PLAN_NAMES are set but ignored/);
+    assert.ok(!r.out.includes('Secret Plan Name') && !r.out.includes('not json'), 'values are never printed');
+  });
+
+  it('refuses the two project forms set together, without printing values', async () => {
+    const f = fixture({ env: multiEnv(['ADO_PROJECT=Sandbox']) });
+    const r = await doctor(f);
+    assert.notEqual(r.code, 0);
+    assert.equal(adoCheck(r.checks, 'Configuration').status, 'ERROR');
+    assert.match(adoCheck(r.checks, 'Configuration').detail, /Both ADO_PROJECTS and ADO_PROJECT are set/);
+    assert.ok(!r.out.includes(SECRET_PAT));
+  });
+
+  it('writes nothing and reads no stored run to do so', async () => {
+    const f = fixture({ env: multiEnv() });
+    mkdirSync(path.join(f.repo, 'artifacts', 'sm1'), { recursive: true });
+    const before = snapshot(f.repo);
+    await doctor(f);
+    assert.deepEqual(snapshot(f.repo), before);
   });
 });

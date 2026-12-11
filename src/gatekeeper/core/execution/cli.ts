@@ -1,6 +1,7 @@
 // npm.cmd run sm1:execute -- <storyId> [--run <runId>] [--execution <executionId>] [--cases TC-001,TC-002] [--retry <attemptId>] [--list]
 // Milestone 4B.2: executes the approved cases of one approved execution plan in Microsoft Edge. Not part
 // of the sm1 pipeline. It never writes to Azure DevOps.
+import { configForStory, AdoProjectError } from '../adoTargets';
 import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from '../config';
 import { BrowserConfigError } from '../browser/config';
 import { killAllBrowserServers } from '../browser/mcpServer';
@@ -85,6 +86,11 @@ export async function executeCli(argv: string[], deps: ExecuteCliDeps = {}): Pro
   }
   let config: GatekeeperConfig;
   try { config = deps.config ?? loadConfig(frameworkEnvSources(deps.repoRoot ?? process.cwd(), deps.env ?? process.env), deps.repoRoot ?? process.cwd(), deps.project); } catch (e) { error(`sm1:execute: ${(e as Error).message}`); return EXECUTE_EXIT.failure; }
+  // Several configured projects: the story's project comes from its stored runs (never guessed).
+  try { config = configForStory(config, args.storyId); } catch (e) {
+    if (e instanceof AdoProjectError) { error(`sm1:execute: ${e.message}`); return EXECUTE_EXIT.usage; }
+    throw e;
+  }
   const workspaces = new WorkspaceService(config, { now: deps.now });
   const registry = new RegistryStore(config.artifactRoot, deps.now, config.project);
   const plans = new ExecutionPlanService(config, workspaces, registry, { now: deps.now, run: deps.run });

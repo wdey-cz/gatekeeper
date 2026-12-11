@@ -31,7 +31,7 @@ import { outcome, scripted } from './fixtures/fakeClaude';
 import { ACTOR, newRepo, PublishFake, RUN_A, sha, STORY, writeRun, type Json } from './fixtures/publishFakes';
 import { CASE, seedSuite, SUITE } from './fixtures/suites';
 import { validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
 const AUTHOR = 'qa.author';
 const NOW = '2026-12-09T10:00:00.000Z';
@@ -144,7 +144,7 @@ describe('R.8C cross-resource integration qualification', () => {
     (bad.testCases as Json[]).find((c) => c.disposition === 'extend')!.existingTestCaseIds = [987654];
     const s = scripted(outcome(validAnalysis(), { ado: true }), outcome(bad), outcome(validDesign()), outcome(validReview()));
     const before = env.fake.requests.length;
-    const r = await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused' });
+    const r = await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN });
     assert.equal(env.fake.requests.length, before, 'no provider is contacted during a run');
     assert.equal(s.requests.length, 4, 'analysis, generation, one bounded repair, independent review');
     const [ana, gen, repair, review] = s.requests;

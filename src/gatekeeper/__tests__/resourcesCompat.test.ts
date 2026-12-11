@@ -20,7 +20,7 @@ import { executionDesign, plannerOutput } from '../core/__tests__/fixtures/execu
 import { outcome, scripted } from '../core/__tests__/fixtures/fakeClaude';
 import { ACTOR, newRepo, RUN_A, sha, STORY, writeRun } from '../core/__tests__/fixtures/publishFakes';
 import { validAnalysis } from '../core/__tests__/fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
 import { CASE, seedSuite, SUITE } from '../core/__tests__/fixtures/suites';
 import { PublishFake } from '../core/__tests__/fixtures/publishFakes';
 import { SuiteProvider } from '../core/resources/adoSuite';
@@ -101,7 +101,7 @@ describe('R.8B-B1 doctor --artifacts: supplementary resources', () => {
     const env = setup();
     await effective(env, 'Synthetic note', 'Synthetic design note.');
     const s = scripted(outcome(validAnalysis(), { ado: true }), outcome(validDesign()), outcome(validReview()));
-    const r = await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused' });
+    const r = await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN });
     const runId = path.basename(r.artifactDir!);
     const ok = env.inspect();
     assert.deepEqual(statusOf(ok.findings, 'resource-snapshot', 'resource snapshot'), ['PASS']);
@@ -164,7 +164,7 @@ describe('R.8B-B2 doctor --artifacts: existing ADO test suite resources', () => 
     const env = setup();
     const id = await withSuite(env);
     const s = scripted(outcome(validAnalysis(), { ado: true }), outcome(validDesign()), outcome(validReview()));
-    await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused' });
+    await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN });
     const before = env.fingerprint();
     const report = env.inspect();
     assert.equal(env.fingerprint(), before, 'the inspection wrote nothing');
@@ -200,7 +200,7 @@ describe('R.8B-B3 doctor --artifacts: external document resources', () => {
     await env.svc.accept(STORY, { actor: ACTOR, expectedRevision: rev(env), resourceId: e.resourceId, expectedResourceRevision: 1, expectedContentSha256: e.contentSha256 });
     await env.svc.select(STORY, { actor: ACTOR, expectedRevision: rev(env), resourceId: e.resourceId });
     const s = scripted(outcome(validAnalysis(), { ado: true }), outcome(validDesign()), outcome(validReview()));
-    await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused' });
+    await generateForStory({ storyId: STORY, source: 'id', project: TEST_TARGET.project }, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN });
 
     const before = env.fingerprint();
     const report = env.inspect();

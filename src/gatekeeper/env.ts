@@ -104,7 +104,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
 export const UNALIASED_VARIABLES: Readonly<Record<string, ConfigCategory>> = Object.freeze({
   SM1_GUARD_AUTH_FILE: 'internal', SM1_GUARD_AUTH_SHA256: 'internal', SM1_BROWSER_GUARD_POLICY: 'internal', SM1_BROWSER_GUARD_SHA256: 'internal',
   SM1_E2E_PORT: 'test', SM1_E2E_WRITES: 'test',
-  ADO_ORG: 'integration', ADO_PROJECT: 'integration', ADO_PLAN_ID: 'integration', ADO_PLAN_NAME: 'integration', ADO_ALLOW_WRITES: 'integration', ADO_STORY: 'integration',
+  ADO_ORG: 'integration', ADO_PROJECT: 'integration', ADO_PLAN_ID: 'integration', ADO_PLAN_NAME: 'integration', ADO_PROJECTS: 'integration', ADO_PLAN_IDS: 'integration', ADO_PLAN_NAMES: 'integration', ADO_ALLOW_WRITES: 'integration', ADO_STORY: 'integration',
   ADO_PAT: 'secret', SSO_EMAIL: 'secret', SSO_EMAIL_ALTERNATE: 'secret',
   DEVTEST_ORION: 'project', DEVTEST_COMPASS: 'project', QASTAGE_ORION: 'project', QASTAGE_COMPASS: 'project',
   MAX_MCP_OUTPUT_TOKENS: 'integration', CLAUDE_CODE_MAX_OUTPUT_TOKENS: 'integration', MCP_CONNECTION_NONBLOCKING: 'integration', CLAUDE_CONFIG_DIR: 'integration',

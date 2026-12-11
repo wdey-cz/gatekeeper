@@ -1,0 +1,72 @@
+import type { WorkingCase } from './workspace';
+import { localCaseReferences } from '../validation/testDesign';
+
+/**
+ * Stage 4: CSV of the approved test cases in the layout used to import test cases into Azure DevOps
+ * (Work Item Type, Title, Test Step, Step Action, Step Expected, Priority; one row per step, the case
+ * fields on its first row). Built deterministically from the review workspace's working copy, so it
+ * reflects the reviewer's edits, never the originally generated design.
+ *
+ * This is a convenience export. It writes no file, contacts nothing and records nothing; it is not
+ * publication and does not touch the publication registry. A case imported by hand from this file is
+ * outside Gatekeeper's publication controls, which the UI says. The column layout is the documented
+ * import shape as understood by the developers and has not been verified against a live Azure DevOps
+ * import (the UI labels it unverified).
+ */
+export const EXPORT_COLUMNS = ['Work Item Type', 'Title', 'Test Step', 'Step Action', 'Step Expected', 'Priority'] as const;
+
+export interface ExportSkip { localCaseId: string; reason: string }
+export interface AdoExport {
+  /** Cases written to the file, in workspace order. */
+  included: string[];
+  /** Approved cases that were left out, with the reason. Cases without an approval are not listed. */
+  skipped: ExportSkip[];
+  /** Number of cases without an approval (not yet decided or rejected); they are never exported. */
+  notApproved: number;
+  csv: string;
+}
+
+/** Spreadsheet applications run cells starting with these characters as formulas; the cell gets a leading apostrophe. */
+const FORMULA_START = /^[=+\-@\t\r]/;
+export function csvCell(value: string | number): string {
+  let text = String(value).replace(/\r\n?/g, '\n');
+  if (FORMULA_START.test(text)) text = `'${text}`;
+  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+/** The same "approved" notion as the review UI: the case carries an approval record. */
+const isApproved = (c: WorkingCase): boolean => c.approval !== null && ['Approved', 'Published', 'PublicationFailed'].includes(c.state);
+
+export function buildAdoExport(cases: readonly WorkingCase[]): AdoExport {
+  const included: string[] = [];
+  const skipped: ExportSkip[] = [];
+  const rows: string[][] = [];
+  let notApproved = 0;
+  for (const wc of cases) {
+    if (!isApproved(wc)) { notApproved += 1; continue; }
+    const c = wc.case;
+    if (wc.state !== 'Approved') {
+      skipped.push({ localCaseId: wc.localCaseId, reason: wc.state === 'Published' ? 'Already published to Azure DevOps; importing it again would create a duplicate.' : 'Publication failed; resolve it through publication, not through an import.' });
+      continue;
+    }
+    if (c.disposition !== 'new') {
+      skipped.push({ localCaseId: wc.localCaseId, reason: `Disposition is "${c.disposition}" (existing Azure DevOps case ${c.existingTestCaseIds.join(', ') || 'unknown'}); an import would create a duplicate instead of updating it.` });
+      continue;
+    }
+    const refs = localCaseReferences(c, 'create');
+    if (refs.length > 0) {
+      skipped.push({ localCaseId: wc.localCaseId, reason: `Contains local case references (${[...new Set(refs.map((r) => r.reference))].join(', ')}); publication blocks these because they mean nothing in Azure DevOps. Edit the case first.` });
+      continue;
+    }
+    included.push(wc.localCaseId);
+    if (c.steps.length === 0) { rows.push(['Test Case', c.title, '', '', '', String(c.priority)]); continue; }
+    c.steps.forEach((s, i) => {
+      rows.push(i === 0
+        ? ['Test Case', c.title, String(i + 1), s.action, s.expectedResult, String(c.priority)]
+        : ['', '', String(i + 1), s.action, s.expectedResult, '']);
+    });
+  }
+  // UTF-8 byte-order mark so spreadsheet applications read non-ASCII text correctly; CRLF line endings.
+  const csv = `﻿${[EXPORT_COLUMNS as readonly string[], ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`;
+  return { included, skipped, notApproved, csv };
+}

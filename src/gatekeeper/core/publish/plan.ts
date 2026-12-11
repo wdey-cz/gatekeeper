@@ -9,6 +9,7 @@ import { checkRecordProject, ProjectBindingError } from '../../projects/context'
 import { CONVENTION_FIELDS } from './conventions';
 import { legacyPublicationKey, provenanceAuthor, publicationIdentity } from './identity';
 import { learnConventions, mostCommon, observedSpelling, type FieldConventions } from './conventions';
+import type { AdoTargetService } from './adoTarget';
 import { resolveDestination, type Destination, type DestinationRequest } from './destination';
 import { RegistryStore, type RegistryEntry } from './registry';
 import { listRuns, type LoadedRun } from './runs';
@@ -69,6 +70,11 @@ export const PublicationPlan = z.object({
   runStatus: z.string(),
   workspaceRevision: z.number().int(),
   destination: z.custom<Destination>(),
+  /**
+   * The run's selected publishing destination (revision and hash of its `ado-target/` record) that this plan was
+   * built against. Absent on historical plans, which predate destination selection.
+   */
+  adoTarget: z.object({ revision: z.number().int().positive(), contentSha256: z.string().regex(/^[0-9a-f]{64}$/), planId: z.number().int().positive(), suiteId: z.number().int().positive(), suitePath: z.string() }).strict().optional(),
   configurations: z.object({ source: z.string(), ids: z.array(z.number().int()) }),
   conventions: z.object({ sampledCaseIds: z.array(z.number().int()), sampleSources: z.array(z.string()), relationship: z.object({ rel: z.string().nullable(), counts: z.record(z.string(), z.number()), source: z.enum(['observed', 'default']).nullable().optional() }), values: z.record(z.string(), z.array(z.object({ value: z.string(), count: z.number() }))) }),
   cases: z.array(PlanCase),
@@ -111,9 +117,26 @@ const wiqlString = (s: string): string => {
   return `'${s}'`;
 };
 
+/**
+ * Reads and validates a stored publication plan without any Azure DevOps access. Used to find the run of a
+ * publication before its destination is bound. A plan of another project is never used.
+ */
+export function readStoredPlan(config: GatekeeperConfig, storyId: number, publicationId: string): { plan: PublicationPlan; sha256: string } {
+  assertPublicationId(publicationId);
+  const raw = readJsonIfExists(within(config.artifactRoot, String(storyId), 'publications', publicationId, 'publication-plan.json'));
+  if (!raw) throw new PublicationError('not-found', `Publication ${publicationId} does not exist for story ${storyId}.`);
+  const read = publicationPlanDigest(raw);
+  // Milestone R.4: a plan of another project (or an untagged plan outside the SM1 namespace) is never used.
+  try { checkRecordProject(config.project, read.plan.project, `Publication plan ${publicationId}`); } catch (error) { if (error instanceof ProjectBindingError) throw new PublicationError('invalid', error.message); throw error; }
+  return read;
+}
+
 export interface PlannerDeps {
   config: GatekeeperConfig;
+  /** Bound to the run's selected plan (never read from the environment). */
   tmConfig: TestManagementConfig;
+  /** The run's selected destination: its record is verified against Azure DevOps before a plan is built. */
+  adoTargets: AdoTargetService;
   client: AdoClient;
   tm: TestManagementService;
   workspaces: WorkspaceService;
@@ -159,12 +182,7 @@ export class PublicationPlanner {
   }
 
   readPlan(storyId: number, publicationId: string): { plan: PublicationPlan; sha256: string } {
-    const raw = readJsonIfExists(within(this.dir(storyId, publicationId), 'publication-plan.json'));
-    if (!raw) throw new PublicationError('not-found', `Publication ${publicationId} does not exist for story ${storyId}.`);
-    const read = publicationPlanDigest(raw);
-    // Milestone R.4: a plan of another project (or an untagged plan outside the SM1 namespace) is never used.
-    try { checkRecordProject(this.d.config.project, read.plan.project, `Publication plan ${publicationId}`); } catch (error) { if (error instanceof ProjectBindingError) throw new PublicationError('invalid', error.message); throw error; }
-    return read;
+    return readStoredPlan(this.d.config, storyId, publicationId);
   }
 
   readApproval(storyId: number, publicationId: string): PublicationApproval | null {
@@ -183,7 +201,14 @@ export class PublicationPlanner {
     const warnings: string[] = [];
     const block = (code: string, message: string, localCaseId: string | null = null): void => { blockers.push({ code, message, localCaseId }); };
 
-    // Live verification: configured plan, story revision, hierarchy.
+    // The run's selected destination: re-read from Azure DevOps (a changed plan name or suite path is refused), and the
+    // bound configuration must be exactly that selection.
+    const selection = await this.d.adoTargets.verifyLive(input.storyId, runId);
+    if (selection.content.planId !== tmConfig.planId || selection.content.planName !== tmConfig.expectedPlanName || selection.content.project.toLowerCase() !== tmConfig.project.toLowerCase() || selection.content.organization.toLowerCase() !== tmConfig.organization.toLowerCase()) {
+      throw new PublicationError('invalid', 'The Azure DevOps configuration is not the one bound to the run\'s selected destination.');
+    }
+
+    // Live verification: the selected plan, story revision, hierarchy.
     await tm.verifyPlan();
     const hierarchy = await tm.getHierarchy();
     warnings.push(...hierarchy.warnings);
@@ -199,7 +224,7 @@ export class PublicationPlanner {
 
     // Destination.
     const application = run.dossier.items.find((i) => i.id === input.storyId)?.product ?? null;
-    const destination = resolveDestination({ hierarchy, organization: tmConfig.organization, project: tmConfig.project, application, productField: config.project.fields.product, analysis: run.analysis, cases: ws.cases, request: input.request });
+    const destination = resolveDestination({ hierarchy, organization: tmConfig.organization, project: tmConfig.project, application, productField: config.project.fields.product, analysis: run.analysis, cases: ws.cases, request: input.request, selectedParent: { suiteId: selection.content.suiteId } });
     for (const b of destination.blockers) block('destination', b);
     warnings.push(...destination.warnings);
     if (destination.mode === 'new') warnings.push(`A new static suite "${destination.proposedSuite?.name}" would be created under ${destination.proposedSuite?.parentPath}; this needs explicit approval.`);
@@ -387,7 +412,9 @@ export class PublicationPlanner {
     const plan: PublicationPlan = {
       schemaVersion: PLAN_SCHEMA_VERSION, project: project.id, publicationId, createdAt: this.now().toISOString(), createdBy: input.actor, storyId: input.storyId,
       story: { title: storyLive ? String(storyLive.fields['System.Title'] ?? '') : null, project: storyProject, analysedRevision, liveRevision, reassessedRevision: reassessed },
-      generationRunId: runId, runStatus: run.status, workspaceRevision: ws.revision, destination, configurations,
+      generationRunId: runId, runStatus: run.status, workspaceRevision: ws.revision, destination,
+      adoTarget: { revision: selection.revision, contentSha256: selection.contentSha256, planId: selection.content.planId, suiteId: selection.content.suiteId, suitePath: selection.content.suitePath },
+      configurations,
       conventions: { sampledCaseIds: conventions.sampledCaseIds, sampleSources: conventions.sampleSources, relationship: { rel, counts: conventions.relationship.counts, source: relSource }, values: conventions.values },
       cases, excluded, notIncluded, blockers, warnings,
       writes: {

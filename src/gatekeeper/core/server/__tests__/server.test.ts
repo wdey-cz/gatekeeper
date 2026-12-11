@@ -1,7 +1,8 @@
 // Milestone 3C: QA workspace HTTP API. Synthetic data only: in-memory ADO REST fake, scripted fake Claude
 // sessions and a fake guarded writer. No live ADO, no Claude subscription usage, no network beyond loopback.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -14,20 +15,21 @@ import type { ClaudeRunOutcome, ClaudeRunRequest } from '../../runtime/claude';
 import { majorFinding, validDesign, validReview } from '../../__tests__/fixtures/design';
 import { executionDesign, plannerOutput } from '../../__tests__/fixtures/execution';
 import { outcome, scripted, slow } from '../../__tests__/fixtures/fakeClaude';
-import { ACTOR, FakeWriter, PublishFake, RUN_A, RUN_B, STORY, writeRun, type Json } from '../../__tests__/fixtures/publishFakes';
-import { validAnalysis } from '../../__tests__/fixtures/synthetic';
+import { ACTOR, FakeWriter, PublishFake, RUN_A, RUN_B, SELECTED_SUITE, STORY, writeRun, type Json } from '../../__tests__/fixtures/publishFakes';
+import { syntheticToolCalls, validAnalysis } from '../../__tests__/fixtures/synthetic';
 import { CASE, seedSuite, SUITE } from '../../__tests__/fixtures/suites';
 import { seedWiki, SYNTHETIC_WIKI } from '../../__tests__/fixtures/documents';
 import { approvalRecord, planRecord, planShaOf, resultsRecord, writePublication } from '../../__tests__/fixtures/publications';
 import { loadConfig } from '../../config';
 import { createApp } from '../app';
+import { writeTraceability } from '../../output/traceability';
 import type { EngineDeps } from '../../execution/engine';
 import { loadEnvironmentBrowserConfig } from '../../browser/config';
 import { McpHttpClient, type McpCallResult } from '../../browser/mcpClient';
 import { EXECUTION_TOOL_NAMES } from '../../browser/gateway';
 import { TEST_ENVIRONMENTS } from '../../__tests__/fixtures/environments';
 import { sanitizeLog } from '../jobs';
-import { TEST_TARGET, TEST_TARGET_ENV } from '../../__tests__/fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../../__tests__/fixtures/target';
 import type { ConfigSources } from '../../../env';
 import type { ProjectContext } from '../../../projects/context';
 import { defaultProjectContext } from '../../../projects/registry';
@@ -40,7 +42,7 @@ const SECRETS = { token: 'session-token-0123456789abcdefghijklmnopqrstuv', csrf:
 const servers: http.Server[] = [];
 after(() => { for (const s of servers) s.close(); });
 
-interface Opts { allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer }
+interface Opts { fromEnv?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices']; allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer }
 
 async function start(opts: Opts = {}) {
   const root = opts.root ?? mkdtempSync(path.join(os.tmpdir(), 'sm1-server-'));
@@ -57,8 +59,8 @@ async function start(opts: Opts = {}) {
   const claude = opts.run ? { run: opts.run, requests: [] as ClaudeRunRequest[] } : scripted();
   let port = 0;
   const { app, jobs } = createApp({
-    repoRoot: root, secrets: SECRETS, allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, project, tmConfig, client,
-    runClaude: claude.run, writerFactory: () => writer, actor: opts.actor ?? ACTOR, claudeExecutable: 'unused', staticDir: opts.staticDir, executionEngine: opts.executionEngine, reportRenderer: opts.reportRenderer,
+    repoRoot: root, secrets: SECRETS, allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, project, ...(opts.projectServices ? { projectServices: opts.projectServices } : opts.fromEnv ? {} : { tmConfig, client }),
+    runClaude: claude.run, writerFactory: () => writer, actor: opts.actor ?? ACTOR, claudeExecutable: 'unused', analysisPlan: TEST_PLAN, staticDir: opts.staticDir, executionEngine: opts.executionEngine, reportRenderer: opts.reportRenderer,
     configurationSources: opts.configurationSources ?? { process: {}, dotenv: {}, dotenvPresent: false },
   });
   const server = http.createServer(app);
@@ -68,10 +70,11 @@ async function start(opts: Opts = {}) {
   const origin = `http://127.0.0.1:${port}`;
 
   /** Raw HTTP so Host, Origin and cookies can be set freely. */
-  const raw = (method: string, p: string, body?: unknown, o: { auth?: boolean; csrf?: boolean; origin?: string | null; host?: string; project?: string } = {}) =>
+  const raw = (method: string, p: string, body?: unknown, o: { adoProject?: string; auth?: boolean; csrf?: boolean; origin?: string | null; host?: string; project?: string } = {}) =>
     new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string; json: any }>((resolve, reject) => {
       const headers: Record<string, string> = { Host: o.host ?? `127.0.0.1:${port}` };
       if (o.project !== undefined) headers['x-gatekeeper-project'] = o.project;
+      if (o.adoProject !== undefined) headers['x-gatekeeper-ado-project'] = o.adoProject;
       if (o.auth !== false) headers.Cookie = `sm1_session=${SECRETS.token}`;
       if (method !== 'GET' && o.csrf !== false) headers['x-sm1-csrf'] = SECRETS.csrf;
       if (method !== 'GET' && o.origin !== null) headers.Origin = o.origin ?? origin;
@@ -105,6 +108,13 @@ async function start(opts: Opts = {}) {
 type S = Awaited<ReturnType<typeof start>>;
 
 const runBase = `/api/stories/${STORY}/runs/${RUN_A}`;
+
+/** Selects the run's publishing destination through the routes, as a person would (preview, then confirm with the plan name). */
+async function selectDestination(s: S, suiteId: number = SELECTED_SUITE) {
+  const p = await s.ok('POST', `${runBase}/ado-target/preview`, { planId: 500, suiteId });
+  const current = await s.ok('GET', `${runBase}/ado-target`);
+  return s.ok('PUT', `${runBase}/ado-target`, { planId: 500, suiteId, previewSha256: p.previewSha256, typedPlanName: p.planName, expectedRevision: current.selection?.revision ?? 0 });
+}
 async function workspace(s: S, runId = RUN_A, opts: Parameters<typeof writeRun>[2] = {}) {
   writeRun(s.config, runId, opts);
   return s.ok('POST', `/api/stories/${STORY}/runs/${runId}/workspace`);
@@ -182,7 +192,8 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     const settings = await s.raw('GET', '/api/settings');
     assert.equal(settings.json.ado.patConfigured, true);
     s.fake.route = leaky as never;
-    const h = await s.raw('GET', '/api/ado/hierarchy');
+    writeRun(s.config, RUN_A);
+    const h = await s.raw('POST', `${runBase}/ado-target/preview`, { planId: 500, suiteId: 503 });
     assert.equal(h.status, 502);
     const job = await s.ok('POST', '/api/jobs/analyze', { input: String(STORY) });
     const done = await s.waitJob(job.jobId);
@@ -290,7 +301,11 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     const s = await start({ pat: false });
     const settings = await s.ok('GET', '/api/settings');
     assert.equal(settings.ado.patConfigured, false);
-    assert.equal((await s.raw('GET', '/api/ado/hierarchy')).status, 503);
+    writeRun(s.config, RUN_A);
+    assert.equal((await s.raw('GET', `${runBase}/ado-target/hierarchy`)).status, 503);
+    assert.equal((await s.raw('POST', `${runBase}/ado-target/preview`, { planId: 500, suiteId: 503 })).status, 503);
+    assert.equal((await s.raw('PUT', `${runBase}/ado-target`, { planId: 500, suiteId: 503, previewSha256: 'a'.repeat(64), typedPlanName: 'x', expectedRevision: 0 })).status, 503);
+    assert.equal((await s.ok('GET', `${runBase}/ado-target`)).adoAvailable, false, 'the record can be read without a PAT');
     const v = await workspace(s);
     assert.ok(v.workspace.cases.length > 0);
     assert.equal((await s.raw('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A })).status, 503);
@@ -473,6 +488,7 @@ describe('QA workspace server: destination, preview and publication', () => {
   async function approvedWorkspace(s: S, ids = ['TC-001', 'TC-002']) {
     let v = await workspace(s);
     for (const id of ids) v = await approveCase(s, v, id);
+    await selectDestination(s);
     return v;
   }
 
@@ -484,7 +500,7 @@ describe('QA workspace server: destination, preview and publication', () => {
     const junk = await s.raw('PUT', `${runBase}/workspace/destination`, { expectedRevision: v.workspace.revision, destination: { suite: 503, shell: 'rm' } });
     assert.equal(junk.status, 400);
     await s.ok('PUT', `${runBase}/workspace/destination`, { expectedRevision: v.workspace.revision, destination: { suite: 503 } });
-    const h = await s.ok('GET', '/api/ado/hierarchy');
+    const h = await s.ok('GET', `${runBase}/ado-target/hierarchy`);
     assert.ok(h.suites.some((x: Json) => x.id === 503));
     const before = s.fake.writes().length;
     const p = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
@@ -524,7 +540,7 @@ describe('QA workspace server: destination, preview and publication', () => {
     await s.ok('PUT', `${runBase}/workspace/destination`, { expectedRevision: v.workspace.revision, destination: { suite: 503 } });
     const p = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
     await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/approve`, { planSha256: p.planSha256 });
-    const r = await s.raw('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, { planSha256: p.planSha256, confirm: true });
+    const r = await s.raw('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, { planSha256: p.planSha256, confirm: true, confirmSuiteId: SELECTED_SUITE });
     assert.equal(r.status, 403);
     assert.equal(r.json.code, 'writes-disabled');
     assert.equal(s.writer.sessions.length, 0);
@@ -538,15 +554,15 @@ describe('QA workspace server: destination, preview and publication', () => {
     const p = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
     const apply = (body: Json) => s.raw('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, body);
     assert.equal((await apply({ planSha256: p.planSha256 })).status, 400, 'explicit confirmation required');
-    assert.equal((await apply({ planSha256: p.planSha256, confirm: true })).status, 403, 'not approved');
+    assert.equal((await apply({ planSha256: p.planSha256, confirm: true, confirmSuiteId: SELECTED_SUITE })).status, 403, 'not approved');
     assert.equal((await s.raw('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/approve`, { planSha256: 'f'.repeat(64) })).status, 409);
     await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/approve`, { planSha256: p.planSha256 });
-    assert.equal((await apply({ planSha256: 'a'.repeat(64), confirm: true })).status, 409, 'stale plan hash');
+    assert.equal((await apply({ planSha256: 'a'.repeat(64), confirm: true, confirmSuiteId: SELECTED_SUITE })).status, 409, 'stale plan hash');
     // The approved case changes after plan approval: apply re-verifies and writes nothing.
     const w = await s.ok('GET', `${runBase}/workspace`);
     const c = caseOf(w, 'TC-001');
     await s.ok('PUT', `${runBase}/workspace/cases/TC-001`, { expectedRevision: w.workspace.revision, expectedCaseRevision: c.revision, content: { ...c.case, title: `${c.case.title} v2` } });
-    const job = await apply({ planSha256: p.planSha256, confirm: true });
+    const job = await apply({ planSha256: p.planSha256, confirm: true, confirmSuiteId: SELECTED_SUITE });
     assert.equal(job.status, 202);
     const done = await s.waitJob(job.json.jobId);
     assert.equal(done.state, 'failed', JSON.stringify(done));
@@ -560,7 +576,7 @@ describe('QA workspace server: destination, preview and publication', () => {
     const p = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
     await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/approve`, { planSha256: p.planSha256 });
     s.writer.failOps.add('create-TC-003');
-    const job = await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, { planSha256: p.planSha256, confirm: true });
+    const job = await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, { planSha256: p.planSha256, confirm: true, confirmSuiteId: SELECTED_SUITE });
     assert.equal(job.kind, 'publish');
     assert.equal(job.cancelMode, 'between-write-phases');
     const done = await s.waitJob(job.jobId);
@@ -574,7 +590,7 @@ describe('QA workspace server: destination, preview and publication', () => {
       assert.equal(pub.results.status, 'partial');
       assert.equal(pub.results.cases.find((c: Json) => c.localCaseId === 'TC-003').outcome, 'failed');
       s.writer.failOps.clear();
-      const retry = await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, { planSha256: p.planSha256, confirm: true });
+      const retry = await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, { planSha256: p.planSha256, confirm: true, confirmSuiteId: SELECTED_SUITE });
       assert.equal((await s.waitJob(retry.jobId)).state, 'completed');
       const created = s.writer.sessions.flat().filter((op) => op.opId === 'create-TC-001');
       assert.equal(created.length, 1, 'retry does not recreate confirmed cases');
@@ -585,6 +601,125 @@ describe('QA workspace server: destination, preview and publication', () => {
 });
 
 // ------------------------------------------------------------------------------------------ jobs
+
+describe('QA workspace server: publishing destination of a run (plan and parent suite)', () => {
+  const target = `${runBase}/ado-target`;
+
+  it('shows what Azure DevOps reports, needs the plan name typed back, and records a write-once revision', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A);
+    const empty = await s.ok('GET', target);
+    assert.equal(empty.selection, null);
+    assert.equal(empty.locked, false);
+    assert.equal(empty.adoAvailable, true);
+    const before = s.fake.writes().length;
+    const p = await s.ok('POST', `${target}/preview`, { planId: 500, suiteId: SELECTED_SUITE });
+    assert.deepEqual({ planId: p.planId, planName: p.planName, suiteId: p.suite.id, suiteName: p.suite.name, unchanged: p.unchanged, locked: p.locked }, { planId: 500, planName: 'Example Test Plan', suiteId: SELECTED_SUITE, suiteName: 'Orion', unchanged: false, locked: false });
+    assert.equal(p.organization, 'ExampleOrg');
+    assert.equal(p.project, 'ExampleProject');
+    assert.equal(s.fake.writes().length, before, 'the preview writes nothing');
+    assert.equal((await s.ok('GET', target)).selection, null, 'the preview stores nothing');
+
+    const body = { planId: 500, suiteId: SELECTED_SUITE, previewSha256: p.previewSha256, typedPlanName: p.planName, expectedRevision: 0 };
+    const wrongName = await s.raw('PUT', target, { ...body, typedPlanName: 'Example Test Pla' });
+    assert.equal(wrongName.status, 422);
+    assert.equal(wrongName.json.code, 'ado-target-confirmation');
+    assert.equal((await s.raw('PUT', target, { ...body, previewSha256: 'b'.repeat(64) })).json.code, 'ado-target-changed');
+    assert.equal((await s.raw('PUT', target, { ...body, expectedRevision: 3 })).json.code, 'stale');
+    assert.equal((await s.ok('GET', target)).selection, null, 'every refusal recorded nothing');
+
+    const saved = await s.ok('PUT', target, body);
+    assert.equal(saved.changed, true);
+    assert.equal(saved.selection.revision, 1);
+    assert.equal(saved.selection.content.planName, 'Example Test Plan');
+    assert.equal(saved.selection.content.suitePath, 'Example Test Plan > Orion');
+    assert.equal(saved.selection.selectedBy, ACTOR);
+    const again = await s.ok('PUT', target, { ...body, expectedRevision: 1 });
+    assert.equal(again.changed, false, 'selecting what is selected records nothing');
+    const moved = await s.ok('PUT', target, { ...body, suiteId: 503, previewSha256: (await s.ok('POST', `${target}/preview`, { planId: 500, suiteId: 503 })).previewSha256, expectedRevision: 1 });
+    assert.equal(moved.selection.revision, 2);
+    const view = await s.ok('GET', target);
+    assert.equal(view.selection.content.suiteId, 503);
+    assert.equal(view.selection.revision, 2);
+    assert.equal(s.fake.writes().length, before, 'selecting writes nothing to Azure DevOps');
+    assert.ok(!JSON.stringify(view).includes(FAKE_PAT));
+  });
+
+  it('accepts only a plan ID and a suite ID from the client, and refuses what is not a suite of that plan', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A);
+    for (const extra of [{ organization: 'Other' }, { project: 'Other' }, { planName: 'x' }, { url: 'https://dev.azure.com/x/y' }]) {
+      assert.equal((await s.raw('POST', `${target}/preview`, { planId: 500, suiteId: SELECTED_SUITE, ...extra })).status, 400, JSON.stringify(extra));
+    }
+    for (const bad of [{ planId: 0, suiteId: 502 }, { planId: 500, suiteId: -1 }, { planId: 500.5, suiteId: 502 }, { planId: '500', suiteId: 502 }, { planId: 500 }]) {
+      assert.equal((await s.raw('POST', `${target}/preview`, bad)).status, 400, JSON.stringify(bad));
+    }
+    const wrongPlan = await s.raw('POST', `${target}/preview`, { planId: 999, suiteId: 502 });
+    assert.ok(wrongPlan.status >= 400 && wrongPlan.status < 500, wrongPlan.text);
+    const dynamic = await s.raw('POST', `${target}/preview`, { planId: 500, suiteId: 504 });
+    assert.ok(dynamic.status >= 400 && dynamic.status < 500, 'a dynamic suite cannot be the parent');
+    const missing = await s.raw('POST', `${target}/preview`, { planId: 500, suiteId: 99999 });
+    assert.ok(missing.status >= 400 && missing.status < 500);
+    assert.equal((await s.ok('GET', target)).selection, null);
+    // A story or run that does not exist is a 404, a malformed ID a 400.
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/20260101T000000Z-ffffff/ado-target`)).status, 404);
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/not-a-run/ado-target`)).status, 400);
+  });
+
+  it('serves the selected plan\'s suite tree only after a selection, and publication follows the selection', async () => {
+    const s = await start();
+    const v = await workspace(s);
+    await approveCase(s, v, 'TC-001');
+    assert.equal((await s.raw('GET', `${target}/hierarchy`)).json.code, 'ado-target-not-selected');
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A })).json.code, 'ado-target-not-selected');
+    await selectDestination(s);
+    const h = await s.ok('GET', `${target}/hierarchy`);
+    assert.equal(h.plan.id, 500);
+    assert.ok(h.suites.some((x: Json) => x.id === 503));
+    const p = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
+    assert.equal(p.plan.adoTarget.suiteId, SELECTED_SUITE);
+    assert.equal(p.plan.destination.parentSuite.id, SELECTED_SUITE);
+    assert.equal((await s.ok('GET', `/api/stories/${STORY}/publications/${p.plan.publicationId}`)).plan.adoTarget.revision, 1);
+  });
+
+  it('needs the typed ID of the selected suite to apply, and writes nothing without it', async () => {
+    const s = await start();
+    const v = await workspace(s);
+    await approveCase(s, v, 'TC-001');
+    await selectDestination(s);
+    const p = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
+    assert.equal(p.plan.destination.mode, 'new', 'the story-specific suite is proposed under the selected suite');
+    assert.equal(p.plan.destination.proposedSuite.parentId, SELECTED_SUITE);
+    await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/approve`, { planSha256: p.planSha256, suiteCreation: true });
+    const apply = (b: Json) => s.raw('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, b);
+    assert.equal((await apply({ planSha256: p.planSha256, confirm: true })).status, 400, 'the suite ID is required');
+    const wrong = await apply({ planSha256: p.planSha256, confirm: true, confirmSuiteId: 503 });
+    assert.equal(wrong.status, 400);
+    assert.match(wrong.json.error, /typed suite ID does not match/);
+    assert.equal((await apply({ planSha256: p.planSha256, confirm: true, confirmSuiteId: '502' })).status, 400);
+    assert.equal(s.writer.sessions.length, 0, 'nothing was written');
+    assert.deepEqual(await s.ok('GET', '/api/jobs'), []);
+    const job = await s.ok('POST', `/api/stories/${STORY}/publications/${p.plan.publicationId}/apply`, { planSha256: p.planSha256, confirm: true, confirmSuiteId: SELECTED_SUITE });
+    assert.equal((await s.waitJob(job.jobId)).state, 'completed');
+    // The run is now locked to its destination.
+    const locked = await s.ok('GET', target);
+    assert.equal(locked.locked, true);
+    const again = await s.ok('POST', `${target}/preview`, { planId: 500, suiteId: 503 });
+    assert.equal(again.locked, true);
+    const refused = await s.raw('PUT', target, { planId: 500, suiteId: 503, previewSha256: again.previewSha256, typedPlanName: again.planName, expectedRevision: 1 });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.json.code, 'ado-target-locked');
+  });
+
+  it('is available only to a strict reviewer', async () => {
+    const s = await start({ actor: 'someone.else' });
+    writeRun(s.config, RUN_A);
+    const p = await s.ok('POST', `${target}/preview`, { planId: 500, suiteId: SELECTED_SUITE });
+    const r = await s.raw('PUT', target, { planId: 500, suiteId: SELECTED_SUITE, previewSha256: p.previewSha256, typedPlanName: p.planName, expectedRevision: 0 });
+    assert.equal(r.status, 403);
+    assert.equal((await s.ok('GET', target)).selection, null);
+  });
+});
 
 describe('QA workspace server: Claude jobs, progress and cancellation', () => {
   it('runs analysis and generation as jobs and records the new run (incomplete stays reviewable)', async () => {
@@ -894,38 +1029,38 @@ describe('R.8B-B2 existing ADO test suite resource routes', () => {
     const s = await suiteServer();
     seedSuite(s.fake);
     const base = `/api/stories/${STORY}/resources`;
-    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { suite: SUITE }, { csrf: false })).status, 403, 'CSRF is required');
-    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { suite: SUITE }, { project: 'other' })).status, 409, 'project scope');
-    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { suite: SUITE, organization: 'OtherOrg' })).status, 400, 'no destination override');
-    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { suite: SUITE, planId: 1 })).status, 400, 'no plan override');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: 500, suite: SUITE }, { csrf: false })).status, 403, 'CSRF is required');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: 500, suite: SUITE }, { project: 'other' })).status, 409, 'project scope');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: 500, suite: SUITE, organization: 'OtherOrg' })).status, 400, 'no destination override');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: 500, suite: SUITE, planName: 'x' })).status, 400, 'no plan name from the client');
     const before = s.fake.requests.length;
-    const url = await s.raw('POST', `${base}/ado-suite/discover`, { suite: 'https://dev.azure.com/ExampleOrg/ExampleProject/_testPlans/define?planId=500&suiteId=503' });
+    const url = await s.raw('POST', `${base}/ado-suite/discover`, { planId: 500, suite: 'https://dev.azure.com/ExampleOrg/ExampleProject/_testPlans/define?planId=500&suiteId=503' });
     assert.equal(url.status, 400);
     assert.equal(url.json.code, 'suite-invalid-reference');
     assert.equal(s.fake.requests.length, before, 'a pasted URL is never fetched');
-    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { suite: 504 })).status, 422, 'not a static suite');
-    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { suite: 999 })).status, 422, 'not in the configured plan');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: 500, suite: 504 })).status, 422, 'not a static suite');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: 500, suite: 999 })).status, 422, 'not in the configured plan');
 
-    const d = await s.ok('POST', `${base}/ado-suite/discover`, { suite: String(SUITE) });
+    const d = await s.ok('POST', `${base}/ado-suite/discover`, { planId: 500, suite: String(SUITE) });
     assert.equal(d.source.planId, 500);
     assert.ok(d.cases.some((c: Json) => c.testCaseId === CASE.clean && c.eligible));
-    const p = await s.ok('POST', `${base}/ado-suite/retrieve`, { suite: SUITE, caseIds: [CASE.clean] });
+    const p = await s.ok('POST', `${base}/ado-suite/retrieve`, { planId: 500, suite: SUITE, caseIds: [CASE.clean] });
     assert.equal(p.storable, true);
     assert.equal('content' in p, false, 'the preview shows the rendered text only');
     assert.match(p.text, /Not independently verified as coverage of this story/);
-    assert.equal((await s.raw('POST', `${base}/ado-suite/retrieve`, { suite: SUITE, caseIds: [1006] })).status, 409, 'membership is verified by the backend');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/retrieve`, { planId: 500, suite: SUITE, caseIds: [1006] })).status, 409, 'membership is verified by the backend');
 
     const draft = { expectedRevision: 0, type: 'ado-suite', title: 'Synthetic research suite', stages: ['generation', 'review'] };
     assert.equal((await s.raw('POST', base, draft)).status, 400, 'a suite resource needs the reviewed preview');
-    assert.equal((await s.raw('POST', base, { ...draft, type: 'manual-instruction', text: 'x', suite: { suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: p.retrievalSha256 } })).status, 400);
-    assert.equal((await s.raw('POST', base, { ...draft, suite: { suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: p.retrievalSha256 }, content: { type: 'ado-suite' } })).status, 400, 'content is never taken from the body');
-    const stale = await s.raw('POST', base, { ...draft, suite: { suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: 'a'.repeat(64) } });
+    assert.equal((await s.raw('POST', base, { ...draft, type: 'manual-instruction', text: 'x', suite: { planId: 500, suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: p.retrievalSha256 } })).status, 400);
+    assert.equal((await s.raw('POST', base, { ...draft, suite: { planId: 500, suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: p.retrievalSha256 }, content: { type: 'ado-suite' } })).status, 400, 'content is never taken from the body');
+    const stale = await s.raw('POST', base, { ...draft, suite: { planId: 500, suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: 'a'.repeat(64) } });
     assert.equal(stale.status, 409);
     assert.equal(stale.json.code, 'suite-changed');
-    const incomplete = await s.ok('POST', `${base}/ado-suite/retrieve`, { suite: SUITE, caseIds: [CASE.shared] });
+    const incomplete = await s.ok('POST', `${base}/ado-suite/retrieve`, { planId: 500, suite: SUITE, caseIds: [CASE.shared] });
     assert.equal(incomplete.storable, false);
-    assert.equal((await s.raw('POST', base, { ...draft, suite: { suite: SUITE, caseIds: [CASE.shared], expectedRetrievalSha256: 'a'.repeat(64) } })).status, 422, 'an incomplete retrieval is never stored');
-    const added = await s.ok('POST', base, { ...draft, suite: { suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: p.retrievalSha256 } });
+    assert.equal((await s.raw('POST', base, { ...draft, suite: { planId: 500, suite: SUITE, caseIds: [CASE.shared], expectedRetrievalSha256: 'a'.repeat(64) } })).status, 422, 'an incomplete retrieval is never stored');
+    const added = await s.ok('POST', base, { ...draft, suite: { planId: 500, suite: SUITE, caseIds: [CASE.clean], expectedRetrievalSha256: p.retrievalSha256 } });
     const item = added.resources.find((r: Json) => r.resourceId === added.resourceId);
     assert.equal(item.status, 'draft');
     assert.equal(item.content.type, 'ado-suite');
@@ -936,7 +1071,7 @@ describe('R.8B-B2 existing ADO test suite resource routes', () => {
     const edit = { expectedRevision: added.revision, expectedResourceRevision: 1, title: draft.title, stages: draft.stages };
     assert.equal((await s.raw('PUT', `${base}/${added.resourceId}`, { ...edit, suite: { caseIds: [CASE.clean], expectedRetrievalSha256: p.retrievalSha256 } })).status, 400, 'no change');
     s.fake.items.get(CASE.clean)!.fields['System.Title'] = 'Open the synthetic widget catalogue (revised)';
-    const fresh = await s.ok('POST', `${base}/ado-suite/retrieve`, { suite: SUITE, caseIds: [CASE.clean] });
+    const fresh = await s.ok('POST', `${base}/ado-suite/retrieve`, { planId: 500, suite: SUITE, caseIds: [CASE.clean] });
     const refreshed = await s.ok('PUT', `${base}/${added.resourceId}`, { ...edit, suite: { caseIds: [CASE.clean], expectedRetrievalSha256: fresh.retrievalSha256 } });
     assert.equal(refreshed.resources[0].currentRevision, 2);
     assert.equal(refreshed.resources[0].status, 'draft');
@@ -945,12 +1080,27 @@ describe('R.8B-B2 existing ADO test suite resource routes', () => {
     assert.deepEqual(s.fake.writes(), [], 'no Azure DevOps write of any kind');
   });
 
+  it('names the plan by ID, validates it live, and refuses a missing plan ID or another plan', async () => {
+    const s = await suiteServer();
+    seedSuite(s.fake);
+    const base = `/api/stories/${STORY}/resources`;
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { suite: SUITE })).status, 400, 'the plan ID is required');
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: '500', suite: SUITE })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/ado-suite/discover`, { planId: 0, suite: SUITE })).status, 400);
+    const other = await s.raw('POST', `${base}/ado-suite/discover`, { planId: 999, suite: SUITE });
+    assert.ok(other.status >= 400 && other.status < 500, other.text);
+    const d = await s.ok('POST', `${base}/ado-suite/discover`, { planId: 500, suite: SUITE });
+    assert.equal(d.source.planId, 500);
+    assert.equal(d.source.planName, 'Example Test Plan', 'the plan name is the one Azure DevOps reports');
+    assert.deepEqual(s.fake.writes(), []);
+  });
+
   it('report an unavailable provider and keep the reviewer allowlist for provider operations', async () => {
     const noPat = await suiteServer({ pat: false });
-    assert.equal((await noPat.raw('POST', `/api/stories/${STORY}/resources/ado-suite/discover`, { suite: SUITE })).status, 503);
+    assert.equal((await noPat.raw('POST', `/api/stories/${STORY}/resources/ado-suite/discover`, { planId: 500, suite: SUITE })).status, 503);
     const outsider = await suiteServer({ actor: 'someone.else' });
     seedSuite(outsider.fake);
-    const r = await outsider.raw('POST', `/api/stories/${STORY}/resources/ado-suite/discover`, { suite: SUITE });
+    const r = await outsider.raw('POST', `/api/stories/${STORY}/resources/ado-suite/discover`, { planId: 500, suite: SUITE });
     assert.equal(r.status, 403);
     assert.equal(outsider.fake.requests.length, 0, 'nothing is requested for an unauthorized actor');
   });
@@ -1143,11 +1293,16 @@ describe('Milestone 4B.4 result publication routes', () => {
     ]);
     const s = await start({ ...o, root: e.root, env: { ...RP_ENV, ...o.env } });
     const base = (a: string) => `/api/stories/${STORY}/runs/${RUN_A}/executions/${e.key.executionId}/attempts/${a}/result-publication`;
+    // A run that was published has recorded its plan; the person confirms that same plan as the run's destination
+    // (through an authorized server when the server under test is not).
+    if (o.actor) await selectDestination(await start({ root: e.root, env: { ...RP_ENV, ...o.env } }));
+    else await selectDestination(s);
     return { e, s, base };
   }
 
   it('shows the local status without contacting Azure DevOps, and validates the attempt', async () => {
     const { s, base } = await seeded();
+    const requestsBefore = s.fake.requests.length;
     const x1 = await s.ok('GET', base('X001'));
     assert.equal(x1.publishable, false);
     assert.match(x1.reason, /no Passed or Failed/);
@@ -1155,7 +1310,7 @@ describe('Milestone 4B.4 result publication routes', () => {
     assert.equal(x2.publishable, true);
     assert.equal(x2.preview.live, false);
     assert.deepEqual([x2.writesEnabled, x2.adoAvailable, x2.actorAuthorized], [true, true, true]);
-    assert.equal(s.fake.requests.length, 0);
+    assert.equal(s.fake.requests.length, requestsBefore, 'the local status contacts Azure DevOps not at all');
     assert.equal((await s.raw('GET', base('X1'))).status, 400);
     assert.equal((await s.raw('GET', base('X009'))).status, 404);
   });
@@ -1262,5 +1417,323 @@ describe('Milestone 5 QA report routes', () => {
     const d = await s.raw('GET', `${base}/${rep.reportId}`);
     assert.equal(d.status, 409);
     assert.equal(readFileSync(path.join(dir, rep.file), 'utf8'), 'changed', 'nothing is repaired');
+  });
+});
+
+// ------------------------------------------------------------------------------------------ Stage 4 review experience
+
+describe('Workspace without a configured test plan (plan chosen when publishing)', () => {
+  const envFile = (...extra: string[]): string => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'sm1-noplan-'));
+    writeFileSync(path.join(root, '.env'), ['ADO_ORG=ExampleOrg', 'ADO_PROJECT=ExampleProject', `ADO_PAT=${FAKE_PAT}`, ...extra].join('\n'));
+    return root;
+  };
+
+  it('connects from the environment without a plan, shows none and reports the ignored plan settings by name', async () => {
+    const s = await start({ root: envFile('ADO_PLAN_ID=50', 'ADO_PLAN_NAME=Example Test Plan'), fromEnv: true });
+    const settings = await s.ok('GET', '/api/settings');
+    assert.equal(settings.ado.organization, 'ExampleOrg');
+    assert.equal(settings.ado.project, 'ExampleProject');
+    assert.equal(settings.ado.planId, null);
+    assert.equal(settings.ado.planName, null);
+    assert.equal(settings.ado.patConfigured, true);
+    assert.equal(settings.adoError, null);
+    assert.equal(settings.adoWarnings.length, 1);
+    assert.match(settings.adoWarnings[0], /ADO_PLAN_ID, ADO_PLAN_NAME are set but ignored/);
+    assert.ok(!JSON.stringify(settings).includes('Example Test Plan'), 'the ignored plan name is not echoed');
+  });
+
+  it('refuses the features that need a test plan, and keeps the plan-free ones available', async () => {
+    const s = await start({ root: envFile(), fromEnv: true });
+    writeRun(s.config, RUN_A);
+    const hierarchy = await s.raw('GET', `${runBase}/ado-target/hierarchy`);
+    assert.equal(hierarchy.status, 409);
+    assert.equal(hierarchy.json.code, 'ado-target-not-selected');
+    assert.match(hierarchy.json.error, /No Azure DevOps test plan and suite are selected/);
+    // A suite lookup names its plan by ID (validated live); without one nothing is requested.
+    const suite = await s.raw('POST', `/api/stories/${STORY}/resources/ado-suite/discover`, { suite: 503 });
+    assert.equal(suite.status, 400);
+    assert.match(suite.json.error, /planId/);
+    const sources = await s.ok('GET', `/api/stories/${STORY}/resources`);
+    assert.equal(sources.documentSources.find((d: { source: string }) => d.source === 'ado-wiki').available, true, 'a wiki page needs no test plan');
+  });
+
+  it('reports no warning when no plan setting is present', async () => {
+    const s = await start({ root: envFile(), fromEnv: true, env: { ADO_PLAN_ID: '', ADO_PLAN_NAME: '' } });
+    assert.deepEqual((await s.ok('GET', '/api/settings')).adoWarnings, []);
+  });
+});
+
+describe('Stage 4 review experience routes', () => {
+  /** name -> bytes hash of every file below a folder, to prove the routes write nothing. */
+  const treeHashes = (dir: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const f of readdirSync(dir, { recursive: true }) as string[]) {
+      const p = path.join(dir, f);
+      if (statSync(p).isFile()) out[f] = createHash('sha256').update(readFileSync(p)).digest('hex');
+    }
+    return out;
+  };
+
+  it('serves traceability from the stored record, or computes it in memory, and writes nothing', async () => {
+    const s = await start();
+    await workspace(s);
+    const before = treeHashes(s.config.artifactRoot);
+    const computed = await s.ok('GET', `${runBase}/workspace/traceability`);
+    assert.equal(computed.source, 'computed');
+    assert.match(computed.notes.join(' '), /no stored traceability/);
+    assert.equal(computed.record.kind, 'requirement-traceability');
+    assert.equal(computed.record.targets.length, 5);
+    assert.ok(!JSON.stringify(computed).includes(s.config.artifactRoot), 'no filesystem path in the response');
+    assert.deepEqual(treeHashes(s.config.artifactRoot), before, 'a computed view writes nothing');
+
+    writeTraceability(s.config.artifactRoot, STORY, RUN_A);
+    const stored = treeHashes(s.config.artifactRoot);
+    const served = await s.ok('GET', `${runBase}/workspace/traceability`);
+    assert.equal(served.source, 'stored');
+    assert.deepEqual(served.notes, []);
+    assert.equal(served.record.runId, RUN_A);
+    assert.deepEqual(treeHashes(s.config.artifactRoot), stored);
+
+    // A stored record that names another run, or inputs that no longer match, is not used.
+    const file = path.join(s.config.artifactRoot, 'appendix', String(STORY), RUN_A, 'traceability.json');
+    const rec = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify({ ...rec, inputs: { ...rec.inputs, testCases: { file: 'test-cases.json', sha256: '0'.repeat(64) } } }));
+    const mismatch = await s.ok('GET', `${runBase}/workspace/traceability`);
+    assert.equal(mismatch.source, 'computed');
+    assert.match(mismatch.notes.join(' '), /does not match this run/);
+    writeFileSync(file, '{ not json');
+    const broken = await s.ok('GET', `${runBase}/workspace/traceability`);
+    assert.equal(broken.source, 'computed');
+    assert.match(broken.notes.join(' '), /could not be read safely/);
+  });
+
+  it('refuses traceability for a run whose artifacts fail their hashes, an unknown run and a bad ID', async () => {
+    const s = await start();
+    await workspace(s);
+    writeFileSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'test-cases.json'), '{"tampered":true}');
+    const t = await s.raw('GET', `${runBase}/workspace/traceability`);
+    assert.equal(t.status, 404);
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/20260101T000000Z-ffffff/workspace/traceability`)).status, 404);
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/..%2F..%2Fx/workspace/traceability`)).status, 400);
+    assert.equal((await s.raw('POST', `${runBase}/workspace/traceability`, {})).status, 404, 'read-only: no write verb exists');
+  });
+
+  it('exports only approved, importable cases as CSV; a rejected case is absent and nothing is written', async () => {
+    const s = await start();
+    let v = await workspace(s);
+    assert.equal((await s.raw('GET', `${runBase}/workspace/export.csv`)).status, 409, 'nothing approved yet');
+    v = await approveCase(s, v, 'TC-001');
+    v = await approveCase(s, v, 'TC-002');
+    v = await approveCase(s, v, 'TC-003');
+    v = await s.ok('POST', `${runBase}/workspace/cases/TC-003/exclude`, { expectedRevision: v.workspace.revision, reason: 'Does not apply to this release.' });
+    assert.equal(caseOf(v, 'TC-003').approval, null, 'rejecting an approved case clears its approval');
+    const before = treeHashes(s.config.artifactRoot);
+    const summary = await s.ok('GET', `${runBase}/workspace/export`);
+    assert.deepEqual(summary.included, ['TC-001']);
+    assert.equal(summary.csv, undefined, 'the summary carries no file content');
+    assert.equal(summary.skipped.length, 1);
+    assert.equal(summary.skipped[0].localCaseId, 'TC-002', 'an extension of an existing ADO case is not exported');
+    assert.equal(summary.notApproved, 3);
+    const d = await s.raw('GET', `${runBase}/workspace/export.csv`);
+    assert.equal(d.status, 200);
+    assert.match(String(d.headers['content-type']), /^text\/csv/);
+    assert.equal(d.headers['content-disposition'], `attachment; filename="gatekeeper-${STORY}-${RUN_A}-test-cases.csv"`);
+    assert.equal(d.headers['cache-control'], 'no-store');
+    assert.equal(d.headers['x-content-type-options'], 'nosniff');
+    assert.ok(d.text.includes('Synthetic case 1'));
+    assert.ok(!d.text.includes('Synthetic case 3') && !d.text.includes('Extend existing widget'));
+    assert.ok(!d.text.includes(ACTOR) && !d.text.includes(s.config.artifactRoot) && !d.text.includes(FAKE_PAT));
+    assert.deepEqual(treeHashes(s.config.artifactRoot), before, 'exporting writes nothing');
+    assert.equal(s.fake.requests.length, 0, 'no ADO request');
+    assert.equal(s.claude.requests.length, 0);
+  });
+
+  it('exports the edited content, and an edit withdraws the approval so the case drops out', async () => {
+    const s = await start();
+    let v = await workspace(s);
+    v = await approveCase(s, v, 'TC-001');
+    const c = caseOf(v, 'TC-001');
+    const edited = await s.ok('PUT', `${runBase}/workspace/cases/TC-001`, { expectedRevision: v.workspace.revision, expectedCaseRevision: c.revision, content: { ...c.case, title: 'Edited by the reviewer' } });
+    assert.equal(caseOf(edited, 'TC-001').approval, null);
+    assert.equal((await s.raw('GET', `${runBase}/workspace/export.csv`)).status, 409, 'the edited case is no longer approved');
+    const e = caseOf(edited, 'TC-001');
+    const again = await approveCase(s, edited, 'TC-001');
+    assert.equal(caseOf(again, 'TC-001').revision, e.revision);
+    assert.match((await s.raw('GET', `${runBase}/workspace/export.csv`)).text, /Edited by the reviewer/);
+  });
+
+  it('keeps rejected cases out of the publication plan, and rejection stays audited and restorable', async () => {
+    const s = await start();
+    let v = await workspace(s);
+    v = await approveCase(s, v, 'TC-001');
+    v = await approveCase(s, v, 'TC-003');
+    const reason = 'Out of scope for this release.';
+    assert.equal((await s.raw('POST', `${runBase}/workspace/cases/TC-003/exclude`, { expectedRevision: v.workspace.revision, reason: 'short' })).status, 400, 'a reason is required');
+    v = await s.ok('POST', `${runBase}/workspace/cases/TC-003/exclude`, { expectedRevision: v.workspace.revision, reason });
+    assert.equal(caseOf(v, 'TC-003').state, 'Excluded');
+    assert.equal(caseOf(v, 'TC-003').exclusion.reason, reason);
+    await s.ok('PUT', `${runBase}/workspace/destination`, { expectedRevision: v.workspace.revision, destination: { suite: 503 } });
+    await selectDestination(s);
+    const p = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
+    assert.ok(p.plan.excluded.some((x: Json) => x.localCaseId === 'TC-003'));
+    assert.ok(!JSON.stringify(p.plan.cases).includes('TC-003'), 'a rejected case has no publication operation');
+    const audit = await s.ok('GET', `${runBase}/workspace/audit`);
+    const entry = audit.entries.find((e: Json) => e.action === 'case-excluded');
+    assert.ok(entry, 'the rejection is in the existing audit trail');
+    assert.equal(entry.actor, ACTOR);
+    assert.equal(audit.chainValid, true);
+    const ws = await s.ok('GET', `${runBase}/workspace`);
+    const restored = await s.ok('POST', `${runBase}/workspace/cases/TC-003/restore`, { expectedRevision: ws.workspace.revision });
+    assert.notEqual(caseOf(restored, 'TC-003').state, 'Excluded');
+    assert.equal(caseOf(restored, 'TC-003').approval, null, 'a restored case has no decision');
+  });
+});
+
+// ------------------------------------------------------------------------------------------ several Azure DevOps projects
+
+describe('Workspace with several configured Azure DevOps projects', () => {
+  // The dictionary form replaces the single-project keys, which the harness sets by default.
+  const MULTI_ENV = { ADO_PROJECT: '', ADO_PLAN_ID: '', ADO_PLAN_NAME: '', ADO_PROJECTS: 'Alpha,Beta', ADO_PLAN_IDS: '{"Alpha":"501","Beta":"502"}', ADO_PLAN_NAMES: '{"Alpha":"Alpha Plan","Beta":"Beta Plan"}' };
+  const services = () => Object.fromEntries([['Alpha', 501], ['Beta', 502]].map(([project, planId]) => [String(project).toLowerCase(), {
+    tmConfig: { organization: 'ExampleOrg', project: String(project), planId: Number(planId), expectedPlanName: `${project} Plan`, pat: FAKE_PAT, allowWrites: false } as TestManagementConfig,
+    client: new AdoClient({ organization: 'ExampleOrg', project: String(project), pat: FAKE_PAT }, { fetch: new PublishFake().fetch as typeof fetch, sleep: async () => {} }),
+  }]));
+  const startMulti = () => start({ env: MULTI_ENV, projectServices: services() });
+  const urlOf = (project: string, id = STORY) => `https://dev.azure.com/ExampleOrg/${project}/_workitems/edit/${id}`;
+  /** A stored run; `project` is what its manifest records as inputProject (undefined: a historical run that records none). */
+  const record = (s: S, runId: string, project?: string): void => {
+    const dir = writeRun(s.config, runId);
+    if (project === undefined) return;
+    const file = path.join(dir, 'manifest.json');
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), inputProject: project }));
+  };
+  const runsUrl = `/api/stories/${STORY}/runs`;
+
+  it('lists every project, and reports the plan of the project the open story belongs to', async () => {
+    const s = await startMulti();
+    const neutral = await s.ok('GET', '/api/settings');
+    assert.equal(neutral.multiProject, true);
+    assert.deepEqual(neutral.adoProjects, [{ project: 'Alpha' }, { project: 'Beta' }]);
+    assert.equal(neutral.ado, null);
+    assert.match(neutral.adoError, /full URL/);
+    for (const [project, planId] of [['Alpha', 501], ['Beta', 502]] as const) {
+      const r = await s.raw('GET', '/api/settings', undefined, { adoProject: project });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.ado.project, project);
+      assert.equal(r.json.ado.planId, planId);
+      assert.equal(r.json.ado.planName, `${project} Plan`);
+      assert.equal(r.json.storyScope.project, project);
+    }
+    assert.equal((await s.raw('GET', '/api/settings', undefined, { adoProject: 'Gamma' })).json.code, 'ado-project-unconfigured');
+    assert.ok(!everything(JSON.stringify(neutral)).includes(FAKE_PAT), 'the PAT never appears');
+  });
+
+  it('never guesses a project from a bare ID, and takes it from the URL', async () => {
+    const s = await startMulti();
+    const bare = await s.raw('POST', '/api/story/resolve', { input: String(STORY) });
+    assert.equal(bare.status, 409);
+    assert.equal(bare.json.code, 'ado-project-required');
+    const beta = await s.raw('POST', '/api/story/resolve', { input: urlOf('beta') });
+    assert.equal(beta.status, 200);
+    assert.equal(beta.json.project, 'Beta', 'the configured spelling');
+    assert.equal(beta.json.input, urlOf('Beta'));
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: urlOf('Gamma') })).status, 400);
+    assert.equal(s.fake.requests.length, 0);
+  });
+
+  it('uses the project recorded by the story\'s runs, and refuses a different selection', async () => {
+    const s = await startMulti();
+    record(s, RUN_A, 'Alpha');
+    const bare = await s.raw('POST', '/api/story/resolve', { input: String(STORY) });
+    assert.equal(bare.status, 200);
+    assert.equal(bare.json.project, 'Alpha');
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: urlOf('Beta') })).json.code, 'ado-project-mismatch');
+    assert.equal((await s.raw('GET', runsUrl)).status, 200, 'the stored evidence settles the project');
+    assert.equal((await s.raw('GET', runsUrl, undefined, { adoProject: 'Alpha' })).status, 200);
+    const wrong = await s.raw('GET', runsUrl, undefined, { adoProject: 'Beta' });
+    assert.equal(wrong.status, 409);
+    assert.equal(wrong.json.code, 'ado-project-mismatch');
+    assert.equal((await s.raw('GET', `${runsUrl}/${RUN_A}`, undefined, { adoProject: 'Beta' })).status, 409);
+    assert.equal((await s.raw('GET', `${runsUrl}/${RUN_A}`)).status, 200);
+  });
+
+  it('requires an explicit selection for a historical run that records no project, and then accepts it', async () => {
+    const s = await startMulti();
+    record(s, RUN_A);
+    const none = await s.raw('GET', runsUrl);
+    assert.equal(none.status, 409);
+    assert.equal(none.json.code, 'ado-project-required');
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: String(STORY) })).json.code, 'ado-project-required');
+    assert.equal((await s.raw('GET', runsUrl, undefined, { adoProject: 'Beta' })).status, 200);
+  });
+
+  it('refuses runs that disagree, and evidence that names an unconfigured project', async () => {
+    const s = await startMulti();
+    record(s, RUN_A, 'Alpha');
+    record(s, RUN_B, 'Beta');
+    const ambiguous = await s.raw('GET', runsUrl, undefined, { adoProject: 'Alpha' });
+    assert.equal(ambiguous.status, 409);
+    assert.equal(ambiguous.json.code, 'ado-project-ambiguous');
+    const t = await startMulti();
+    record(t, RUN_A, 'Gamma');
+    assert.equal((await t.raw('GET', runsUrl)).json.code, 'ado-project-unconfigured');
+  });
+
+  it('refuses to start a job for another project than the one the story belongs to, before any session', async () => {
+    const s = await startMulti();
+    record(s, RUN_A, 'Alpha');
+    for (const kind of ['analyze', 'generate']) {
+      const r = await s.raw('POST', `/api/jobs/${kind}`, { input: urlOf('Beta') });
+      assert.equal(r.status, 409);
+      assert.equal(r.json.code, 'ado-project-mismatch');
+      assert.equal((await s.raw('POST', `/api/jobs/${kind}`, { input: String(STORY) })).status, 400, 'creating a run needs the full URL');
+    }
+    assert.equal((await s.ok('GET', '/api/jobs')).length, 0);
+    assert.equal(s.claude.requests.length, 0, 'no Claude session was started');
+  });
+
+  it('needs an explicit project for project-level reads and keeps one story-less route project-neutral', async () => {
+    const s = await startMulti();
+    assert.equal((await s.raw('GET', '/api/ado/hierarchy')).json.code, 'ado-project-required');
+    assert.equal((await s.raw('GET', '/api/stories')).status, 200);
+    assert.equal((await s.raw('GET', '/api/jobs')).status, 200);
+    assert.equal((await s.raw('GET', '/api/stories/abc/runs')).status, 400);
+  });
+
+  it('fails a job whose root story reports another project than the selected one, and records no run', async () => {
+    const reportedIn = (project: string) => syntheticToolCalls().map((c) => ({ ...c, resultText: (c.resultText ?? '').replace('"System.Id":1001,', `"System.Id":1001,"System.TeamProject":"${project}",`) }));
+    const wrong = { ...outcome(validAnalysis(), { ado: true }), toolCalls: reportedIn('Beta') };
+    const s = await start({ env: MULTI_ENV, projectServices: services(), run: scripted(wrong).run });
+    const job = await s.ok('POST', '/api/jobs/analyze', { input: urlOf('Alpha') });
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'failed');
+    assert.match(String(done.error), /belongs to project "Beta", not "Alpha"/);
+    assert.equal(done.runId ?? null, null);
+    assert.equal(existsSync(path.join(s.config.artifactRoot, String(STORY))), false, 'nothing was recorded for the story');
+    assert.equal((await s.ok('GET', '/api/stories')).length, 0);
+  });
+
+  it('with one enabled project listed in ADO_PROJECTS, serves only that project and needs no selection', async () => {
+    const env = { ADO_PROJECT: '', ADO_PLAN_ID: '', ADO_PLAN_NAME: '', ADO_PROJECTS: 'Alpha', ADO_PLAN_IDS: '{"Alpha":"501"}', ADO_PLAN_NAMES: '{"Alpha":"Alpha Plan"}' };
+    const s = await start({ env, projectServices: { alpha: services().alpha } });
+    const settings = await s.ok('GET', '/api/settings');
+    assert.equal(settings.multiProject, false);
+    assert.deepEqual(settings.adoProjects, [{ project: 'Alpha' }]);
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: String(STORY) })).json.project, 'Alpha');
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: urlOf('alpha') })).json.project, 'Alpha');
+    const other = await s.raw('POST', '/api/story/resolve', { input: urlOf('Beta') });
+    assert.equal(other.status, 400);
+    assert.match(other.json.error, /Only the projects enabled in the configuration/);
+    assert.equal((await s.raw('GET', runsUrl)).status, 200);
+  });
+
+  it('leaves a single configured project exactly as before: the selection header is ignored', async () => {
+    const s = await start();
+    assert.equal((await s.raw('GET', runsUrl, undefined, { adoProject: 'Anything' })).status, 200);
+    const settings = await s.ok('GET', '/api/settings');
+    assert.equal(settings.multiProject, false);
+    assert.equal(settings.ado.project, 'ExampleProject');
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: String(STORY) })).status, 200, 'a bare ID still means the one project');
   });
 });

@@ -9,7 +9,9 @@ import type { GatekeeperConfig } from './config';
 import { buildCoverageMatrix, type CoverageMatrix } from './generate/coverage';
 import { buildSourcePack, coverageTargets, SourcePackError, type SourcePack } from './generate/sourcePack';
 import type { StoryInput } from './input';
+import { buildFetchRecord, buildPlanRecord, describeAppendixError, SessionRecorder, writeAppendixRecords } from './output/appendixArtifacts';
 import { ArtifactRun, newRunId } from './output/artifacts';
+import { writeTraceability } from './output/traceability';
 import { renderReport } from './output/render';
 import { renderTestDesignReport, type StageLine } from './output/renderCases';
 import { generationPrompt, generationSystemPrompt, reviewPrompt, reviewSystemPrompt, type RepairInput } from './prompt';
@@ -68,7 +70,9 @@ function stageLine(label: string, status: string, outcome: ClaudeRunOutcome | nu
  */
 export async function generateForStory(input: StoryInput, config: GatekeeperConfig, command: PipelineCommand, deps: AnalyzeDeps = {}): Promise<GenerateResult> {
   const now = deps.now ?? (() => new Date());
-  const run = deps.run ?? runClaude;
+  // Stage 2: every Claude session of this run (analysis included) is recorded for the appendix plan.
+  const recorder = new SessionRecorder(now);
+  const run = recorder.wrap(deps.run ?? runClaude);
   const startedAt = now();
   const runId = newRunId(startedAt);
   const executable = deps.executable ?? resolveClaudeExecutable(config.claudePath);
@@ -82,7 +86,7 @@ export async function generateForStory(input: StoryInput, config: GatekeeperConf
   const evidenceLine = designEvidence.length ? `\n${RESOURCE_SYSTEM_LINE}` : '';
 
   // Stage 1: fresh analysis. Generation never reuses a dossier from an earlier run.
-  const analyze = await runAnalyzeStage(input, config, deps, runId, startedAt, executable, stageEntries(snapshot, 'analysis'));
+  const analyze = await runAnalyzeStage(input, config, { ...deps, run }, runId, startedAt, executable, stageEntries(snapshot, 'analysis'));
   const { dossier } = analyze;
   const analysis = analyze.validation.analysis;
   const artifacts = deps.writeArtifacts === false ? null : new ArtifactRun(config.artifactRoot, input.storyId, runId);
@@ -101,6 +105,8 @@ export async function generateForStory(input: StoryInput, config: GatekeeperConf
   let review: Review | null = null;
   let reviewIssues: ValidationIssue[] = [];
   let coverage: CoverageMatrix | null = null;
+  let appendixFailure: string | null = null;
+  let traceabilityFailure: string | null = null;
 
   if (analyze.status === 'failed' || analyze.status === 'invalid' || !analysis) {
     statusReasons.push(`analysis stage ${analyze.status}; test design not started`);
@@ -308,6 +314,26 @@ export async function generateForStory(input: StoryInput, config: GatekeeperConf
       ...(snapshot ? { supplementaryResources: manifestResources(snapshot) } : {}),
       files: artifacts.files,
     });
+
+    // Stage 2 appendix (supporting records outside the run folder). Non-fatal: a failure here never changes
+    // the run status, the manifest or any canonical artifact; it is only reported.
+    try {
+      const ctx = { project: config.project.id, storyId: input.storyId, runId, recordedAt: now().toISOString() };
+      const fetchRecord = buildFetchRecord(ctx, dossier, snapshot, artifacts.files);
+      const planRecord = buildPlanRecord({ ...ctx, command, runStatus: status, calls: recorder.calls, files: artifacts.files, sourcePackSha256: pack ? sha256(packText) : null, snapshot });
+      writeAppendixRecords(config.artifactRoot, input.storyId, runId, { fetch: fetchRecord, plan: planRecord });
+    } catch (error) {
+      appendixFailure = describeAppendixError(error);
+    }
+    // Stage 3: deterministic traceability, in the same appendix folder. Also non-fatal. It needs a valid design
+    // (it reads the run back through the hash-verifying loader), so a failed or invalid generation has none.
+    if (designValidation?.valid) {
+      try {
+        writeTraceability(config.artifactRoot, input.storyId, runId, { now });
+      } catch (error) {
+        traceabilityFailure = describeAppendixError(error);
+      }
+    }
   }
 
   const analysisReport = renderReport(dossier, analysis, analyze.validation.issues, analyze.summary) + failureSection(analyze.outcome, 'Analysis runtime failure');
@@ -322,5 +348,11 @@ export async function generateForStory(input: StoryInput, config: GatekeeperConf
   const report = `${command === 'sm1' ? analysisReport : analysisBrief}\n${pack ? testDesignReport : ''}${lastFailure}${reviewFailure}`
     + (statusReasons.length && !pack ? `\n## Test design not run\n\n${statusReasons.map((r) => `- ${r}`).join('\n')}\n` : '');
 
-  return { status, statusReasons, report, artifactDir: artifacts?.dir ?? null, failure, designIssues: designValidation?.issues ?? [], design, review, resources: snapshot ? manifestResources(snapshot) : null };
+  const appendixNotes = [
+    ...(appendixFailure ? [`Appendix artifacts were not written: ${appendixFailure}. The run itself and its canonical artifacts are unaffected.`] : []),
+    ...(traceabilityFailure ? [`The traceability record was not written: ${traceabilityFailure}. The run itself and its canonical artifacts are unaffected.`] : []),
+  ];
+  const appendixNote = appendixNotes.length ? `\n## Appendix artifacts\n\n${appendixNotes.map((n) => `- ${n}`).join('\n')}\n` : '';
+
+  return { status, statusReasons, report: report + appendixNote, artifactDir: artifacts?.dir ?? null, failure, designIssues: designValidation?.issues ?? [], design, review, resources: snapshot ? manifestResources(snapshot) : null };
 }

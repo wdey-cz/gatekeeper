@@ -36,7 +36,10 @@ function descendants(h: SuiteHierarchy, id: number): SuiteNode[] {
   const out: SuiteNode[] = [];
   const stack = [id];
   while (stack.length) {
-    const cur = h.suites.find((s) => s.id === stack.pop());
+    // Pop once per iteration. (Popping inside the `find` callback discarded the stack after the first comparison, so
+    // only a suite at the start of the list had any descendants.)
+    const next = stack.pop();
+    const cur = h.suites.find((s) => s.id === next);
     if (!cur) continue;
     for (const child of cur.childIds) { const c = h.suites.find((s) => s.id === child); if (c) { out.push(c); stack.push(c.id); } }
   }
@@ -76,6 +79,12 @@ export function resolveDestination(input: {
   analysis: Analysis;
   cases: readonly WorkingCase[];
   request: DestinationRequest;
+  /**
+   * The run's selected static parent suite (the destination the person confirmed). When given it replaces the
+   * application-suite derivation: it is the parent of any new suite, and an explicitly chosen suite or parent must
+   * be that suite or one of its descendants.
+   */
+  selectedParent?: { suiteId: number };
 }): Destination {
   const h = input.hierarchy;
   const blockers: string[] = [];
@@ -86,12 +95,22 @@ export function resolveDestination(input: {
     application: input.application,
     configuration: { mode: input.request.configurationIds?.length ? 'explicit' as const : 'inherit' as const, ids: input.request.configurationIds ?? [] },
   };
-  const appSuite = root && input.application
-    ? h.suites.find((s) => s.parentId === root.id && isStaticSuite(s.suiteType) && lc(s.name) === lc(input.application)) ?? null
-    : null;
-  if (!input.application) warnings.push(`The story has no product (${input.productField}); the application suite cannot be derived.`);
-  else if (!appSuite) warnings.push(`No static suite named "${input.application}" directly under the root suite; the application suite could not be derived.`);
+  const selectedNode = input.selectedParent ? h.suites.find((s) => s.id === input.selectedParent!.suiteId) ?? null : null;
+  if (input.selectedParent) {
+    if (!selectedNode) blockers.push(`The selected parent suite ${input.selectedParent.suiteId} does not exist in the plan.`);
+    else if (!isStaticSuite(selectedNode.suiteType)) blockers.push(`The selected parent suite ${selectedNode.id} (${selectedNode.path}) is a ${selectedNode.suiteType}; only a static suite can be the parent.`);
+  }
+  const appSuite = input.selectedParent
+    ? (selectedNode && isStaticSuite(selectedNode.suiteType) ? selectedNode : null)
+    : root && input.application
+      ? h.suites.find((s) => s.parentId === root.id && isStaticSuite(s.suiteType) && lc(s.name) === lc(input.application)) ?? null
+      : null;
+  if (!input.selectedParent) {
+    if (!input.application) warnings.push(`The story has no product (${input.productField}); the application suite cannot be derived.`);
+    else if (!appSuite) warnings.push(`No static suite named "${input.application}" directly under the root suite; the application suite could not be derived.`);
+  }
   const parentSuite = appSuite ? { id: appSuite.id, path: appSuite.path } : null;
+  const inScope = (s: SuiteNode): boolean => !input.selectedParent || (appSuite !== null && (s.id === appSuite.id || descendants(h, appSuite.id).some((d) => d.id === s.id)));
   const result = (d: Omit<Destination, keyof typeof base | 'parentSuite' | 'blockers' | 'warnings'>): Destination => ({ ...base, parentSuite, ...d, blockers, warnings });
   const resolve = (ref: number | string, what: string): SuiteNode | null => {
     try { return resolveSuite(h, ref); } catch (error) {
@@ -108,6 +127,7 @@ export function resolveDestination(input: {
   if (input.request.suite !== undefined) {
     const s = resolve(input.request.suite, 'Destination suite');
     if (s && !isStaticSuite(s.suiteType)) blockers.push(`Suite ${s.id} (${s.path}) is a ${s.suiteType}; cases can only be published to a static suite.`);
+    if (s && !inScope(s)) blockers.push(`Suite ${s.id} (${s.path}) is outside the selected parent suite ${parentSuite?.id ?? input.selectedParent?.suiteId}; choose the selected suite or one of its child suites.`);
     if (s && parentSuite && !s.path.startsWith(`${parentSuite.path}`)) warnings.push(`Suite ${s.path} is outside the application suite ${parentSuite.path}.`);
     return result({ mode: 'existing', suite: s ? { id: s.id, path: s.path } : null, proposedSuite: null, source: 'override', rationale: 'suite selected explicitly' });
   }
@@ -117,6 +137,7 @@ export function resolveDestination(input: {
     const parent = input.request.parentSuite !== undefined ? resolve(input.request.parentSuite, 'Parent suite') : (appSuite ?? null);
     if (!parent) { if (input.request.parentSuite === undefined) blockers.push('No parent suite: give --parent, because the application suite could not be derived.'); }
     else if (!isStaticSuite(parent.suiteType)) blockers.push(`Parent suite ${parent.id} (${parent.path}) is a ${parent.suiteType}; a static suite can only be created under a static suite.`);
+    else if (!inScope(parent)) blockers.push(`Parent suite ${parent.id} (${parent.path}) is outside the selected parent suite ${parentSuite?.id ?? input.selectedParent?.suiteId}; a new suite is created only under the selected suite or one of its child suites.`);
     const existing = parent ? h.suites.find((s) => s.parentId === parent.id && lc(s.name) === lc(name)) : undefined;
     if (existing) {
       if (!isStaticSuite(existing.suiteType)) blockers.push(`A ${existing.suiteType} named "${existing.name}" already exists under ${parent!.path}.`);

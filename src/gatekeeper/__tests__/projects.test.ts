@@ -36,7 +36,7 @@ import { PLAYWRIGHT_MCP_VARIABLES } from '../core/runtime/childEnv';
 import { validDesign } from '../core/__tests__/fixtures/design';
 import { act, check, pcase, plannerOutput, readAction } from '../core/__tests__/fixtures/execution';
 import { outcome, scripted } from '../core/__tests__/fixtures/fakeClaude';
-import { ACTOR, FakeWriter, PublishFake, RUN_A, STORY, writeRun, type Json } from '../core/__tests__/fixtures/publishFakes';
+import { ACTOR, adoTargetsOf, FakeWriter, PublishFake, RUN_A, selectTarget, STORY, writeRun, type Json } from '../core/__tests__/fixtures/publishFakes';
 import { TEST_ENVIRONMENTS } from '../core/__tests__/fixtures/environments';
 import { TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
 import { SANDBOX_DIR, SANDBOX_POLICY, sandboxContext, sandboxRegistry, SM1_PROFILE_DIR, TEST_POLICIES } from './fixtures/sandbox/policy';
@@ -441,7 +441,9 @@ describe('R.4 sandbox project through the real services (fake Claude, fake ADO)'
     const tmConfig: TestManagementConfig = { organization: 'ExampleOrg', project: 'ExampleProject', planId: 500, expectedPlanName: 'Example Test Plan', pat: 'synthetic-not-a-pat', allowWrites: false };
     const client = new AdoClient({ organization: 'ExampleOrg', project: 'ExampleProject', pat: 'synthetic-not-a-pat' }, { fetch: fake.fetch as typeof fetch, sleep: async () => {} });
     const tm = new TestManagementService(client, tmConfig);
-    const planner = new PublicationPlanner({ config: s.config, tmConfig, client, tm, workspaces: s.ws, registry: s.registry });
+    const adoTargets = adoTargetsOf(s.config, client, s.ws, s.registry);
+    await selectTarget(adoTargets, RUN_A);
+    const planner = new PublicationPlanner({ config: s.config, tmConfig, adoTargets, client, tm, workspaces: s.ws, registry: s.registry });
     const plan = await planner.build({ storyId: STORY, runId: RUN_A, request: {}, actor: ACTOR });
     assert.equal(plan.project, 'sandbox');
     assert.ok(plan.cases.length > 0);
@@ -457,7 +459,7 @@ describe('R.4 sandbox project through the real services (fake Claude, fake ADO)'
       }
     }
     assert.equal(fake.writes().filter((w) => w.path !== 'wit/wiql').length, 0, 'planning writes nothing to ADO');
-    const sm1Planner = new PublicationPlanner({ config: { ...s.config, project: sm1() } as Sm1Config, tmConfig, client, tm, workspaces: s.ws, registry: s.registry });
+    const sm1Planner = new PublicationPlanner({ config: { ...s.config, project: sm1() } as Sm1Config, tmConfig, adoTargets, client, tm, workspaces: s.ws, registry: s.registry });
     assert.throws(() => sm1Planner.readPlan(STORY, plan.publicationId), (e: unknown) => e instanceof PublicationError && /belongs to project "sandbox"/.test(e.message));
     void FakeWriter;
   });

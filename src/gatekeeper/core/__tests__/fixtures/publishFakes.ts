@@ -5,7 +5,11 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { AdoClient } from '../../../../utils/ado/adoClient';
 import { FakeAdo, json, type RecordedRequest } from '../../../../utils/ado/__tests__/fakeAdo';
+import { AdoTargetService } from '../../publish/adoTarget';
+import type { RegistryStore } from '../../publish/registry';
+import type { WorkspaceService } from '../../publish/workspace';
 import { harvestDossier } from '../../ado/harvest';
 import { loadConfig, type Sm1Config } from '../../config';
 import { buildStepsXml, INVERSE_REL } from '../../publish/adoFormat';
@@ -14,7 +18,7 @@ import { LINK_TOOL, WRITE_TOOL } from '../../publish/plan';
 import { validateAnalysis } from '../../validation/analysis';
 import { validDesign, validReview } from './design';
 import { syntheticToolCalls, validAnalysis } from './synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './target';
 
 export type Json = Record<string, any>;
 export const STORY = 1001;
@@ -34,7 +38,7 @@ export function newRepo(env: Record<string, string> = {}): { root: string; confi
 
 export function writeRun(config: Sm1Config, runId: string, opts: { design?: Json; review?: Json | null; status?: string; stage?: string; mutateDossier?: (d: Json) => void } = {}): string {
   const limits = loadConfig(TEST_TARGET_ENV, process.cwd()).limits;
-  const dossier = harvestDossier(syntheticToolCalls(), { rootId: STORY, limits, target: TEST_TARGET, retrievedAt: '2026-01-01T00:00:00.000Z' });
+  const dossier = harvestDossier(syntheticToolCalls(), { rootId: STORY, limits, target: TEST_TARGET, plan: TEST_PLAN, retrievedAt: '2026-01-01T00:00:00.000Z' });
   opts.mutateDossier?.(dossier as unknown as Json);
   const analysis = validateAnalysis(validAnalysis(), dossier).analysis;
   assert.ok(analysis);
@@ -56,6 +60,24 @@ export function writeRun(config: Sm1Config, runId: string, opts: { design?: Json
   manifest.stages = { review: { status: opts.review === null ? 'failed' : 'complete' } };
   writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
   return dir;
+}
+
+/** The selected destination used by the publication tests: plan 500, with the "Orion" suite as the static parent suite. */
+export const SELECTED_SUITE = 502;
+
+/** The destination service of one test repository: reads Azure DevOps through the fake, authorizes like the Workspace. */
+export function adoTargetsOf(config: Sm1Config, client: AdoClient, workspaces: WorkspaceService, registry: RegistryStore): AdoTargetService {
+  return new AdoTargetService(config, { client, authorize: (a, what, opts) => workspaces.authorize(a, what, opts), registry });
+}
+
+/** Selects the destination of a run exactly as a person would: preview, then confirm with the plan name typed back. */
+export async function selectTarget(adoTargets: AdoTargetService, runId: string, opts: { storyId?: number; planId?: number; suiteId?: number; actor?: string } = {}) {
+  const storyId = opts.storyId ?? STORY;
+  const planId = opts.planId ?? 500;
+  const suiteId = opts.suiteId ?? SELECTED_SUITE;
+  const current = adoTargets.read(storyId, runId);
+  const p = await adoTargets.preview(storyId, runId, { planId, suiteId });
+  return adoTargets.select(storyId, runId, { actor: opts.actor ?? ACTOR, planId, suiteId, expectedPreviewSha256: p.previewSha256, typedPlanName: p.planName, expectedRevision: current?.revision ?? 0 });
 }
 
 export interface Item { rev: number; fields: Record<string, unknown>; relations: Array<{ rel: string; url: string; attributes?: Record<string, unknown> }> }

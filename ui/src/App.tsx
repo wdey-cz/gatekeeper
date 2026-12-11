@@ -1,9 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { ApiError, get, post, setActiveProjectId, type Job, type JobLog, type RunSummary, type Settings } from './api';
+import { ApiError, get, post, setActiveAdoProject, setActiveProjectId, type Job, type JobLog, type RunSummary, type Settings } from './api';
 import { Badge, ErrorBox, fmtDuration, fmtTime, KV, Notice, Spinner, Status, useAction, useLoad } from './components';
-import { OverviewTab } from './tabs/OverviewTab';
-import { AnalyzeTab } from './tabs/AnalyzeTab';
+import { RunDetailsTab } from './tabs/RunDetailsTab';
 import { GenerateTab } from './tabs/GenerateTab';
 import { ReviewTab } from './tabs/ReviewTab';
 import { CoverageTab } from './tabs/CoverageTab';
@@ -39,21 +38,25 @@ export interface AppContext {
 const Ctx = createContext<AppContext | null>(null);
 export const useApp = (): AppContext => { const c = useContext(Ctx); if (!c) throw new Error('no app context'); return c; };
 
+// Stage 1 (Generate Test Cases): the former Overview, Analyze and Generate tabs are one primary tab, and their
+// detail (run list, progress, source data, AI analysis, diagnostics) lives in Run Details.
 const TABS = [
-  ['overview', 'Overview'], ['analyze', 'Analyze'], ['generate', 'Generate'], ['review', 'Review & Approval'],
-  ['coverage', 'Coverage'], ['publish', 'Publish'], ['execute', 'Execute'], ['results', 'Results'],
+  ['generate', 'Generate Test Cases'], ['review', 'Review & Approval'],
+  ['coverage', 'Coverage'], ['publish', 'Publish'], ['execute', 'Execute'], ['results', 'Results'], ['details', 'Run Details'],
 ] as const;
 export type TabId = (typeof TABS)[number][0];
 
 const TERMINAL = new Set(['completed', 'incomplete', 'failed', 'cancelled']);
-const TAB_CAPABILITY: Partial<Record<TabId, string>> = { analyze: 'analyze', generate: 'generate', review: 'review', coverage: 'review', publish: 'publish', execute: 'execution-plan' };
+const TAB_CAPABILITY: Partial<Record<TabId, string>> = { details: 'analyze', generate: 'generate', review: 'review', coverage: 'review', publish: 'publish', execute: 'execution-plan' };
 
 export function App() {
-  const settings = useLoad(() => get<Settings>('/api/settings'), []);
+  // Settings are reloaded when a story from another Azure DevOps project is opened (the server then reports that project's plan).
+  const [adoProject, setAdoProject] = useState<string | null>(null);
+  const settings = useLoad(() => get<Settings>('/api/settings'), [adoProject]);
   const [storyId, setStoryId] = useState<number | null>(null);
   const [story, setStory] = useState<{ input: string; project: string } | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
-  const [tab, setTab] = useState<TabId>('overview');
+  const [tab, setTab] = useState<TabId>('generate');
   const [version, setVersion] = useState(0);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [logs, setLogs] = useState<Record<string, JobLog[]>>({});
@@ -124,10 +127,12 @@ export function App() {
   const openStory = async () => {
     const r = await resolve.run(() => post<{ storyId: number; project: string; input: string }>('/api/story/resolve', { input }));
     if (!r) return;
+    setActiveAdoProject(r.project);
+    setAdoProject(r.project);
     setStoryId(r.storyId);
     setStory({ input: r.input, project: r.project });
     setRunId(null);
-    setTab('overview');
+    setTab('generate');
   };
 
   // Select the newest run of a newly opened story (opening never starts Claude).
@@ -196,14 +201,13 @@ export function App() {
           ? <Notice tone="info">Project {s.project.displayName} does not provide the {TAB_CAPABILITY[tab]} capability.</Notice>
           : !storyId && tab !== 'execute' && tab !== 'results' ? <StartHint /> : (
           <>
-            {tab === 'overview' && <OverviewTab />}
-            {tab === 'analyze' && <AnalyzeTab />}
             {tab === 'generate' && <GenerateTab />}
             {tab === 'review' && <ReviewTab />}
             {tab === 'coverage' && <CoverageTab />}
             {tab === 'publish' && <PublishTab />}
             {tab === 'execute' && <ExecuteTab />}
             {tab === 'results' && <ResultsTab />}
+            {tab === 'details' && <RunDetailsTab />}
           </>
         )}
       </main>
@@ -272,7 +276,7 @@ function SettingsPanel({ settings: s, loading, onClose }: { settings: Settings |
       {s && <>
         <h3>Azure DevOps</h3>
         {s.ado ? <KV rows={[
-          ['Organization', s.ado.organization], ['Project', s.ado.project], ['Test plan', `${s.ado.planName} (ID ${s.ado.planId})`],
+          ['Organization', s.ado.organization], ['Project', s.ado.project], ['Test plan', s.ado.planName ? `${s.ado.planName} (ID ${s.ado.planId})` : 'not configured: chosen when publishing'],
           ['Personal access token', s.ado.patConfigured ? <Badge tone="ok">configured</Badge> : <Badge tone="warn">not configured</Badge>],
           ['Writes', s.ado.writesEnabled ? <Badge tone="warn">enabled (ADO_ALLOW_WRITES=true)</Badge> : <Badge>disabled: read-only</Badge>],
         ]} /> : <Notice tone="warn">{s.adoError ?? 'Azure DevOps is not configured.'}</Notice>}
@@ -304,6 +308,8 @@ function SettingsPanel({ settings: s, loading, onClose }: { settings: Settings |
         <KV rows={[
           ['Default story', s.defaultStory ? `${s.defaultStory.storyId} (${s.defaultStory.project}, from ${s.defaultStoryEnv})` : s.defaultStoryError ?? `not set (${s.defaultStoryEnv})`],
           ['Stories accepted from', `${s.storyScope.organization} / ${s.storyScope.project} (ADO_ORG, ADO_PROJECT)`],
+          ...(s.adoWarnings?.length ? [['Ignored settings', s.adoWarnings.join(' ')] as [string, string]] : []),
+          ...(s.multiProject && s.adoProjects ? [['Enabled projects', s.adoProjects.map((p) => p.project).join(', ') + '. Open a story with its full URL; its project is checked against this list.'] as [string, string]] : []),
           ['Analysis model', s.models.analysis ?? 'CLI default'], ['Publication model', s.models.publication ?? 'CLI default'],
           ['Max test cases', s.limits.maxTestCases], ['Ticket values in cases', s.limits.allowTicketValues ? 'allowed (GATEKEEPER_ALLOW_TICKET_VALUES)' : 'not allowed'],
           ['Claude timeout', fmtDuration(s.limits.timeoutMs)],

@@ -21,7 +21,7 @@ import { TestManagementService } from '../../../utils/ado/testManagement';
 import type { TestManagementConfig } from '../../../utils/ado/testManagementConfig';
 import { executionDesign, plannerOutput } from '../../core/__tests__/fixtures/execution';
 import { outcome, scripted } from '../../core/__tests__/fixtures/fakeClaude';
-import { ACTOR, FakeWriter, PublishFake, RUN_A, RUN_B, STORY, writeRun, type Json } from '../../core/__tests__/fixtures/publishFakes';
+import { ACTOR, adoTargetsOf, FakeWriter, PublishFake, RUN_A, RUN_B, selectTarget, SELECTED_SUITE, STORY, writeRun, type Json } from '../../core/__tests__/fixtures/publishFakes';
 import { TEST_TARGET_ENV } from '../../core/__tests__/fixtures/target';
 
 export { ACTOR, RUN_A, RUN_B, STORY };
@@ -92,9 +92,11 @@ export async function buildTree(env: Record<string, string> = {}): Promise<Tree>
   const client = new AdoClient({ organization: 'ExampleOrg', project: 'ExampleProject', pat: FAKE_PAT }, { fetch: fake.fetch as typeof fetch, sleep: async () => {} });
   const tm = new TestManagementService(client, tmConfig);
   const registry = new RegistryStore(config.artifactRoot);
-  const planner = new PublicationPlanner({ config, tmConfig, client, tm, workspaces, registry });
+  const adoTargets = adoTargetsOf(config, client, workspaces, registry);
+  await selectTarget(adoTargets, RUN_A);
+  const planner = new PublicationPlanner({ config, tmConfig, adoTargets, client, tm, workspaces, registry });
   const writer = new FakeWriter(fake);
-  const executor = new PublicationExecutor({ config, tmConfig, client, tm, workspaces, registry, planner, writer });
+  const executor = new PublicationExecutor({ config, tmConfig, adoTargets, client, tm, workspaces, registry, planner, writer });
   const approved = async () => {
     const plan = await planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
     assert.deepEqual(plan.blockers, []);
@@ -103,10 +105,10 @@ export async function buildTree(env: Record<string, string> = {}): Promise<Tree>
   };
   const partial = await approved();
   writer.failOps.add('create-TC-003');
-  assert.equal((await executor.apply({ storyId: STORY, publicationId: partial.publicationId, apply: true, actor: ACTOR })).status, 'partial');
+  assert.equal((await executor.apply({ storyId: STORY, publicationId: partial.publicationId, apply: true, actor: ACTOR, confirmSuiteId: SELECTED_SUITE })).status, 'partial');
   writer.failOps.clear();
   const resumed = await approved();
-  assert.equal((await executor.apply({ storyId: STORY, publicationId: resumed.publicationId, apply: true, actor: ACTOR })).status, 'complete');
+  assert.equal((await executor.apply({ storyId: STORY, publicationId: resumed.publicationId, apply: true, actor: ACTOR, confirmSuiteId: SELECTED_SUITE })).status, 'complete');
   const previewOnly = (await planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR })).publicationId;
   const approvedUnapplied = (await approved()).publicationId;
 

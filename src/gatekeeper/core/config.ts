@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { ADO_TARGET_KEYS, loadAdoTarget, type AdoTarget } from '../../utils/ado/testManagementConfig';
+import { ADO_CONFIG_KEYS, legacyPlanSettings, loadAdoProjects, type AdoTarget } from '../../utils/ado/testManagementConfig';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel, withSetting } from '../env';
 import { defaultProjectContext } from '../projects/registry';
 import type { ProjectContext } from '../projects/context';
@@ -117,8 +117,26 @@ export interface GatekeeperConfig {
    * project-specific behavior (applications, environments, fields, namespaces, knowledge) from it.
    */
   project: ProjectContext;
-  /** Organization, project and test plan, from ADO_ORG, ADO_PROJECT, ADO_PLAN_ID and ADO_PLAN_NAME. No defaults. */
+  /**
+   * Organization and project, from ADO_ORG and ADO_PROJECT (or one entry of ADO_PROJECTS). No defaults, and no
+   * test plan: the plan and suite are chosen when publishing and bound to a run. With several configured
+   * projects this property is deliberately unavailable (reading it throws): the project belongs to a story and
+   * comes from `configForStory` (core/adoTargets.ts).
+   */
   target: AdoTarget;
+  /** Every configured target (one entry unless ADO_PROJECTS lists several projects). */
+  targets: readonly AdoTarget[];
+  /**
+   * Names (never values) of legacy test plan settings that are set but ignored (ADO_PLAN_ID, ADO_PLAN_NAME,
+   * ADO_PLAN_IDS, ADO_PLAN_NAMES). They are never used as a default or fallback.
+   */
+  ignoredPlanSettings?: readonly string[];
+  /**
+   * True when the enabled projects are listed in ADO_PROJECTS (even a single one) and on the per-story copy of
+   * several. Then a run recorded for another project is refused when it is loaded, and an analysis whose root
+   * story reports another project is refused before anything is written. Absent for the single-project keys.
+   */
+  multiProject?: boolean;
   artifactRoot: string;
   skillPath: string;
   generation: GenerationConfig;
@@ -180,7 +198,7 @@ function boolFromEnv(env: NodeJS.ProcessEnv, name: string, fallback: boolean): b
  * throw ConfigurationConflictError before anything starts. loadConfig reads canonical keys through this view.
  */
 export function frameworkEnvSources(repoRoot = process.cwd(), env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const keep = (k: string): boolean => k.startsWith('SM1_') || (ADO_TARGET_KEYS as readonly string[]).includes(k);
+  const keep = (k: string): boolean => k.startsWith('SM1_') || (ADO_CONFIG_KEYS as readonly string[]).includes(k);
   const sources = readConfigSources(repoRoot, env);
   const fromFile = Object.fromEntries(Object.entries(sources.dotenv).filter(([k]) => keep(k)));
   return applyResolution({ ...fromFile, ...env }, resolveSettings(sources, aliasesIn('framework')));
@@ -224,10 +242,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = proc
   // Milestone R.4: the generic Gatekeeper skills, with the project's knowledge supplied as data.
   const skill = (name: string) => path.join(repoRoot, '.claude', 'skills', name, 'SKILL.md');
 
-  return {
+  const targets = loadAdoProjects(env);
+  const config: GatekeeperConfig = {
     repoRoot,
     project,
-    target: loadAdoTarget(env),
+    target: targets[0],
+    targets,
+    ignoredPlanSettings: legacyPlanSettings(env),
     artifactRoot,
     skillPath: skill('gatekeeper-analyze'),
     generation: {
@@ -279,4 +300,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = proc
       maxExistingCases: intFromEnv(env, 'SM1_MAX_EXISTING_CASES', 50, 0, 200),
     },
   };
+  if (targets.length > 1) {
+    // Fail closed: no code path may silently use "the first project". A story's configuration names its own target.
+    Object.defineProperty(config, 'target', {
+      enumerable: false,
+      configurable: true,
+      get(): never { throw new Error('Several Azure DevOps projects are configured; the project must come from the story (configForStory).'); },
+    });
+  }
+  // Only the projects listed in ADO_PROJECTS are enabled, so work recorded for any other project is never used.
+  if (targets.length > 1 || Boolean(env.ADO_PROJECTS?.trim())) config.multiProject = true;
+  return config;
 }
