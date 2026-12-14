@@ -111,6 +111,8 @@ export interface ClaudeRunOutcome {
   process: Pick<RunProcessResult, 'exitCode' | 'signal' | 'timedOut' | 'durationMs'>;
   stderrTail: string;
   args: string[];
+  /** Model responses in this session as the stream showed them (null when it showed none). Absent on outcomes built by hand. */
+  llmCalls?: number | null;
 }
 
 // Credential names refused for any Claude process are in childEnv.ts (NEVER_FORWARDED, CREDENTIAL_NAME).
@@ -258,6 +260,7 @@ export async function runClaude(request: ClaudeRunRequest): Promise<ClaudeRunOut
     failure,
     init: collector.init,
     result: collector.result,
+    llmCalls: collector.llmCalls,
     toolCalls: collector.toolCalls,
     process: { exitCode: proc.exitCode, signal: proc.signal, timedOut: proc.timedOut, durationMs: proc.durationMs },
     stderrTail: proc.stderr.slice(-2000),

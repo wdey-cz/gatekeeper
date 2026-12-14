@@ -37,7 +37,7 @@ function newestMtime(dir: string): number {
 async function buildUiIfStale(uiRoot: string, distDir: string): Promise<void> {
   const index = path.join(distDir, 'index.html');
   if (existsSync(index) && statSync(index).mtimeMs >= newestMtime(uiRoot)) return;
-  console.log('Building the UI (ui/ changed since the last build)...');
+  console.log(`Building the UI (${path.basename(uiRoot)}/ changed since the last build)...`);
   const vite = await import('vite');
   await vite.build({ configFile: path.join(uiRoot, 'vite.config.mts'), root: uiRoot, logLevel: 'warn' });
 }
@@ -57,6 +57,24 @@ export function parsePort(raw: string | undefined, name = 'SM1_UI_PORT'): number
 export function resolveUiPort(repoRoot: string, env: NodeJS.ProcessEnv = process.env): number {
   const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
   return parsePort(view.SM1_UI_PORT, settingLabel(view, 'SM1_UI_PORT'));
+}
+
+export type UiVariant = 'v1' | 'v2';
+
+/** The built frontend folder of each variant. Both are served by this one server; there is no standalone frontend server. */
+export const UI_FOLDERS: Readonly<Record<UiVariant, string>> = Object.freeze({ v1: 'ui', v2: 'ui-v2' });
+
+/**
+ * Which frontend the Workspace serves, from GATEKEEPER_UI (legacy alias SM1_UI): unset, empty or `v1` serves `ui/`, `v2` serves
+ * `ui-v2/`. Anything else stops startup with a clear message. Selecting a frontend changes nothing else: the same API, session
+ * cookie, CSRF, Host and Origin checks and CSP apply to both.
+ */
+export function resolveUiVariant(repoRoot: string, env: NodeJS.ProcessEnv = process.env): UiVariant {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_UI;
+  if (raw === undefined || raw === '') return 'v1';
+  if (raw === 'v1' || raw === 'v2') return raw;
+  throw new Error(`${settingLabel(view, 'SM1_UI')} must be v1 or v2 (got "${raw.slice(0, 20)}").`);
 }
 
 function listen(server: http.Server, port: number): Promise<number> {
@@ -83,7 +101,8 @@ export interface WorkspaceOptions {
  */
 export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never> {
   const repoRoot = opts.repoRoot ?? WORKSPACE_REPO_ROOT;
-  const uiRoot = path.join(repoRoot, 'ui');
+  const uiVariant = resolveUiVariant(repoRoot);
+  const uiRoot = path.join(repoRoot, UI_FOLDERS[uiVariant]);
   const distDir = path.join(uiRoot, 'dist');
   const dev = Boolean(opts.dev);
   // Environment first, then .env (only the port setting is used here).

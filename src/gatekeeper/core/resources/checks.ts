@@ -1,4 +1,4 @@
-import { IDENTIFIER_RUN, SENSITIVE_PATTERNS } from '../validation/testDesign';
+import { SENSITIVE_PATTERNS } from '../validation/testDesign';
 import { SECRET_IN_TEXT } from '../../projects/context';
 
 /**
@@ -16,19 +16,18 @@ const CREDENTIAL_FORMS: Array<{ re: RegExp; label: string }> = [
 ];
 
 /**
- * Content checks for human-written text (titles, manual instructions, and the free text of retrieved test
- * cases): credential-like content and the existing sensitive-data patterns are refused; with
- * SM1_ALLOW_TICKET_VALUES not true, record identifiers (long digit runs) are refused too, except the story's
- * own ID. Typed provider metadata (plan, suite and case IDs, revisions) is never passed through here.
- * Returns problems (labels only, never the matched value).
+ * Content checks for human-written and retrieved text (titles, manual instructions, Wiki pages, documents and the free
+ * text of retrieved test cases): credential-like content and the existing sensitive-data patterns (e-mail addresses,
+ * SSN-like and phone numbers, password assignments, tokens, keys) are refused. Returns problems (labels only, never the
+ * matched value).
+ *
+ * Owner decision (2026-12-12): numbers are never refused for their length. Patient IDs, MRNs, appointment and work item
+ * IDs and other test data identifiers are legitimate content and are kept unchanged. The two trailing parameters are
+ * kept so every caller stays source-compatible; they no longer affect the result.
  */
-export function textProblems(text: string, storyId: number, allowTicketValues: boolean): string[] {
+export function textProblems(text: string, _storyId: number, _allowTicketValues: boolean): string[] {
   const out: string[] = [];
   if (SECRET_IN_TEXT.test(text)) out.push('a credential-like assignment');
   for (const { re, label } of [...SENSITIVE_PATTERNS, ...CREDENTIAL_FORMS]) if (re.test(text)) out.push(`a possible ${label}`);
-  if (!allowTicketValues) {
-    const ids = (text.match(IDENTIFIER_RUN) ?? []).filter((d) => d !== String(storyId));
-    if (ids.length) out.push('a record identifier (a number of six or more digits); SM1_ALLOW_TICKET_VALUES is not true, so use a placeholder such as <visit id>');
-  }
   return [...new Set(out)];
 }

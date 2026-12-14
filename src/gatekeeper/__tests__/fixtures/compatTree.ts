@@ -27,23 +27,6 @@ import { TEST_TARGET_ENV } from '../../core/__tests__/fixtures/target';
 export { ACTOR, RUN_A, RUN_B, STORY };
 export const sha = (s: string | Buffer): string => createHash('sha256').update(s).digest('hex');
 
-/** Rewrites a test run's manifest into the production format the writers produce (analyze 1.0 / generate 1.1). */
-function productionManifest(config: Sm1Config, runId: string, stage: 'generate' | 'analyze', keep?: string[]): void {
-  const dir = path.join(config.artifactRoot, String(STORY), runId);
-  const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8')) as Json;
-  const files = (m.files as Array<{ name: string; sha256: string }>).filter((f) => !keep || keep.includes(f.name));
-  for (const f of m.files as Array<{ name: string }>) if (keep && !keep.includes(f.name)) rmSync(path.join(dir, f.name));
-  const common = {
-    status: m.status, storyId: STORY, inputSource: 'id', inputProject: 'ExampleProject', runId,
-    startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:05:00.000Z', sourceRevisions: [],
-    files: files.map((f) => ({ name: f.name, sha256: f.sha256, bytes: statSync(path.join(dir, f.name)).size })),
-  };
-  const manifest = stage === 'generate'
-    ? { schemaVersion: '1.1', command: 'generate', stage: 'generate', statusReasons: [], ...common, stages: m.stages }
-    : { schemaVersion: '1.0', stage: 'analyze', ...common };
-  writeFileSync(path.join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-}
-
 export interface Tree {
   root: string;
   config: Sm1Config;
@@ -68,19 +51,17 @@ async function approveInWorkspace(ws: WorkspaceService, runId: string, id: strin
 
 /**
  * A complete synthetic tree for story 1001:
- * - RUN_A: generation run (manifest 1.1), workspace with approved cases;
+ * - RUN_A: completed pipeline run (run.json and stage outputs), workspace with approved cases;
  *   publications: partial (one create failed), resumed (complete), preview only, approved but never applied;
  *   execution plans: one current (4B.2, data policy 2, read-only approvals) and one legacy (4B.1, no data policy);
- * - RUN_B: analysis-only run (manifest 1.0).
+ * - RUN_B: a run that stopped after the plan stage (incomplete, not reviewable).
  */
 export async function buildTree(env: Record<string, string> = {}): Promise<Tree> {
   const root = mkdtempSync(path.join(os.tmpdir(), 'gk-compat-'));
   const real = loadConfig(TEST_TARGET_ENV, process.cwd());
   const config: Sm1Config = { ...loadConfig({ ...TEST_TARGET_ENV, SM1_AUTHORIZED_REVIEWERS: ACTOR, SM1_TIMEOUT_MS: '60000', ...env }, root), execution: real.execution };
   writeRun(config, RUN_A, { design: executionDesign() });
-  productionManifest(config, RUN_A, 'generate');
   writeRun(config, RUN_B, { stage: 'analyze' });
-  productionManifest(config, RUN_B, 'analyze', ['discovery.json', 'analysis.json']);
 
   const workspaces = new WorkspaceService(config);
   await workspaces.init(STORY, RUN_A, ACTOR);

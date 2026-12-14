@@ -31,6 +31,14 @@ export interface PolicyDataPolicy {
   confirmation: string;
   /** Environments whose application records are declared synthetic by the project owner. Others are Blocked. */
   syntheticEnvironments: readonly string[];
+  /**
+   * Environments (a subset of `syntheticEnvironments`) where the project owner declared that ALL data supplied or proposed for testing is
+   * synthetic, so no per-case or per-item confirmation is required. Absent or empty: every supplied or proposed item needs a person's
+   * confirmation. Credentials, tokens and employee information are never covered by it.
+   */
+  suppliedDataSyntheticEnvironments?: readonly string[];
+  /** The owner's statement and date for `suppliedDataSyntheticEnvironments`. */
+  suppliedDataConfirmation?: string;
   /** Serialized form (for SM1, the frozen DATA_POLICY record, fingerprinted by the R.3 baseline). */
   record: Readonly<Record<string, unknown>>;
   /** Words that suggest (synthetic) person-level content in a planned area or action. */
@@ -47,7 +55,7 @@ export interface PolicyDataPolicy {
 export interface LegacyNamespace {
   /** Records without a project field are this project's, when read from this namespace. */
   untaggedRecords: true;
-  /** Default artifact root, relative to the repository (frozen: artifacts/sm1). */
+  /** Default artifact root, relative to the repository (pipeline_artifacts/sm1 since the Stage A storage change; it held artifacts/sm1 before). */
   artifactRoot: string;
   /** GATEKEEPER_ARTIFACT_ROOT / SM1_ARTIFACT_ROOT may relocate it (R.2 semantics). */
   artifactRootOverride: true;

@@ -370,19 +370,19 @@ describe('Azure DevOps destination of a run: project binding and live re-verific
   it('refuses a run recorded for another project when several projects are configured', async () => {
     const e = setup();
     await e.select();
-    const manifest = path.join(e.config.artifactRoot, String(STORY), RUN_A, 'manifest.json');
-    rewrite(manifest, (m) => { m.inputProject = 'OtherProject'; });
+    const manifest = path.join(e.config.artifactRoot, String(STORY), RUN_A, 'run.json');
+    rewrite(manifest, (m) => { m.adoProject = 'OtherProject'; });
     const multi = new AdoTargetService({ ...e.config, multiProject: true }, { client: e.client, authorize: () => {}, registry: e.registry });
     assert.throws(() => multi.read(STORY, RUN_A), code('invalid-state', /was created for project "OtherProject"/));
     assert.equal(e.svc.read(STORY, RUN_A)!.revision, 1, 'the single-project keys are unchanged');
-    rewrite(manifest, (m) => { m.inputProject = 'exampleproject'; });
+    rewrite(manifest, (m) => { m.adoProject = 'exampleproject'; });
     assert.equal(multi.read(STORY, RUN_A)!.revision, 1, 'project names compare case-insensitively');
   });
 
   it('refuses a run record of another Gatekeeper project', async () => {
     const e = setup();
     await e.select();
-    rewrite(path.join(e.config.artifactRoot, String(STORY), RUN_A, 'manifest.json'), (m) => { m.gatekeeperProject = 'other-project'; });
+    rewrite(path.join(e.config.artifactRoot, String(STORY), RUN_A, 'run.json'), (m) => { m.gatekeeperProject = 'other-project'; });
     assert.throws(() => e.svc.read(STORY, RUN_A), /project/i);
   });
 

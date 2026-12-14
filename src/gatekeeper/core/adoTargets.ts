@@ -37,7 +37,10 @@ export const findTarget = (targets: readonly AdoTarget[], name: string | null | 
 
 export const configuredProjectNames = (targets: readonly AdoTarget[]): string => targets.map((t) => t.project).join(', ');
 
-/** Reads `inputProject` from every run manifest of the story, read-only and contained; links are never followed. */
+/**
+ * Reads the Azure DevOps project recorded by every run of the story (`adoProject` in run.json; `inputProject` in the manifest of a
+ * run kept in the earlier analysis-only layout), read-only and contained; links are never followed.
+ */
 export function readProjectEvidence(artifactRoot: string, storyId: number): ProjectEvidence {
   const tree = new ReadOnlyTree(artifactRoot);
   const storyDir = path.join(artifactRoot, String(storyId));
@@ -47,8 +50,10 @@ export function readProjectEvidence(artifactRoot: string, storyId: number): Proj
   for (const entry of tree.list(storyDir)) {
     if (entry.kind !== 'dir' || !RUN_ID.test(entry.name)) continue;
     runs += 1;
-    const manifest = tree.json(path.join(entry.abs, 'manifest.json'));
-    const value = manifest.state === 'ok' && manifest.value && typeof manifest.value === 'object' ? (manifest.value as Record<string, unknown>).inputProject : undefined;
+    const record = tree.json(path.join(entry.abs, 'run.json'));
+    const fromRecord = record.state === 'ok' && record.value && typeof record.value === 'object' ? (record.value as Record<string, unknown>).adoProject : undefined;
+    const manifest = typeof fromRecord === 'string' ? null : tree.json(path.join(entry.abs, 'manifest.json'));
+    const value = typeof fromRecord === 'string' ? fromRecord : manifest && manifest.state === 'ok' && manifest.value && typeof manifest.value === 'object' ? (manifest.value as Record<string, unknown>).inputProject : undefined;
     if (typeof value === 'string' && PROJECT_NAME.test(value.trim())) {
       const name = value.trim();
       if (!seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);

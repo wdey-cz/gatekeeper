@@ -1,22 +1,17 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import path from 'node:path';
 import { coverageTargets } from '../generate/sourcePack';
-import { loadRun, type LoadedRun } from '../publish/runs';
+import type { Dossier } from '../schemas/dossier';
+import type { TraceabilityData } from '../pipeline/stageData';
 import type { Analysis, SourceRef } from '../schemas/analysis';
 import type { Review } from '../schemas/review';
 import type { CoverageStatus, TestCase, TestDesign } from '../schemas/testDesign';
 import { coverageConcerns, coverageRulesOf, isAssumptionDependent, isBlocked } from '../validation/testDesign';
-import { APPENDIX_DIR, PLAN_FILE, FETCH_FILE } from './appendixArtifacts';
-import { ArtifactRun } from './artifacts';
 
 /**
  * Stage 3: deterministic requirement traceability.
  *
- * `traceability.json` joins the stored requirements (analysis.json), the generated cases
- * (test-cases.json), the independent review (review.json) and coverage.json into a forward map
- * (target -> cases), a reverse map (case -> targets) and a conservative coverage classification.
- * It is a supporting record in the appendix, never a canonical artifact, and it never calls a model.
+ * `buildTraceability` joins the analysis, the generated cases, the independent review and the coverage matrix into a forward map
+ * (target -> cases), a reverse map (case -> targets) and a conservative coverage classification. The pipeline stores it with the
+ * test cases (stage test_generation); it never calls a model. `buildTraceabilityTargets` is the stage that runs before generation.
  *
  * What it can and cannot say:
  * - Declared links are the generation model's assertions. A link, or two AI assessments that agree,
@@ -43,7 +38,6 @@ const HARD_REASONS = [
 const FULL_ONLY_REASONS = ['no-target-source-refs', 'source-refs-uncorroborated', 'no-expected-results'] as const;
 export type TraceReason = (typeof HARD_REASONS)[number] | (typeof FULL_ONLY_REASONS)[number];
 
-const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
 const pct = (n: number, d: number): number | null => (d === 0 ? null : Math.round((n / d) * 1000) / 10);
 
 /**
@@ -260,48 +254,27 @@ export function buildTraceability(i: TraceabilityInput): Record<string, unknown>
   };
 }
 
-const fileRef = (dir: string, name: string, known?: string): FileRef | null => {
-  const p = path.join(dir, name);
-  return existsSync(p) ? { file: name, sha256: known ?? sha256(readFileSync(p)) } : null;
-};
-
-export interface TraceabilityOptions { now?: () => Date }
-
 /**
- * Builds and writes `<artifactRoot>/appendix/<story>/<run>/traceability.json` for one stored run. The run
- * is loaded through `loadRun`, which verifies the manifest hashes and refuses an invalid design. The
- * file is written once: an existing traceability.json is never replaced, and no other appendix file or
- * canonical file is touched.
+ * The traceability stage's data, built before any test case exists: the requirements and scenarios the cases have to cover (with
+ * their source references) and what Azure DevOps linked to the story. It copies no requirement text. The case-to-requirement map
+ * (`buildTraceability`) is built after generation and stored with the test cases.
  */
-export function writeTraceability(artifactRoot: string, storyId: number, runId: string, options: TraceabilityOptions = {}): { file: string; sha256: string } {
-  const run: LoadedRun = loadRun(artifactRoot, storyId, runId);
-  const verified = new Map(run.integrity.map((x) => [x.name, x.actual]));
-  const coverageRaw = existsSync(path.join(run.dir, 'coverage.json')) ? JSON.parse(readFileSync(path.join(run.dir, 'coverage.json'), 'utf8')) as unknown : null;
-  const appendixDir = path.join(artifactRoot, APPENDIX_DIR, String(storyId), runId);
-  const record = buildTraceability({
-    project: typeof run.manifest.gatekeeperProject === 'string' ? run.manifest.gatekeeperProject : 'sm1',
-    storyId,
-    runId,
-    recordedAt: (options.now ?? (() => new Date()))().toISOString(),
-    analysis: run.analysis,
-    design: run.design,
-    review: run.review,
-    manifest: run.manifest,
-    coverage: readCoverageFile(coverageRaw),
-    inputs: {
-      testCases: fileRef(run.dir, 'test-cases.json', verified.get('test-cases.json')),
-      analysis: fileRef(run.dir, 'analysis.json', verified.get('analysis.json')),
-      coverage: fileRef(run.dir, 'coverage.json', verified.get('coverage.json')),
-      review: fileRef(run.dir, 'review.json', verified.get('review.json')),
-      discovery: fileRef(run.dir, 'discovery.json', verified.get('discovery.json')),
-      appendixPlan: fileRef(appendixDir, PLAN_FILE),
-      appendixFetch: fileRef(appendixDir, FETCH_FILE),
+export function buildTraceabilityTargets(dossier: Dossier, analysis: Analysis, coverageRules: 1 | 2): TraceabilityData {
+  return {
+    ruleSet: 'traceability-2',
+    coverageRules,
+    rootId: dossier.rootId,
+    rootRevision: dossier.rootRevision,
+    targets: coverageTargets(analysis).map((t) => ({
+      targetId: t.targetId, kind: t.kind, classification: t.classification, scope: t.scope, inDenominator: t.scope !== 'out', sourceRefs: t.sourceRefs,
+    })),
+    ado: {
+      linkedItems: dossier.items.filter((i) => i.id !== dossier.rootId).map((i) => ({
+        id: i.id, type: i.type, role: i.role,
+        relation: dossier.edges.find((e) => e.toId === i.id || e.fromId === i.id)?.relationType ?? null,
+      })),
+      existingTestCaseIds: dossier.existingCoverage.map((e) => e.testCaseId),
+      linkedToRootTestCaseIds: dossier.existingCoverage.filter((e) => e.linkedToRoot).map((e) => e.testCaseId),
     },
-  });
-  const appendix = new ArtifactRun(path.join(artifactRoot, APPENDIX_DIR), storyId, runId);
-  // The folder may already hold the Stage 2 records (kept untouched) or may not exist (a run that predates Stage 2).
-  mkdirSync(appendix.dir, { recursive: true });
-  if (existsSync(path.join(appendix.dir, TRACEABILITY_FILE))) throw new Error(`${TRACEABILITY_FILE} already exists for run ${runId}; it is never overwritten.`);
-  const written = appendix.writeJson(TRACEABILITY_FILE, record);
-  return { file: TRACEABILITY_FILE, sha256: written.sha256 };
+  };
 }

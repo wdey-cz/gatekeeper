@@ -55,11 +55,11 @@ function sourceLine(s: DocumentSource): string {
 }
 
 /** The exact text sessions receive: attribution, provenance, reading notes, then the whole document. */
-export function renderDocumentText(c: Pick<ExternalDocumentContent, 'document' | 'source' | 'text' | 'notes'>): string {
+export function renderDocumentText(c: Pick<ExternalDocumentContent, 'document' | 'source' | 'text' | 'notes'>, large = false): string {
   const lines = [
     DOCUMENT_ATTRIBUTION,
     `Source: ${sourceLine(c.source)}.`,
-    `Format: ${FORMAT_LABEL[c.document.format]} (reader ${c.document.reader}). The whole document is included; nothing was selected, summarized or truncated.`,
+    `Format: ${FORMAT_LABEL[c.document.format]} (reader ${c.document.reader}). ${large ? 'This is a large document, kept whole and unaltered but split into numbered chunks; a prompt receives its outline and only the chunks that are listed as included.' : 'The whole document is included; nothing was selected, summarized or truncated.'}`,
   ];
   if (c.notes.length) lines.push(`Reading notes: ${c.notes.join(' ')}`);
   return `${lines.join('\n')}\n\n${c.text}`;
@@ -109,7 +109,8 @@ export interface DocumentPreview {
   content: ExternalDocumentContent | null;
 }
 
-interface PreviewOpts { storyId: number; allowTicketValues: boolean }
+/** `allowLarge`: library and run-only documents may exceed one prompt (they are chunked later); the V1 per-story store may not. */
+interface PreviewOpts { storyId: number; allowTicketValues: boolean; allowLarge?: boolean }
 
 function buildPreview(document: ExternalDocumentContent['document'], source: DocumentSource, text: string, notes: string[], opts: PreviewOpts): DocumentPreview {
   const candidate = { document, source, text, notes };
@@ -117,7 +118,9 @@ function buildPreview(document: ExternalDocumentContent['document'], source: Doc
   const data = documentContentProblems(candidate, opts.storyId, opts.allowTicketValues);
   if (data.length) problems.push({ kind: 'data', message: `The document contains ${data.join(', ')}. It is withheld and cannot be stored; this check is heuristic and does not establish that a document is safe or authorized for AI processing.` });
   const rendered = renderDocumentText(candidate);
-  if (rendered.length > DOCUMENT_LIMITS.maxResourceChars) problems.push({ kind: 'limit', message: `The whole document is ${text.length} characters after reading (${rendered.length} with its provenance); at most ${DOCUMENT_LIMITS.maxResourceChars} are supported per resource. Documents are never truncated, split or summarized.` });
+  if (opts.allowLarge) {
+    if (text.length > DOCUMENT_LIMITS.maxChunkedChars) problems.push({ kind: 'limit', message: `The whole document is ${text.length} characters after reading; at most ${DOCUMENT_LIMITS.maxChunkedChars} are supported. Documents are never truncated, split into separate resources or summarized; it was not stored.` });
+  } else if (rendered.length > DOCUMENT_LIMITS.maxResourceChars) problems.push({ kind: 'limit', message: `The whole document is ${text.length} characters after reading (${rendered.length} with its provenance); at most ${DOCUMENT_LIMITS.maxResourceChars} are supported per resource. Documents are never truncated, split or summarized.` });
   const storable = problems.length === 0;
   const content = storable ? ExternalDocumentContent.parse({ type: 'external-document', format: 1, document, source, text, notes, complete: true }) : null;
   return { storable, problems, document, source, notes, text: data.length ? null : rendered, chars: rendered.length, previewSha256: storable ? documentContentKey(candidate) : null, content };

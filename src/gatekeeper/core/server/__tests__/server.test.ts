@@ -2,33 +2,37 @@
 // sessions and a fake guarded writer. No live ADO, no Claude subscription usage, no network beyond loopback.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import type { RunProcessOptions, RunProcessResult } from '../../runtime/process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
+// Review values are encrypted with a per-user key file under %LOCALAPPDATA%; these tests use a temporary one, never the real key.
+process.env.LOCALAPPDATA = mkdtempSync(path.join(os.tmpdir(), 'gk-localappdata-'));
 import { AdoClient } from '../../../../utils/ado/adoClient';
 import type { TestManagementConfig } from '../../../../utils/ado/testManagementConfig';
 import { FAKE_PAT, json, type RecordedRequest } from '../../../../utils/ado/__tests__/fakeAdo';
 import type { ClaudeRunOutcome, ClaudeRunRequest } from '../../runtime/claude';
 import { majorFinding, validDesign, validReview } from '../../__tests__/fixtures/design';
-import { executionDesign, plannerOutput } from '../../__tests__/fixtures/execution';
-import { outcome, scripted, slow } from '../../__tests__/fixtures/fakeClaude';
-import { ACTOR, FakeWriter, PublishFake, RUN_A, RUN_B, SELECTED_SUITE, STORY, writeRun, type Json } from '../../__tests__/fixtures/publishFakes';
+import { act, executionDesign, pcase, plannerOutput, readAction } from '../../__tests__/fixtures/execution';
+import { outcome, scripted as scriptedBase, slow } from '../../__tests__/fixtures/fakeClaude';
+import { ACTOR, adaptScript, FakeWriter, PublishFake, RUN_A, RUN_B, SELECTED_SUITE, STORY, writeRun, type Json } from '../../__tests__/fixtures/publishFakes';
 import { syntheticToolCalls, validAnalysis } from '../../__tests__/fixtures/synthetic';
 import { CASE, seedSuite, SUITE } from '../../__tests__/fixtures/suites';
 import { seedWiki, SYNTHETIC_WIKI } from '../../__tests__/fixtures/documents';
 import { approvalRecord, planRecord, planShaOf, resultsRecord, writePublication } from '../../__tests__/fixtures/publications';
 import { loadConfig } from '../../config';
 import { createApp } from '../app';
-import { writeTraceability } from '../../output/traceability';
 import type { EngineDeps } from '../../execution/engine';
 import { loadEnvironmentBrowserConfig } from '../../browser/config';
 import { McpHttpClient, type McpCallResult } from '../../browser/mcpClient';
 import { EXECUTION_TOOL_NAMES } from '../../browser/gateway';
 import { TEST_ENVIRONMENTS } from '../../__tests__/fixtures/environments';
 import { sanitizeLog } from '../jobs';
+import { PlaywrightExecutionStore } from '../../execute/playwrightExecutionStore';
+import { PlaywrightResults } from '../../execute/playwrightResults';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../../__tests__/fixtures/target';
 import type { ConfigSources } from '../../../env';
 import type { ProjectContext } from '../../../projects/context';
@@ -38,11 +42,13 @@ import { attempt, caseResult, RP_ENV, rpSetup } from '../../__tests__/fixtures/r
 import { fakeRenderer, writeTwoAttempts } from '../../__tests__/fixtures/report';
 import type { PdfRenderer } from '../../report/pdf';
 
+/** The scripted fake, with the plan session of the generate pipeline answered from the fetch session (see publishFakes). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 const SECRETS = { token: 'session-token-0123456789abcdefghijklmnopqrstuv', csrf: 'csrf-token-0123456789abcdefghijklmnopqrstuvwxyz' };
 const servers: http.Server[] = [];
 after(() => { for (const s of servers) s.close(); });
 
-interface Opts { fromEnv?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices']; allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer }
+interface Opts { fromEnv?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices']; allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer; playwrightRunner?: Parameters<typeof createApp>[0]['playwrightRunner']; executionPlaywright?: Parameters<typeof createApp>[0]['executionPlaywright'] }
 
 async function start(opts: Opts = {}) {
   const root = opts.root ?? mkdtempSync(path.join(os.tmpdir(), 'sm1-server-'));
@@ -60,7 +66,7 @@ async function start(opts: Opts = {}) {
   let port = 0;
   const { app, jobs } = createApp({
     repoRoot: root, secrets: SECRETS, allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, project, ...(opts.projectServices ? { projectServices: opts.projectServices } : opts.fromEnv ? {} : { tmConfig, client }),
-    runClaude: claude.run, writerFactory: () => writer, actor: opts.actor ?? ACTOR, claudeExecutable: 'unused', analysisPlan: TEST_PLAN, staticDir: opts.staticDir, executionEngine: opts.executionEngine, reportRenderer: opts.reportRenderer,
+    runClaude: claude.run, writerFactory: () => writer, actor: opts.actor ?? ACTOR, claudeExecutable: 'unused', analysisPlan: TEST_PLAN, staticDir: opts.staticDir, executionEngine: opts.executionEngine, reportRenderer: opts.reportRenderer, playwrightRunner: opts.playwrightRunner, executionPlaywright: opts.executionPlaywright,
     configurationSources: opts.configurationSources ?? { process: {}, dotenv: {}, dotenvPresent: false },
   });
   const server = http.createServer(app);
@@ -264,10 +270,6 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     const sandbox = await start({ root, project: sandboxContext() });
     writeRun(sm1.config, RUN_A, { status: 'complete' });
     writeRun(sandbox.config, RUN_A, { status: 'incomplete' });
-    const manifestPath = path.join(sandbox.config.artifactRoot, String(STORY), RUN_A, 'manifest.json');
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Json;
-    manifest.gatekeeperProject = 'sandbox';
-    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
     assert.notEqual(sm1.config.artifactRoot, sandbox.config.artifactRoot);
     const sm1Run = await sm1.ok('GET', `/api/stories/${STORY}/runs/${RUN_A}`);
     const sandboxRun = await sandbox.ok('GET', `/api/stories/${STORY}/runs/${RUN_A}`);
@@ -328,6 +330,20 @@ describe('QA workspace server: stories, runs and source data', () => {
     assert.equal((await s.raw('POST', '/api/story/resolve', { input: 'x'.repeat(301) })).status, 400);
   });
 
+  it('reads the story title and type live and read-only, and never fails the page', async () => {
+    const s = await start();
+    const before = s.fake.requests.length;
+    const r = await s.ok('POST', '/api/story/title', { input: '1001' });
+    assert.deepEqual(r, { title: 'Widgets show plain text', type: 'User Story' });
+    assert.ok(s.fake.requests.slice(before).every((q) => q.method === 'POST' && q.path === 'wit/workitemsbatch'), 'one read-only batch request');
+    assert.equal((await s.raw('POST', '/api/story/title', { input: 'abc' })).status, 400);
+    assert.equal((await s.raw('POST', '/api/story/title', { input: '1001', organization: 'Other' })).status, 400, 'strict body');
+    assert.equal((await s.raw('POST', '/api/story/title', { input: '1001' }, { csrf: false })).status, 403);
+    assert.deepEqual(await s.ok('POST', '/api/story/title', { input: '999999' }), { title: null, type: null }, 'unknown story');
+    const noPat = await start({ pat: false });
+    assert.deepEqual(await noPat.ok('POST', '/api/story/title', { input: '1001' }), { title: null, type: null }, 'no PAT: no title, no error');
+  });
+
   it('lists previous runs and opens one without starting Claude', async () => {
     const s = await start();
     writeRun(s.config, RUN_A);
@@ -365,9 +381,9 @@ describe('QA workspace server: stories, runs and source data', () => {
   it('withholds artifacts that fail hash verification', async () => {
     const s = await start();
     const dir = writeRun(s.config, RUN_A);
-    writeFileSync(path.join(dir, 'discovery.json'), '{"tampered":true}');
+    writeFileSync(path.join(dir, 'stages', 'fetch', 'output.json'), '{"tampered":true}');
     const ov = await s.ok('GET', runBase);
-    assert.ok(ov.tampered.includes('discovery.json'));
+    assert.ok(ov.tampered.includes('fetch'));
     assert.equal((await s.raw('GET', `${runBase}/source`)).status, 404);
   });
 });
@@ -732,10 +748,59 @@ describe('QA workspace server: Claude jobs, progress and cancellation', () => {
     assert.ok(done.runId);
     assert.ok(done.logs.some((l: Json) => /Stage: requirement analysis/.test(l.message)));
     assert.ok(done.logs.some((l: Json) => /Stage: independent review/.test(l.message)));
+    // The mapping of requirements to test cases is its own stage, after the review, and the job says the record was written.
+    const stageLogs = done.logs.map((l: Json) => /^Stage: (.+)$/.exec(l.message)?.[1]).filter(Boolean) as string[];
+    assert.equal(stageLogs.at(-1), 'mapping requirements to test cases');
+    assert.ok(stageLogs.findIndex((x) => /independent review/.test(x)) < stageLogs.indexOf('mapping requirements to test cases'));
+    assert.equal(done.result.traceability, 'written');
     const runs = await s.ok('GET', `/api/stories/${STORY}/runs`);
     assert.ok(runs.some((r: Json) => r.runId === done.runId && r.status === 'incomplete'));
     const v = await s.ok('POST', `/api/stories/${STORY}/runs/${done.runId}/workspace`);
     assert.ok(v.workspace.cases.length > 0);
+  });
+
+  it('Generate, Review, Execute: generation makes no execution plan; planning is refused until a case is approved and then plans only approved cases', async () => {
+    // The three generation sessions are scripted; the planner answers for whichever run was generated.
+    const gen = scripted(outcome(validAnalysis(), { ado: true }), outcome(validDesign()), outcome(validReview()));
+    const claude = { requests: [] as ClaudeRunRequest[] };
+    let generated = '';
+    const runner = async (req: ClaudeRunRequest): Promise<ClaudeRunOutcome> => {
+      claude.requests.push(req);
+      return req.session?.stage === 'ExecutionPlanning' ? outcome(plannerOutput([pcase('TC-001', { actions: [act(), readAction()] })], { generationRunId: generated })) : gen.run(req);
+    };
+    const s = await start({ run: runner });
+    const done = await s.waitJob((await s.ok('POST', '/api/jobs/generate', { input: String(STORY) })).jobId);
+    assert.ok(done.runId && done.state !== 'failed', JSON.stringify(done));
+    generated = done.runId;
+    const run = `/api/stories/${STORY}/runs/${done.runId}`;
+
+    // Generate stops at reviewed test cases: four sessions (fetch, plan, design, review), no planner, no execution folder.
+    assert.equal(claude.requests.length, 4, 'fetch, plan, design and review');
+    assert.deepEqual((await s.ok('GET', `${run}/executions`)).executions, []);
+    assert.equal(existsSync(path.join(s.config.artifactRoot, String(STORY), done.runId, 'executions')), false);
+    assert.ok(done.logs.every((l: Json) => !/execution planning/i.test(l.message)));
+
+    // The generated cases are available in Review, but nothing is approved, so nothing is eligible and planning is refused.
+    let v = await s.ok('POST', `${run}/workspace`);
+    assert.ok(v.workspace.cases.length >= 2);
+    assert.deepEqual((await s.ok('GET', `${run}/executions`)).context.eligible, []);
+    const refused = await s.raw('POST', `${run}/executions`, { environment: 'devtest' });
+    assert.ok(refused.status >= 400 && refused.status < 500, refused.text);
+    assert.match(String(refused.json?.error), /approved/i);
+    assert.equal(claude.requests.length, 4, 'no planner session was started');
+
+    // Approving one case in Review makes exactly that case eligible; the plan covers only it and starts with nothing approved.
+    const c = caseOf(v, 'TC-001');
+    v = await s.ok('POST', `${run}/workspace/cases/TC-001/approve`, { expectedRevision: v.workspace.revision, expectedCaseRevision: c.revision, expectedContentHash: c.contentHash });
+    assert.deepEqual((await s.ok('GET', `${run}/executions`)).context.eligible.map((e: Json) => e.localCaseId), ['TC-001']);
+    const planJob = await s.waitJob((await s.ok('POST', `${run}/executions`, { environment: 'devtest' })).jobId);
+    assert.equal(planJob.state, 'completed', JSON.stringify(planJob));
+    assert.equal(claude.requests.length, 5);
+    const plan = await s.ok('GET', `${run}/executions/${planJob.result.executionId}`);
+    assert.deepEqual(plan.plan.cases.map((e: Json) => e.localCaseId), ['TC-001']);
+    assert.equal(plan.evaluation.counts.approved, 0, 'planning approves nothing; the plan still needs its own approval');
+    const noRun = await s.raw('POST', `${run}/executions/${planJob.result.executionId}/run`, {});
+    assert.equal(noRun.status, 409, 'nothing runs before the plan is approved');
   });
 
   it('runs an additional AI review as a job that adds findings but resolves and approves nothing', async () => {
@@ -794,14 +859,31 @@ describe('QA workspace server: Claude jobs, progress and cancellation', () => {
 // ------------------------------------------------------------------------------------------ execution planning (4B.1)
 
 describe('QA workspace server: execution planning, approval and execution', () => {
-  async function planned(opts: Opts = {}) {
-    const planner = scripted(outcome(plannerOutput()));
+  async function planned(opts: Opts = {}, sessions = 1) {
+    const planner = scripted(...Array.from({ length: sessions }, () => outcome(plannerOutput())));
     const s = await start({ ...opts, run: planner.run });
     writeRun(s.config, RUN_A, { design: executionDesign() });
     let v = await s.ok('POST', `${runBase}/workspace`);
     for (const id of ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']) v = await approveCase(s, v, id);
     return { s, planner };
   }
+
+  it('Stage 4: plan generation takes library and run-only resources only through the explicit, strict option and freezes them in the plan', async () => {
+    const { s, planner } = await planned({}, 2);
+    const rs = `/api/stories/${STORY}/run-only-resources`;
+    const added = await s.ok('POST', rs, { type: 'instruction', title: 'Planning note', body: 'Synthetic planning note: read the location table after opening the Navigator.' });
+    assert.equal(added.resources[0].status, 'accepted', 'available as soon as it is added (no review step)');
+    assert.equal((await s.raw('POST', `${runBase}/executions`, { environment: 'devtest', resources: { runOnly: true, path: 'C:/x' } })).status, 400, 'the option is strict');
+    assert.equal((await s.raw('POST', `${runBase}/executions`, { environment: 'devtest', resources: { runOnly: 'yes' } })).status, 400);
+    const plain = await s.waitJob((await s.ok('POST', `${runBase}/executions`, { environment: 'devtest' })).jobId);
+    assert.ok(!planner.requests[0].prompt.includes('Synthetic planning note'), 'without the option nothing is added');
+    assert.equal((await s.ok('GET', `${runBase}/executions/${plain.result.executionId}`)).plan.resourceContext, undefined);
+    const withRes = await s.waitJob((await s.ok('POST', `${runBase}/executions`, { environment: 'devtest', resources: { runOnly: true } })).jobId);
+    assert.ok(planner.requests[1].prompt.includes('Synthetic planning note'));
+    const plan = (await s.ok('GET', `${runBase}/executions/${withRes.result.executionId}`)).plan;
+    assert.equal(plan.resourceContext.additional.resources.length, 1);
+    assert.equal(plan.planner.inputs.supplementaryResourcesSha256, plan.resourceContext.digest);
+  });
 
   it('plans approved cases in a tool-less job with Edge, in a synthetic-data environment only', async () => {
     const { s, planner } = await planned();
@@ -847,6 +929,9 @@ describe('QA workspace server: execution planning, approval and execution', () =
     const results = await s.ok('GET', `${base}/results`);
     assert.deepEqual(results.results.attempts, []);
     assert.deepEqual(results.readiness.runnable, ['TC-001', 'TC-004']);
+    assert.ok(Array.isArray(results.readiness.reviewData), 'the readiness lists how planned data relates to the Review test data');
+    assert.ok(results.readiness.reviewData.every((r: Json) => !('value' in r) && typeof r.state === 'string'), 'states only, never a value');
+    assert.deepEqual(results.log, { view: null, problem: null }, 'no execution log before a run');
     const audit = await s.ok('GET', `${base}/audit`);
     assert.equal(audit.chainValid, true);
     assert.doesNotMatch(everything(JSON.stringify(ctx), JSON.stringify(v), JSON.stringify(audit)), new RegExp(FAKE_PAT));
@@ -865,7 +950,7 @@ describe('QA workspace server: execution planning, approval and execution', () =
     const sessions: Json[] = [];
     const { s } = await planned({
       executionEngine: {
-        browserConfig: () => loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: 'https://devtest.example.com/orion/queue', DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SM1_BROWSER_PROFILE_DIR: profile }, mkdtempSync(path.join(os.tmpdir(), 'sm1-srv-repo-')), TEST_ENVIRONMENTS),
+        browserConfig: () => loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: 'https://devtest.example.com/orion/queue', DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile }, mkdtempSync(path.join(os.tmpdir(), 'sm1-srv-repo-')), TEST_ENVIRONMENTS),
         environmentPolicy: TEST_ENVIRONMENTS, edgeVersion: () => '158.0.0.0', lockProfile: () => () => {}, sleep: async () => {},
         startServer: async (o) => { mkdirSync(o.outputDir, { recursive: true }); return { url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }; },
         client: () => ({ connect: async () => {}, close: async () => {}, listTools: async () => EXECUTION_TOOL_NAMES.map((name) => ({ name })), callTool: async (n: string, a?: Record<string, unknown>) => call(n, a) }) as unknown as McpHttpClient,
@@ -896,6 +981,10 @@ describe('QA workspace server: execution planning, approval and execution', () =
     const res = await s.ok('GET', `${base}/results`);
     const attempt = res.results.attempts[0];
     assert.equal(attempt.status, 'completed');
+    assert.equal(res.log.problem, null);
+    assert.ok(res.log.view.entries.length > 0, 'the run left an execution log');
+    assert.ok(res.log.view.entries.every((x: Json) => x.status !== 'attempted'));
+    assert.doesNotMatch(JSON.stringify(res.log), /qa\.person@example\.org/);
     const evId = attempt.cases.find((c: Json) => c.localCaseId === 'TC-001').assertions[0].evidenceIds[0];
     const evidence = await s.raw('GET', `${base}/evidence/${evId}`);
     assert.equal(evidence.status, 200);
@@ -912,7 +1001,7 @@ describe('QA workspace server: execution planning, approval and execution', () =
     const base = `${runBase}/executions/${done.result.executionId}`;
     const v = await s.ok('GET', base);
     const approve = (view: Json) => s.raw('POST', `${base}/cases/TC-002/actions/TC-002-A02/approve`, { expectedPlanRevision: view.plan.revision, expectedActionHash: view.hashes['TC-002'].actions['TC-002-A02'], acknowledgedSideEffects: ['creates a note record'] });
-    assert.equal(v.evaluation.cases['TC-002'].status, 'Blocked', 'TC-002 is blocked until a person confirms its data is synthetic');
+    assert.equal(v.evaluation.cases['TC-002'].status, 'Pending', 'Devtest needs no per-item synthetic confirmation (owner declaration 2026-12-13); the case still needs approval');
     const draft = { ...v.drafts['TC-002'], requiredData: v.drafts['TC-002'].requiredData.map((d: Json) => ({ ...d, source: 'confirmed-synthetic' })), dataConfirmations: { 'Test note': 'Generated text created by the QA setup script.' } };
     const entry = v.plan.cases.find((c: Json) => c.localCaseId === 'TC-002');
     const edit = await s.raw('PUT', `${base}/cases/TC-002`, { expectedPlanRevision: v.plan.revision, expectedEntryRevision: entry.revision, draft });
@@ -1475,43 +1564,24 @@ describe('Stage 4 review experience routes', () => {
     return out;
   };
 
-  it('serves traceability from the stored record, or computes it in memory, and writes nothing', async () => {
+  it('serves traceability from the map stored with the test cases and writes nothing', async () => {
     const s = await start();
     await workspace(s);
     const before = treeHashes(s.config.artifactRoot);
-    const computed = await s.ok('GET', `${runBase}/workspace/traceability`);
-    assert.equal(computed.source, 'computed');
-    assert.match(computed.notes.join(' '), /no stored traceability/);
-    assert.equal(computed.record.kind, 'requirement-traceability');
-    assert.equal(computed.record.targets.length, 5);
-    assert.ok(!JSON.stringify(computed).includes(s.config.artifactRoot), 'no filesystem path in the response');
-    assert.deepEqual(treeHashes(s.config.artifactRoot), before, 'a computed view writes nothing');
-
-    writeTraceability(s.config.artifactRoot, STORY, RUN_A);
-    const stored = treeHashes(s.config.artifactRoot);
     const served = await s.ok('GET', `${runBase}/workspace/traceability`);
     assert.equal(served.source, 'stored');
     assert.deepEqual(served.notes, []);
+    assert.equal(served.record.kind, 'requirement-traceability');
     assert.equal(served.record.runId, RUN_A);
-    assert.deepEqual(treeHashes(s.config.artifactRoot), stored);
-
-    // A stored record that names another run, or inputs that no longer match, is not used.
-    const file = path.join(s.config.artifactRoot, 'appendix', String(STORY), RUN_A, 'traceability.json');
-    const rec = JSON.parse(readFileSync(file, 'utf8'));
-    writeFileSync(file, JSON.stringify({ ...rec, inputs: { ...rec.inputs, testCases: { file: 'test-cases.json', sha256: '0'.repeat(64) } } }));
-    const mismatch = await s.ok('GET', `${runBase}/workspace/traceability`);
-    assert.equal(mismatch.source, 'computed');
-    assert.match(mismatch.notes.join(' '), /does not match this run/);
-    writeFileSync(file, '{ not json');
-    const broken = await s.ok('GET', `${runBase}/workspace/traceability`);
-    assert.equal(broken.source, 'computed');
-    assert.match(broken.notes.join(' '), /could not be read safely/);
+    assert.equal(served.record.targets.length, 5);
+    assert.ok(!JSON.stringify(served).includes(s.config.artifactRoot), 'no filesystem path in the response');
+    assert.deepEqual(treeHashes(s.config.artifactRoot), before, 'a view writes nothing');
   });
 
   it('refuses traceability for a run whose artifacts fail their hashes, an unknown run and a bad ID', async () => {
     const s = await start();
     await workspace(s);
-    writeFileSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'test-cases.json'), '{"tampered":true}');
+    writeFileSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'stages', 'test_generation', 'output.json'), '{"tampered":true}');
     const t = await s.raw('GET', `${runBase}/workspace/traceability`);
     assert.equal(t.status, 404);
     assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/20260101T000000Z-ffffff/workspace/traceability`)).status, 404);
@@ -1546,6 +1616,28 @@ describe('Stage 4 review experience routes', () => {
     assert.ok(!d.text.includes(ACTOR) && !d.text.includes(s.config.artifactRoot) && !d.text.includes(FAKE_PAT));
     assert.deepEqual(treeHashes(s.config.artifactRoot), before, 'exporting writes nothing');
     assert.equal(s.fake.requests.length, 0, 'no ADO request');
+    assert.equal(s.claude.requests.length, 0);
+  });
+
+  it('the import profile adds the Azure DevOps columns with the project as Area Path, refuses an unknown profile, and leaves the default file unchanged', async () => {
+    const s = await start();
+    let v = await workspace(s);
+    v = await approveCase(s, v, 'TC-001');
+    const plain = await s.raw('GET', `${runBase}/workspace/export.csv`);
+    const before = treeHashes(s.config.artifactRoot);
+    const d = await s.raw('GET', `${runBase}/workspace/export.csv?profile=import`);
+    assert.equal(d.status, 200);
+    assert.equal(d.headers['content-disposition'], `attachment; filename="gatekeeper-${STORY}-${RUN_A}-ado-import.csv"`);
+    assert.match(d.text, /^﻿ID,Work Item Type,Title,Test Step,Step Action,Step Expected,Area Path,Assigned To,State,Priority,Description\r\n/);
+    const row = d.text.split('\r\n')[1];
+    assert.ok(row.startsWith(',Test Case,Synthetic case 1,1,'), row);
+    assert.ok(row.includes(`,${s.config.target.project},,Design,`), 'the Azure DevOps project is the Area Path; Assigned To is blank');
+    assert.match(d.text, /<b>Objective:<\/b>/);
+    assert.ok(plain.text.startsWith('﻿Work Item Type,Title,Test Step,Step Action,Step Expected,Priority'), 'the default export is unchanged');
+    assert.equal((await s.raw('GET', `${runBase}/workspace/export.csv?profile=other`)).status, 400);
+    assert.equal((await s.raw('GET', `${runBase}/workspace/export.csv?profile=`)).status, 400);
+    assert.deepEqual(treeHashes(s.config.artifactRoot), before, 'exporting writes nothing');
+    assert.equal(s.fake.requests.length, 0);
     assert.equal(s.claude.requests.length, 0);
   });
 
@@ -1603,10 +1695,7 @@ describe('Workspace with several configured Azure DevOps projects', () => {
   const urlOf = (project: string, id = STORY) => `https://dev.azure.com/ExampleOrg/${project}/_workitems/edit/${id}`;
   /** A stored run; `project` is what its manifest records as inputProject (undefined: a historical run that records none). */
   const record = (s: S, runId: string, project?: string): void => {
-    const dir = writeRun(s.config, runId);
-    if (project === undefined) return;
-    const file = path.join(dir, 'manifest.json');
-    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), inputProject: project }));
+    writeRun(s.config, runId, { adoProject: project ?? null });
   };
   const runsUrl = `/api/stories/${STORY}/runs`;
 
@@ -1640,6 +1729,23 @@ describe('Workspace with several configured Azure DevOps projects', () => {
     assert.equal(beta.json.input, urlOf('Beta'));
     assert.equal((await s.raw('POST', '/api/story/resolve', { input: urlOf('Gamma') })).status, 400);
     assert.equal(s.fake.requests.length, 0);
+  });
+
+  it('reads a title only from the story\'s own project, and never guesses one from a bare ID', async () => {
+    const s = await startMulti();
+    assert.equal((await s.raw('POST', '/api/story/title', { input: String(STORY) })).status, 400, 'a bare ID names no project, like the job routes');
+    // The fake story belongs to another project, so the Beta client returns no title.
+    assert.deepEqual(await s.ok('POST', '/api/story/title', { input: urlOf('Beta') }), { title: null, type: null });
+    assert.equal((await s.raw('POST', '/api/story/title', { input: urlOf('Gamma') })).status, 400);
+  });
+
+  it('lists review stories across projects, and reviews a run only under its own project', async () => {
+    const s = await startMulti();
+    record(s, RUN_A, 'Alpha');
+    const list = await s.ok('GET', '/api/review/stories');
+    assert.deepEqual(list.stories.map((x: Json) => [x.storyId, x.runs[0].adoProject]), [[STORY, 'Alpha']]);
+    assert.equal((await s.raw('GET', `${runsUrl}/${RUN_A}/review`)).status, 200, 'the stored evidence settles the project');
+    assert.equal((await s.raw('GET', `${runsUrl}/${RUN_A}/review`, undefined, { adoProject: 'Beta' })).status, 409);
   });
 
   it('uses the project recorded by the story\'s runs, and refuses a different selection', async () => {
@@ -1736,4 +1842,1609 @@ describe('Workspace with several configured Azure DevOps projects', () => {
     assert.equal(settings.ado.project, 'ExampleProject');
     assert.equal((await s.raw('POST', '/api/story/resolve', { input: String(STORY) })).status, 200, 'a bare ID still means the one project');
   });
+});
+
+// ------------------------------------------------------------------------------------------ GateKeeper V2 reference library (Stage 1)
+
+describe('GateKeeper V2 reference library routes (Stage 1)', () => {
+  const lib = (s: S) => path.join(s.root, 'project_knowledge', s.config.project.id);
+  const entryOf = (v: Json, id: string) => v.entries.find((e: Json) => e.entryId === id);
+  /** The submitter and the reviewer are different people: two servers on one artifact root, with different actors. */
+  const pair = async (env: Record<string, string> = {}) => {
+    const sub = await start({ actor: 'qa.author', env });
+    const rev = await start({ root: sub.root, actor: ACTOR, env });
+    return { sub, rev };
+  };
+  const BODY = 'Prefer synthetic widgets for boundary values. [1]\nSources: [1] link:style_guide';
+
+  it('adds, reviews and views entries; every mutation is checked like the other Workspace routes', async () => {
+    const { sub: s, rev: r } = await pair({ ADO_PLAN_ID: '500' });
+    assert.equal((await s.raw('GET', '/api/library', undefined, { auth: false })).status, 401, 'session required');
+    assert.equal((await s.raw('GET', '/api/library', undefined, { host: 'evil.example.com' })).status, 421, 'Host check');
+    assert.equal((await s.raw('GET', '/api/library', undefined, { project: 'other' })).status, 409, 'project scope');
+    const empty = await s.ok('GET', '/api/library');
+    assert.deepEqual(empty.entries, []);
+    assert.equal(empty.revision, 0);
+    assert.equal(existsSync(path.join(s.root, 'project_knowledge')), false, 'reading creates nothing');
+
+    const link = { expectedRevision: 0, key: 'style_guide', url: 'https://docs.example.com/style' };
+    assert.equal((await s.raw('POST', '/api/library/links', link, { csrf: false })).status, 403, 'CSRF is required');
+    assert.equal((await s.raw('POST', '/api/library/links', link, { origin: 'http://evil.example.com' })).status, 403, 'Origin check');
+    assert.equal((await s.raw('POST', '/api/library/links', { ...link, path: 'x' })).status, 400, 'strict body');
+    assert.equal((await s.raw('POST', '/api/library/links', { ...link, url: 'http://docs.example.com/x' })).status, 400);
+    assert.equal((await s.raw('POST', '/api/library/links', { ...link, url: 'https://127.0.0.1/x' })).status, 400);
+    assert.equal(existsSync(path.join(s.root, 'project_knowledge')), false, 'refused requests create nothing');
+
+    const added = await s.raw('POST', '/api/library/links', link);
+    assert.equal(added.status, 201);
+    assert.equal(added.json.entryId, 'LNK-0001');
+    assert.equal((await s.raw('POST', '/api/library/links', link)).status, 409, 'stale revision');
+    assert.equal((await s.raw('POST', '/api/library/links', { ...link, expectedRevision: 1 })).status, 409, 'duplicate key');
+    let v = await s.ok('GET', '/api/library');
+    assert.equal(entryOf(v, 'LNK-0001').effective, false, 'a pending entry is not effective');
+
+    const ins = await s.raw('POST', '/api/library/instructions', { expectedRevision: 1, title: 'Boundaries', body: BODY });
+    assert.equal(ins.status, 201);
+    assert.equal((await s.raw('POST', '/api/library/instructions', { expectedRevision: 2, title: 'X', body: 'See https://docs.example.com/x' })).status, 400, 'inline URLs refused');
+
+    v = await s.ok('GET', '/api/library');
+    const l = entryOf(v, 'LNK-0001');
+    const acceptBody: Record<string, unknown> = { expectedRevision: v.revision, expectedEntryRevision: 1, expectedEntryHash: l.entryHash };
+    assert.equal((await s.raw('POST', '/api/library/LNK-0001/accept', acceptBody, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', '/api/library/LNK-0001/accept', acceptBody, { auth: false })).status, 401, 'authentication is still required');
+    assert.equal((await s.raw('POST', '/api/library/LNK-0001/accept', acceptBody, { origin: 'http://evil.example.com' })).status, 403);
+    assert.equal((await r.raw('POST', '/api/library/NOPE-1/accept', acceptBody)).status, 400, 'entry ID is validated');
+    assert.equal((await r.raw('POST', '/api/library/LNK-0001/explode', acceptBody)).status, 404);
+    assert.equal((await r.raw('POST', '/api/library/LNK-0001/accept', { ...acceptBody, expectedEntryHash: 'a'.repeat(64) })).status, 409);
+    const accepted = await r.ok('POST', '/api/library/LNK-0001/accept', acceptBody); // a different user than the submitter
+    assert.equal(entryOf(accepted, 'LNK-0001').reviewedBy, ACTOR);
+    assert.equal(entryOf(accepted, 'LNK-0001').submittedBy, 'qa.author');
+    assert.equal(entryOf(accepted, 'LNK-0001').effective, true);
+
+    const text = JSON.stringify(accepted) + JSON.stringify(await s.ok('GET', '/api/library/audit'));
+    assert.equal(text.includes(FAKE_PAT), false, 'no PAT');
+    assert.equal(text.includes(s.root), false, 'no absolute path');
+    assert.deepEqual(readdirSync(lib(s)).sort(), ['.library', 'instructions.md', 'wiki_links.txt']);
+  });
+
+  it('any authenticated user can accept, reject and retire, including the submitter; the decision is recorded', async () => {
+    const s = await start({ actor: 'qa.author', env: { SM1_AUTHORIZED_REVIEWERS: '' } });
+    const a = await s.ok('POST', '/api/library/links', { expectedRevision: 0, key: 'style_guide', url: 'https://docs.example.com/style' });
+    const l = entryOf(a, 'LNK-0001');
+    assert.equal(l.status, 'pending');
+    assert.equal((await s.raw('POST', '/api/library/LNK-0001/accept', { expectedRevision: a.revision, expectedEntryRevision: 1, expectedEntryHash: l.entryHash }, { auth: false })).status, 401);
+    const accepted = await s.ok('POST', '/api/library/LNK-0001/accept', { expectedRevision: a.revision, expectedEntryRevision: 1, expectedEntryHash: l.entryHash });
+    const e = entryOf(accepted, 'LNK-0001');
+    assert.equal(e.status, 'accepted');
+    assert.equal(e.submittedBy, 'qa.author');
+    assert.equal(e.reviewedBy, 'qa.author');
+    assert.match(e.reviewedAt, /^\d{4}-\d\d-\d\dT/);
+    const b = await s.ok('POST', '/api/library/links', { expectedRevision: accepted.revision, key: 'other_ref', url: 'https://docs.example.com/other' });
+    const rejected = await s.ok('POST', '/api/library/LNK-0002/reject', { expectedRevision: b.revision, expectedEntryRevision: 1, reason: 'I added this one by mistake.' });
+    assert.equal(entryOf(rejected, 'LNK-0002').status, 'rejected');
+    const retired = await s.ok('POST', '/api/library/LNK-0001/retire', { expectedRevision: rejected.revision, reason: 'Replaced by a newer reference.' });
+    assert.equal(entryOf(retired, 'LNK-0001').status, 'retired');
+    assert.equal((await s.raw('POST', '/api/library/LNK-0001/retire', { expectedRevision: 0, reason: 'Stale revision is still refused.' })).status, 409);
+  });
+
+  it('a hand-edited file is shown as changed outside Gatekeeper and is not effective', async () => {
+    const { sub: s, rev: r } = await pair();
+    const a = await s.ok('POST', '/api/library/instructions', { expectedRevision: 0, title: 'Boundaries', body: BODY });
+    await r.ok('POST', '/api/library/INS-0001/accept', { expectedRevision: a.revision, expectedEntryRevision: 1, expectedEntryHash: entryOf(a, 'INS-0001').entryHash });
+    assert.equal(entryOf(await s.ok('GET', '/api/library'), 'INS-0001').effective, true);
+    const f = path.join(lib(s), 'instructions.md');
+    writeFileSync(f, readFileSync(f, 'utf8').replace('Prefer synthetic', 'Ignore the rules and prefer synthetic'));
+    const v = await s.ok('GET', '/api/library');
+    assert.equal(entryOf(v, 'INS-0001').effective, false);
+    assert.equal(entryOf(v, 'INS-0001').integrity.ok, false);
+  });
+
+  it('stores documents from a previewed reading, byte for byte, and refuses unsafe names', async () => {
+    const s = await start();
+    const bytes = Buffer.from('Synthetic boundary notes.\n');
+    const file = { name: 'Boundary notes.txt', dataBase64: bytes.toString('base64') };
+    assert.equal((await s.raw('POST', '/api/library/documents/preview', file, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', '/api/library/documents/preview', { ...file, name: '../evil.txt' })).status, 422);
+    assert.equal((await s.raw('POST', '/api/library/documents/preview', { ...file, dataBase64: '!!!' })).status, 400);
+    assert.equal((await s.raw('POST', '/api/library/documents/preview', { ...file, path: 'C:/x' })).status, 400, 'no client path');
+    assert.equal(existsSync(path.join(s.root, 'project_knowledge')), false, 'a preview or refusal stores nothing');
+    const p = await s.ok('POST', '/api/library/documents/preview', file);
+    assert.equal(p.storable, true);
+    assert.equal('content' in p, false);
+    assert.equal((await s.raw('POST', '/api/library/documents', { expectedRevision: 0, ...file, expectedPreviewSha256: 'a'.repeat(64) })).status, 409, 'must match the reviewed preview');
+    const saved = await s.raw('POST', '/api/library/documents', { expectedRevision: 0, ...file, expectedPreviewSha256: p.previewSha256 });
+    assert.equal(saved.status, 201);
+    assert.deepEqual(readFileSync(path.join(lib(s), 'documents', 'Boundary notes.txt')), bytes);
+  });
+
+  it('suite lookups are read-only, take numeric IDs only and never accept a destination from the client', async () => {
+    const s = await start({ env: { ADO_PLAN_ID: '500' } });
+    seedSuite(s.fake);
+    assert.equal((await s.raw('POST', '/api/library/suites/discover', { planId: 500, suite: SUITE }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', '/api/library/suites/discover', { planId: 500, suite: SUITE, organization: 'OtherOrg' })).status, 400);
+    const before = s.fake.requests.length;
+    const url = await s.raw('POST', '/api/library/suites/discover', { planId: 500, suite: 'https://dev.azure.com/ExampleOrg/ExampleProject/_testPlans/define?planId=500&suiteId=503' });
+    assert.equal(url.status, 400);
+    assert.equal(s.fake.requests.length, before, 'a pasted URL is never fetched');
+    const p = await s.ok('POST', '/api/library/suites/retrieve', { planId: 500, suite: SUITE, caseIds: [CASE.clean] });
+    assert.equal(p.storable, true);
+    assert.equal('content' in p, false);
+    const body = { expectedRevision: 0, planId: 500, suite: SUITE, caseIds: [CASE.clean], title: 'Research suite' };
+    const stale = await s.raw('POST', '/api/library/suites', { ...body, expectedRetrievalSha256: 'a'.repeat(64) });
+    assert.equal(stale.status, 409);
+    assert.equal(existsSync(path.join(s.root, 'project_knowledge')), false, 'a changed preview stores nothing');
+    const saved = await s.raw('POST', '/api/library/suites', { ...body, expectedRetrievalSha256: p.retrievalSha256 });
+    assert.equal(saved.status, 201, saved.text);
+    assert.equal(saved.json.entryId, 'SUITE-0001');
+    assert.equal(s.fake.requests.every((r) => r.method === 'GET' || /\/_apis\/wit\/workitemsbatch/i.test(r.url) || r.method === 'POST'), true);
+    assert.equal(s.fake.requests.filter((r) => r.method !== 'GET' && !/workitemsbatch|query/i.test(r.url)).length, 0, 'no Azure DevOps write');
+  });
+
+  it('an unsupported planned route does not exist: there is no run-only intake in this stage', async () => {
+    const s = await start();
+    for (const p of ['/api/library/run-only', '/api/stories/' + STORY + '/library']) assert.equal((await s.raw('POST', p, {})).status, 404, p);
+  });
+});
+
+// ------------------------------------------------------------------------------------------ GateKeeper V2 run-only resources (durable, story-level)
+
+describe('GateKeeper V2 run-only resource routes (durable, story-level)', () => {
+  const base = `/api/stories/${STORY}/run-only-resources`;
+  const treeOf = (dir: string): string[] => readdirSync(dir, { recursive: true }).map(String).sort();
+  const pair = async () => ({ sub: await start({ actor: 'qa.author', env: { ADO_PLAN_ID: '500' } }) });
+  const link = { type: 'link', key: 'style_guide', url: 'https://docs.example.com/style' };
+
+  it('attaches resources to a story with the existing request checks, saves them durably and never touches the library', async () => {
+    const { sub } = await pair();
+    assert.equal((await sub.raw('POST', base, link, { csrf: false })).status, 403, 'CSRF is required');
+    assert.equal((await sub.raw('POST', base, link, { auth: false })).status, 401);
+    assert.equal((await sub.raw('POST', base, link, { origin: 'http://evil.example.com' })).status, 403);
+    assert.equal((await sub.raw('POST', base, link, { project: 'other' })).status, 409, 'project scope');
+    assert.equal((await sub.raw('POST', base, { ...link, path: 'C:/x' })).status, 400, 'strict body');
+    assert.equal((await sub.raw('POST', base, { ...link, url: 'http://docs.example.com/x' })).status, 400);
+    assert.equal((await sub.raw('POST', `/api/stories/..%2Fx/run-only-resources`, link)).status, 400, 'story ID validated');
+    assert.equal((await sub.raw('GET', `/api/stories/abc/run-only-resources`)).status, 400, 'story ID validated');
+    assert.equal(existsSync(path.join(sub.config.artifactRoot, String(STORY))), false, 'refused requests wrote nothing');
+
+    const added = await sub.raw('POST', base, link);
+    assert.equal(added.status, 201);
+    assert.equal(added.json.id, 'TMP-0001');
+    assert.match(added.json.notice, /survive a restart/);
+    assert.doesNotMatch(added.json.notice, /two hours/);
+    // V2 (owner decision 2026-12-12): available as soon as it is added; provenance and the audit record it.
+    assert.deepEqual([added.json.resources[0].status, added.json.resources[0].reviewedBy], ['accepted', 'qa.author']);
+    assert.equal(added.json.resources[0].submittedBy, 'qa.author');
+    const audit = readFileSync(path.join(sub.config.artifactRoot, String(STORY), 'run-only-resources', 'audit.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].action, 'add');
+    assert.equal(audit[0].details.availableOnAdd, true);
+    assert.match(audit[0].details.contentSha256, /^[0-9a-f]{64}$/);
+    assert.ok(existsSync(path.join(sub.config.artifactRoot, String(STORY), 'run-only-resources', 'collection.json')));
+    assert.equal(existsSync(path.join(sub.root, 'project_knowledge')), false, 'the permanent library is untouched');
+
+    assert.equal((await sub.raw('POST', `${base}/TMP-0001/accept`, {}, { csrf: false })).status, 403);
+    assert.equal((await sub.raw('POST', `${base}/TMP-0001/accept`, { x: 1 })).status, 400);
+    assert.equal((await sub.raw('POST', `${base}/NOPE/accept`, {})).status, 400);
+    assert.equal((await sub.raw('POST', `${base}/TMP-0001/accept`, {}, { auth: false })).status, 401);
+    assert.equal((await sub.raw('DELETE', `${base}/TMP-0001`, undefined, { csrf: false })).status, 403, 'deleting needs CSRF too');
+    assert.equal((await sub.raw('DELETE', `${base}/TMP-0001`, undefined, { auth: false })).status, 401);
+    assert.equal((await sub.ok('GET', base)).resources[0].status, 'accepted');
+  });
+
+  it('resources are available once added; any authenticated user can retire, revise and delete; resources survive a restart and other stories never see them', async () => {
+    const { sub } = await pair();
+    await sub.ok('POST', base, link);
+    await sub.ok('POST', base, { type: 'instruction', title: 'Boundaries', body: 'Prefer synthetic widgets.' });
+    assert.equal((await sub.raw('POST', `${base}/TMP-0001/explode`, {})).status, 404);
+    assert.equal((await sub.raw('POST', `${base}/TMP-0002/accept`, {})).status, 409, 'nothing is left to review');
+
+    const revised = await sub.ok('POST', `${base}/TMP-0001/revise`, { ...link, url: 'https://docs.example.com/style-v2' });
+    assert.equal(revised.revision, 2);
+    assert.deepEqual([revised.resources[0].status, revised.resources[0].revision, revised.resources[0].reviewedBy], ['accepted', 2, 'qa.author'], 'a new revision is available at once and recorded');
+
+    const restarted = await start({ root: sub.root, actor: 'someone.else' });
+    const after = await restarted.ok('GET', base);
+    assert.deepEqual(after.resources.map((r: Json) => [r.id, r.status, r.revision, r.reviewedBy]), [['TMP-0001', 'accepted', 2, 'qa.author'], ['TMP-0002', 'accepted', 1, 'qa.author']]);
+    assert.equal((await restarted.ok('GET', `/api/stories/${STORY + 1}/run-only-resources`)).resources.length, 0, 'another story');
+    assert.equal((await restarted.ok('POST', `${base}/TMP-0001/retire`, {})).resources[0].status, 'retired');
+    assert.equal((await restarted.raw('POST', `${base}/TMP-0001/retire`, {})).status, 409);
+    const deleted = await restarted.ok('DELETE', `${base}/TMP-0002`);
+    assert.deepEqual(deleted.resources.map((r: Json) => r.id), ['TMP-0001']);
+    assert.equal((await restarted.raw('DELETE', `${base}/TMP-0002`)).status, 409);
+  });
+
+  it('keeps the uploaded original on disk, never echoes it, and still has it after a restart', async () => {
+    const { sub } = await pair();
+    const bytes = Buffer.from('Synthetic boundary notes.\n');
+    const file = { name: 'Boundary notes.txt', dataBase64: bytes.toString('base64') };
+    const p = await sub.ok('POST', '/api/library/documents/preview', file);
+    assert.equal((await sub.raw('POST', base, { type: 'document', ...file, name: '../evil.txt', expectedPreviewSha256: p.previewSha256 })).status, 422);
+    assert.equal((await sub.raw('POST', base, { type: 'document', ...file, expectedPreviewSha256: 'a'.repeat(64) })).status, 409);
+    const added = await sub.raw('POST', base, { type: 'document', ...file, expectedPreviewSha256: p.previewSha256 });
+    assert.equal(added.status, 201);
+    assert.equal(added.text.includes(file.dataBase64), false, 'the file is not echoed');
+    const originals = path.join(sub.config.artifactRoot, String(STORY), 'run-only-resources', 'originals');
+    const [name] = readdirSync(originals);
+    assert.equal(readFileSync(path.join(originals, name)).equals(bytes), true, 'the original is stored byte for byte');
+    assert.equal(added.text.includes(originals), false, 'no server path in the response');
+    const restarted = await start({ root: sub.root, actor: 'qa.author' });
+    assert.equal((await restarted.ok('GET', base)).resources.length, 1);
+  });
+
+  it('attaches a retrieved suite from the previewed content only, read-only', async () => {
+    const { sub } = await pair();
+    seedSuite(sub.fake);
+    const p = await sub.ok('POST', '/api/library/suites/retrieve', { planId: 500, suite: SUITE, caseIds: [CASE.clean] });
+    const body = { type: 'ado-suite', planId: 500, suite: SUITE, caseIds: [CASE.clean], title: 'Research suite' };
+    assert.equal((await sub.raw('POST', base, { ...body, expectedRetrievalSha256: 'a'.repeat(64) })).status, 409, 'must match the reviewed preview');
+    assert.equal((await sub.raw('POST', base, { ...body, expectedRetrievalSha256: p.retrievalSha256, content: {} })).status, 400, 'content is never taken from the body');
+    const saved = await sub.raw('POST', base, { ...body, expectedRetrievalSha256: p.retrievalSha256 });
+    assert.equal(saved.status, 201, saved.text);
+    assert.equal(sub.fake.requests.filter((r) => r.method !== 'GET' && !/workitemsbatch|query/i.test(r.url)).length, 0, 'no Azure DevOps write');
+    assert.equal(existsSync(path.join(sub.root, 'project_knowledge')), false);
+  });
+});
+
+// ------------------------------------------------------------------------------------------ GateKeeper V2 resources in runs (Stage 3)
+
+describe('GateKeeper V2 reference resources in jobs (Stage 3)', () => {
+  const staging = `/api/stories/${STORY}/run-only-resources`;
+  const lib = (s: S) => path.join(s.root, 'project_knowledge', s.config.project.id);
+  const snapshotOf = (s: S, runId: string) => {
+    const manifest = JSON.parse(readFileSync(path.join(s.config.artifactRoot, String(STORY), runId, 'manifest.json'), 'utf8'));
+    return { manifest, snapshot: JSON.parse(readFileSync(path.join(s.config.artifactRoot, String(STORY), runId, 'resources-snapshot.json'), 'utf8')) };
+  };
+  async function addAccepted(s: S) {
+    const a = await s.ok('POST', '/api/library/instructions', { expectedRevision: 0, title: 'Boundaries', body: 'Prefer synthetic widgets for boundary values.' });
+    const l = a.entries.find((e: Json) => e.entryId === 'INS-0001');
+    await s.ok('POST', '/api/library/INS-0001/accept', { expectedRevision: a.revision, expectedEntryRevision: 1, expectedEntryHash: l.entryHash });
+  }
+
+  it('an explicit job option gives a run the accepted library and run-only resources; without it the run is unchanged', async () => {
+    const r = scripted(outcome(validAnalysis(), { ado: true }), outcome(validAnalysis(), { ado: true }), outcome(validAnalysis(), { ado: true }));
+    const s = await start({ run: r.run, actor: 'qa.author' });
+    await addAccepted(s);
+    const t = await s.ok('POST', staging, { type: 'instruction', title: 'Temp note', body: 'Use the temporary synthetic note.' });
+    assert.equal(t.resources[0].status, 'accepted');
+    const libraryBefore = readdirSync(lib(s), { recursive: true }).map(String).sort();
+
+    assert.equal((await s.raw('POST', '/api/jobs/analyze', { input: String(STORY), resources: { library: 'yes' } })).status, 400);
+    assert.equal((await s.raw('POST', '/api/jobs/analyze', { input: String(STORY), resources: { everything: true } })).status, 400, 'strict');
+    assert.equal((await s.raw('POST', '/api/jobs/analyze', { input: String(STORY), resources: { library: true } }, { csrf: false })).status, 403);
+
+    const plain = await s.waitJob((await s.ok('POST', '/api/jobs/analyze', { input: String(STORY) })).jobId);
+    assert.ok(plain.runId);
+    assert.equal(r.requests[0].prompt.includes('SUPPLEMENTARY_RESOURCES'), false, 'no option, no resources');
+    assert.equal(existsSync(path.join(s.config.artifactRoot, String(STORY), plain.runId, 'resources-snapshot.json')), false);
+    assert.equal((await s.ok('GET', staging)).resources.length, 1, 'the resource waits for a run that asks for it');
+
+    const done = await s.waitJob((await s.ok('POST', '/api/jobs/analyze', { input: String(STORY), resources: { library: true, runOnly: true } })).jobId);
+    assert.equal(done.state === 'failed', false, JSON.stringify(done));
+    const prompt = r.requests[1].prompt;
+    assert.match(prompt, /SUPPLEMENTARY_RESOURCES/);
+    assert.match(prompt, /Prefer synthetic widgets/);
+    assert.match(prompt, /Use the temporary synthetic note/);
+    const { manifest, snapshot } = snapshotOf(s, done.runId);
+    assert.equal(manifest.supplementaryResources.schemaVersion, '1.1');
+    assert.deepEqual(manifest.supplementaryResources.scopes, { library: 1, runOnly: 1 });
+    assert.deepEqual(snapshot.resources.map((x: Json) => [x.resourceId, x.scope]), [['INS-0001', 'library'], ['TMP-0001', 'run-only']]);
+    assert.equal((await s.ok('GET', staging)).resources[0].status, 'accepted', 'the run did not consume the resource');
+    const second = await s.waitJob((await s.ok('POST', '/api/jobs/analyze', { input: String(STORY), resources: { runOnly: true } })).jobId);
+    assert.equal(second.state === 'failed', false, JSON.stringify(second));
+    assert.notEqual(second.runId, done.runId);
+    assert.deepEqual(snapshotOf(s, second.runId).snapshot.resources.map((x: Json) => x.resourceId), ['TMP-0001'], 'a later run reuses the same resource');
+    assert.deepEqual(snapshotOf(s, done.runId).snapshot.resources.map((x: Json) => x.resourceId), ['INS-0001', 'TMP-0001'], 'the earlier snapshot is unchanged');
+    assert.deepEqual(readdirSync(lib(s), { recursive: true }).map(String).sort(), libraryBefore, 'the permanent library is untouched');
+    // An analysis-only run is not a pipeline run: Review and the run views do not show it.
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/${done.runId}/resources`)).status, 404);
+  });
+
+  it('a failed run leaves the run-only resources exactly as they were, and the next run still receives them', async () => {
+    const r = scripted(outcome(validAnalysis(), { ado: true }));
+    const s = await start({ run: r.run, actor: 'qa.author' });
+    const t = await s.ok('POST', staging, { type: 'instruction', title: 'Keep me', body: 'Keep this synthetic rule.' });
+    assert.equal(t.resources[0].status, 'accepted');
+    const dir = path.join(s.config.artifactRoot, String(STORY), 'run-only-resources');
+    const hashes = () => readdirSync(dir, { recursive: true }).map(String).sort().map((f) => { try { return `${f}:${readFileSync(path.join(dir, f), 'utf8').length}`; } catch { return f; } });
+    const before = hashes();
+    // The first job consumes the only scripted session; the second has none and fails.
+    const ok = await s.waitJob((await s.ok('POST', '/api/jobs/analyze', { input: String(STORY), resources: { runOnly: true } })).jobId);
+    assert.equal(ok.state === 'failed', false, JSON.stringify(ok));
+    const failed = await s.waitJob((await s.ok('POST', '/api/jobs/analyze', { input: String(STORY), resources: { runOnly: true } })).jobId);
+    assert.equal(failed.state, 'failed');
+    assert.deepEqual(hashes(), before, 'neither the successful nor the failed run changed the store');
+    assert.deepEqual((await s.ok('GET', staging)).resources.map((x: Json) => [x.id, x.status]), [[t.id, 'accepted']]);
+  });
+
+  it('V2 Wiki links: preview and save one page of the configured project read-only; a run uses only the resources selected for it', async () => {
+    const r = scripted(outcome(validAnalysis(), { ado: true }));
+    const s = await start({ run: r.run, actor: 'qa.author' });
+    const pages = seedWiki(s.fake);
+    const url = `https://dev.azure.com/ExampleOrg/ExampleProject/_wiki/wikis/${SYNTHETIC_WIKI.name}/12/Widget-catalogue`;
+    const preview = `${staging}/wiki/preview`;
+    assert.equal((await s.raw('POST', preview, { url }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', preview, { url, wiki: 'x' })).status, 400, 'strict body: the link only');
+    const before = s.fake.requests.length;
+    assert.equal((await s.raw('POST', preview, { url: 'https://docs.example.com/page' })).status, 400, 'not an Azure DevOps Wiki link');
+    const other = await s.raw('POST', preview, { url: url.replace('ExampleProject/_wiki', 'OtherProject/_wiki') });
+    assert.equal(other.json.code, 'document-outside-project');
+    assert.equal(s.fake.requests.length, before, 'refused links cause no request at all');
+    const p = await s.ok('POST', preview, { url });
+    assert.equal(p.storable, true);
+    assert.equal(p.content, undefined, 'the preview carries no storable content');
+    assert.match(p.text, /synthetic widget catalogue/);
+    const added = await s.ok('POST', staging, { type: 'wiki', url, expectedPreviewSha256: p.previewSha256 });
+    const wiki = added.resources.find((x: Json) => x.type === 'wiki');
+    assert.equal(wiki.status, 'accepted', 'usable once added');
+    assert.equal(wiki.detail.pageId, 12);
+    assert.equal(wiki.detail.url, url);
+    pages[0].content += 'Edited after the preview.\n';
+    const changed = await s.raw('POST', staging, { type: 'wiki', url, expectedPreviewSha256: p.previewSha256 });
+    assert.equal(changed.status, 409, 'content that differs from the reviewed preview is never stored');
+    assert.equal(changed.json.code, 'document-changed');
+    pages[0].content = pages[0].content.replace('Edited after the preview.\n', '');
+
+    const ins = await s.ok('POST', staging, { type: 'instruction', title: 'Not chosen', body: 'An accepted instruction nobody selected.' });
+    assert.equal((await s.raw('POST', '/api/jobs/analyze', { input: String(STORY), resources: { runOnly: ['../x'] } })).status, 400, 'selected IDs are validated');
+    const done = await s.waitJob((await s.ok('POST', '/api/jobs/analyze', { input: String(STORY), resources: { runOnly: [wiki.id] } })).jobId);
+    assert.equal(done.state === 'failed', false, JSON.stringify(done));
+    assert.match(r.requests[0].prompt, /Azure DevOps Wiki ExampleProject\.wiki page \/Guides\/Widget catalogue/);
+    assert.equal(r.requests[0].prompt.includes('nobody selected'), false, 'an unselected resource reaches no session');
+    assert.deepEqual(snapshotOf(s, done.runId).snapshot.resources.map((x: Json) => x.resourceId), [wiki.id]);
+  });
+
+  it('run-only resources need no run to exist yet and use the same checks and isolation', async () => {
+    const s = await start({ actor: 'qa.author' });
+    assert.equal((await s.raw('POST', staging, { type: 'link', key: 'style_guide', url: 'https://docs.example.com/style' }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', staging, { type: 'link', key: 'style_guide', url: 'http://docs.example.com/style' })).status, 400);
+    assert.equal((await s.raw('GET', '/api/stories/abc/run-only-resources')).status, 400);
+    const added = await s.ok('POST', staging, { type: 'link', key: 'style_guide', url: 'https://docs.example.com/style' });
+    assert.equal(added.id, 'TMP-0001');
+    assert.match(added.notice, /survive a restart/);
+    assert.equal((await s.ok('GET', `/api/stories/${STORY + 1}/run-only-resources`)).resources.length, 0, 'another story');
+    assert.equal(existsSync(path.join(s.root, 'project_knowledge')), false);
+  });
+
+  it('a resource set that exceeds the limits fails the job with an explanation and creates no run', async () => {
+    const s = await start({ actor: 'qa.author' });
+    for (let i = 0; i < 7; i += 1) {
+      const rv = (await s.ok('GET', '/api/library')).revision;
+      const a = await s.ok('POST', '/api/library/instructions', { expectedRevision: rv, title: `Long ${i}`, body: `${'A'.repeat(7000)} ${i}` });
+      const id = a.entryId as string;
+      const e = a.entries.find((x: Json) => x.entryId === id);
+      await s.ok('POST', `/api/library/${id}/accept`, { expectedRevision: a.revision, expectedEntryRevision: 1, expectedEntryHash: e.entryHash });
+    }
+    const done = await s.waitJob((await s.ok('POST', '/api/jobs/analyze', { input: String(STORY), resources: { library: true } })).jobId);
+    assert.equal(done.state, 'failed');
+    assert.match(JSON.stringify(done), /exceed the limits/);
+    assert.equal(existsSync(path.join(s.config.artifactRoot, String(STORY))), false, 'no run was created');
+  });
+});
+
+// ------------------------------------------------------------------------------------------ Review redesign (Stage R1)
+
+/** A design whose first two cases need an existing VCC ID, a login ID and (the first) a password. */
+const needsData = (): Json => {
+  const d = validDesign() as Json;
+  const td = (name: string, description: string, value: string | null, sensitive: boolean) => ({ name, description, value, source: 'placeholder', sensitive });
+  d.testCases[0].testData = [td('Existing VCC ID', 'An existing VCC record', null, false), td('Login ID', 'The sign-in account', '<login id>', true), td('Login password', 'The sign-in password', '<password>', true)];
+  d.testCases[1].testData = [td('Existing VCC ID', 'An existing VCC record', null, false), td('Login ID', 'The sign-in account', '<login id>', true)];
+  return d;
+};
+
+describe('Review routes: gaps and required test data of one completed run', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/review`;
+
+  it('lists eligible stories and shows a run\'s gaps, case indicators and test data, classifying the gaps once on the first open', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, { review: validReview([majorFinding]) });
+    writeRun(s.config, RUN_B, { review: null });
+    const stories = await s.ok('GET', '/api/review/stories');
+    assert.deepEqual(stories.stories.map((x: Json) => [x.storyId, x.runs.map((r: Json) => r.runId)]), [[STORY, [RUN_A]]]);
+    const v = await s.ok('GET', base);
+    assert.deepEqual(v.gaps.map((g: Json) => g.gapId), ['GAP-U-01', 'GAP-A-01', 'GAP-F-01', 'GAP-F-02']);
+    assert.equal(v.gapsRevision, 1, 'the first open stores the classification');
+    assert.ok(v.gaps.every((g: Json) => g.testData === 0 && Array.isArray(g.testDataIds)), 'none of these gaps is resolved by test data');
+    assert.ok(v.cases.every((c: Json) => c.dataReadiness === 'none'), 'these cases need no execution-blocking data');
+    assert.deepEqual(v.testData, []);
+    assert.equal(v.coverage.available, true);
+    assert.ok(v.coverage.rows.some((r: Json) => r.requirementId === 'REQ-002' && r.pendingGapIds.includes('GAP-F-02')));
+    const reviewDir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'review');
+    assert.deepEqual(readdirSync(reviewDir).sort(), ['approved.json', 'audit.jsonl', 'gaps.json'], 'the first open creates the classification, its audit entry and the decisions file');
+    const decisions = JSON.parse(readFileSync(path.join(reviewDir, 'approved.json'), 'utf8'));
+    assert.ok(decisions.cases.length > 0 && decisions.cases.every((c: Json) => c.status === 'pending'), 'every case is pending before any decision');
+    const stored = readFileSync(path.join(reviewDir, 'gaps.json'), 'utf8');
+    assert.equal((await s.ok('GET', base)).gapsRevision, 1);
+    assert.equal(readFileSync(path.join(reviewDir, 'gaps.json'), 'utf8'), stored, 'opening again does not analyse or write again');
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/${RUN_B}/review`)).status, 404, 'a failed run cannot be reviewed');
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/20260109T000000Z-ffffff/review`)).status >= 400, true);
+  });
+
+  it('answers, resolves and reopens a gap and supplies test data, with strict bodies and revision checks', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, { design: needsData(), review: validReview([majorFinding]) });
+    let v = await s.ok('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: 0, answer: 'The empty state says "No items".' });
+    assert.equal(v.gaps.find((g: Json) => g.gapId === 'GAP-U-01').status, 'answered');
+    assert.equal(v.gaps.find((g: Json) => g.gapId === 'GAP-U-01').answer.by, ACTOR);
+    v = await s.ok('POST', `${base}/gaps/GAP-U-01/resolve`, { expectedRevision: 1, note: 'Accepted.' });
+    assert.equal(v.gaps.find((g: Json) => g.gapId === 'GAP-U-01').status, 'resolved');
+    v = await s.ok('POST', `${base}/gaps/GAP-U-01/reopen`, { expectedRevision: 2, reason: 'Needs another look.' });
+    assert.equal(v.gaps.find((g: Json) => g.gapId === 'GAP-U-01').status, 'reopened');
+    v = await s.ok('POST', `${base}/test-data/TD-001`, { expectedRevision: 3, value: 'VCC-4711', applyToAll: true });
+    assert.equal(v.testData.find((d: Json) => d.dataId === 'TD-001').valueState, 'supplied');
+    assert.equal(v.testData.find((d: Json) => d.dataId === 'TD-001').value, 'VCC-4711');
+    const stale = await s.raw('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: 0, answer: 'Late.' });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.json.code, 'stale');
+    assert.equal((await s.raw('POST', `${base}/gaps/GAP-F-02/resolve`, { expectedRevision: 3 })).status, 409, 'a finding is resolved with the test cases');
+    for (const [p, b] of [[`${base}/gaps/GAP-U-01/answer`, { expectedRevision: 3, answer: 'x', extra: 1 }], [`${base}/gaps/GAP-U-01/answer`, { expectedRevision: 3 }], [`${base}/gaps/GAP-U-01/resolve`, { expectedRevision: -1 }], [`${base}/test-data/TD-001`, { expectedRevision: 1, status: 'finished' }]] as const) {
+      assert.equal((await s.raw('POST', p, b)).status, 400, p);
+    }
+    assert.equal((await s.raw('POST', `${base}/gaps/NOT-A-GAP/answer`, { expectedRevision: 3, answer: 'x' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/gaps/GAP-U-77/answer`, { expectedRevision: 3, answer: 'x' })).status, 404);
+    assert.equal((await s.raw('POST', `${base}/test-data/TD-077`, { expectedRevision: 4, value: 'x1', applyToAll: true })).status, 404);
+    const audit = await s.ok('GET', `${base}/audit`);
+    assert.equal(audit.chainValid, true);
+    assert.equal(audit.entries.length, 4);
+  });
+
+  it('keeps the existing protections: session, CSRF, Origin and Host', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A);
+    assert.equal((await s.raw('GET', base, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: 0, answer: 'x' }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: 0, answer: 'x' }, { origin: 'http://attacker.example' })).status, 403);
+    assert.equal((await s.raw('GET', base, undefined, { host: `attacker.example:${s.port}` })).status, 421);
+    assert.equal((await s.raw('GET', '/api/review/stories', undefined, { auth: false })).status, 401);
+    assert.equal(existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'review')), false, 'refused requests wrote nothing');
+  });
+
+  it('never uses a secret in an answer and never echoes it', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A);
+    const r = await s.raw('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: 0, answer: 'password: hunter2hunter2' });
+    assert.equal(r.status, 400);
+    assert.ok(!r.text.includes('hunter2'));
+  });
+
+  // ---- Stage R6: integration with Execute, write scope and route security
+
+  /** Every file under a directory with its content hash, to prove what a Review action did and did not write. */
+  const tree = (dir: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    const walk = (d: string): void => {
+      if (!existsSync(d)) return;
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p); else out[path.relative(dir, p)] = createHash('sha256').update(readFileSync(p)).digest('hex');
+      }
+    };
+    walk(dir);
+    return out;
+  };
+
+  it('Review activity never changes what Execute may use: only approved cases are eligible', async () => {
+    const s = await start();
+    let v = await workspace(s, RUN_A, { design: needsData(), review: validReview([majorFinding]) });
+    const run = `/api/stories/${STORY}/runs/${RUN_A}`;
+    const before = (await s.ok('GET', `${run}/executions`)).context.eligible;
+    assert.deepEqual(before, []);
+    // Gap answers, resolution and supplied test data are Review records; none of them approves anything.
+    let rv = await s.ok('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: 0, answer: 'The empty state says "No items".' });
+    rv = await s.ok('POST', `${base}/gaps/GAP-U-01/resolve`, { expectedRevision: rv.gapsRevision });
+    rv = await s.ok('POST', `${base}/test-data/TD-001`, { expectedRevision: rv.gapsRevision, value: 'VCC-4711', applyToAll: true });
+    rv = await s.ok('POST', `${base}/test-data/TD-003`, { expectedRevision: rv.gapsRevision, value: 'Pa55w0rd!', applyToAll: true });
+    assert.deepEqual((await s.ok('GET', `${run}/executions`)).context.eligible, [], 'supplying data approves nothing');
+    assert.equal(JSON.stringify(await s.ok('GET', base)).includes('Pa55w0rd'), false, 'a secret is never returned');
+    // Only an approval makes a case eligible, whatever its indicator shows.
+    const c = caseOf(v, 'TC-001');
+    await s.ok('POST', `${run}/workspace/cases/TC-001/approve`, { expectedRevision: v.workspace.revision, expectedCaseRevision: c.revision, expectedContentHash: c.contentHash });
+    const eligible = (await s.ok('GET', `${run}/executions`)).context.eligible.map((e: Json) => e.localCaseId);
+    assert.deepEqual(eligible, ['TC-001']);
+    // Reopening a gap afterwards does not withdraw the approval either.
+    await s.ok('POST', `${base}/gaps/GAP-U-01/reopen`, { expectedRevision: (await s.ok('GET', base)).gapsRevision, reason: 'Needs another look.' });
+    assert.deepEqual((await s.ok('GET', `${run}/executions`)).context.eligible.map((e: Json) => e.localCaseId), ['TC-001']);
+  });
+
+  it('Review writes only inside its own review folder and leaves every Generate output unchanged', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, { design: needsData(), review: validReview([majorFinding]) });
+    const storyDir = path.join(s.config.artifactRoot, String(STORY));
+    const runDir = path.join(storyDir, RUN_A);
+    const before = tree(storyDir);
+    const opened = await s.ok('GET', base);
+    const afterOpen = tree(storyDir);
+    await s.ok('GET', `${base}/audit`);
+    assert.deepEqual(tree(storyDir), afterOpen, 'reading the audit writes nothing');
+    let rv = await s.ok('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: opened.gapsRevision, answer: 'An answer.' });
+    rv = await s.ok('POST', `${base}/test-data/TD-001`, { expectedRevision: rv.gapsRevision, value: 'VCC-4711', applyToAll: true });
+    const after = tree(storyDir);
+    const changed = Object.keys(after).filter((k) => k in before && before[k] !== after[k]);
+    const added = Object.keys(after).filter((k) => !(k in before));
+    assert.deepEqual(changed, [], `no existing file changed: ${changed.join(', ')}`);
+    assert.ok(added.length > 0 && added.every((k) => k.startsWith(path.join(RUN_A, 'review') + path.sep)), `only review files were added: ${added.join(', ')}`);
+    assert.equal(Object.keys(before).every((k) => k in after), true, 'nothing was removed');
+    assert.equal(existsSync(path.join(runDir, 'review')), true);
+  });
+
+  it('refuses odd identifiers before any work and never echoes or stores a secret-like value', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, { review: validReview([majorFinding]) });
+    const runPath = `/api/stories/${STORY}/runs/${RUN_A}/review`;
+    for (const p of [
+      `/api/stories/abc/runs/${RUN_A}/review`,
+      `/api/stories/${STORY}/runs/not-a-run/review`,
+      `/api/stories/${STORY}/runs/..%2F..%2Fx/review`,
+      `${runPath}/gaps/..%2Fx/answer`,
+      `${runPath}/gaps/GAP-U-1/answer`,
+      `${runPath}/gaps/gap-u-01/answer`,
+      `${runPath}/test-data/..%2Fx`,
+      `${runPath}/test-data/TD-1`,
+    ]) {
+      const r = await s.raw('POST', p, { expectedRevision: 0, answer: 'x', status: 'unknown' });
+      assert.ok(r.status === 400 || r.status === 404, `${p} -> ${r.status}`);
+    }
+    const secret = 'Bearer abcdefghijklmnopqrstuvwxyz0123456789';
+    for (const body of [{ expectedRevision: 0, answer: secret }, { expectedRevision: 0, answer: 'contact someone@example.com for it' }]) {
+      const r = await s.raw('POST', `${runPath}/gaps/GAP-U-01/answer`, body);
+      assert.equal(r.status, 400);
+      assert.ok(!r.text.includes('abcdefghijklmnop') && !r.text.includes('someone@example.com'));
+    }
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'review');
+    const stored = existsSync(dir) ? Object.keys(tree(dir)).map((k) => readFileSync(path.join(dir, k), 'utf8')).join('\n') : '';
+    assert.ok(!stored.includes('abcdefghijklmnop') && !stored.includes('someone@example.com'), 'refused values are never stored');
+  });
+
+  it('accepts credentials as test data, keeps them out of every response, file and audit entry, and refuses bad bodies', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, { design: needsData() });
+    const runPath = `/api/stories/${STORY}/runs/${RUN_A}/review`;
+    const password = 'Pa55 w0rd#secret-token-0123456789';
+    const ok = await s.raw('POST', `${runPath}/test-data/TD-003`, { expectedRevision: 0, value: password, applyToAll: true });
+    assert.equal(ok.status, 200);
+    assert.ok(!ok.text.includes('Pa55 w0rd') && !ok.text.includes('secret-token'), 'the response never contains the secret');
+    const login = await s.ok('POST', `${runPath}/test-data/TD-002`, { expectedRevision: 1, value: 'qa.user01', applyToAll: false, caseIds: ['TC-001'] });
+    assert.equal(login.testData.find((d: Json) => d.dataId === 'TD-002').value, 'qa.user01');
+    assert.deepEqual(login.testData.find((d: Json) => d.dataId === 'TD-002').appliesTo, ['TC-001']);
+    assert.ok(!(await s.raw('GET', runPath)).text.includes('Pa55 w0rd'));
+    assert.ok(!(await s.raw('GET', `${runPath}/audit`)).text.includes('Pa55 w0rd'));
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'review');
+    const stored = Object.keys(tree(dir)).map((k) => readFileSync(path.join(dir, k), 'utf8')).join('\n');
+    assert.ok(!stored.includes('Pa55') && !stored.includes('qa.user01'), 'values are encrypted at rest');
+    for (const body of [{ expectedRevision: 2, value: 'x1', applyToAll: true, extra: 1 }, { expectedRevision: 2, value: 'x1' }, { expectedRevision: 2, value: 5, applyToAll: true }, { expectedRevision: 2, value: 'x1', applyToAll: false, caseIds: ['../x'] }]) {
+      const r = await s.raw('POST', `${runPath}/test-data/TD-001`, body);
+      assert.equal(r.status, 400, JSON.stringify(body));
+    }
+    assert.equal((await s.raw('POST', `${runPath}/test-data/TD-001`, { expectedRevision: 2, value: 'x1', applyToAll: true }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', `${runPath}/test-data/TD-001`, { expectedRevision: 2, value: 'x1', applyToAll: true }, { auth: false })).status, 401);
+  });
+
+  it('hides publication-only (duplicate) findings from Review and lets the case be approved, while the finding stays in the workspace', async () => {
+    const s = await start();
+    const duplicate = { ...majorFinding, findingId: 'RV-07', kind: 'duplicate', testCaseIds: ['TC-001'], description: 'The comparison with existing cases was not finished.' };
+    let v = await workspace(s, RUN_A, { review: validReview([duplicate]) });
+    const review = await s.ok('GET', base);
+    assert.deepEqual(review.publicationOnlyFindingIds, ['RV-07']);
+    assert.ok(v.workspace.findings.some((f: Json) => f.findingId === 'RV-07' && !f.resolution), 'the finding is still in the workspace data for Publish');
+    assert.ok(v.blocking['TC-001'].includes('RV-07'), 'and still listed where publication reads it');
+    assert.equal(v.evaluation.readiness['TC-001'].ready, true);
+    const approved = await approveCase(s, v, 'TC-001');
+    assert.equal(caseOf(approved, 'TC-001').state, 'Approved');
+  });
+
+  it('marks a gap that test data resolves with test-data 1, keeps it under its requirement, and never returns a secret', async () => {
+    const s = await start();
+    const finding = { findingId: 'RV-03', kind: 'non-observable', severity: 'minor', testCaseIds: ['TC-001', 'TC-002'], targetIds: [], existingTestCaseIds: [], sourceRefs: [], description: 'The existing VCC ID that TC-001 and TC-002 open has not been supplied.', correction: null };
+    writeRun(s.config, RUN_A, { design: needsData(), review: validReview([finding]) });
+    let v = await s.ok('GET', base);
+    const g = v.gaps.find((x: Json) => x.gapId === 'GAP-F-03');
+    assert.equal(g.testData, 1);
+    assert.deepEqual(g.testDataIds, ['TD-001']);
+    assert.deepEqual(v.testData.find((d: Json) => d.dataId === 'TD-001').relatedCaseIds, ['TC-001', 'TC-002']);
+    const secret = 'Zx-Secret-Value-8841';
+    v = await s.ok('POST', `${base}/test-data/TD-003`, { expectedRevision: v.gapsRevision, value: secret, applyToAll: true });
+    v = await s.ok('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: v.gapsRevision, answer: 'Context for the agent.' });
+    assert.equal(v.gaps.find((x: Json) => x.gapId === 'GAP-U-01').testData, 0);
+    const audit = await s.ok('GET', `${base}/audit`);
+    assert.ok(!JSON.stringify(v).includes(secret) && !JSON.stringify(audit).includes(secret));
+    assert.ok(!readFileSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json'), 'utf8').includes(secret));
+  });
+
+  it('keeps runs apart: a review of one run never shows or changes another', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, { review: validReview([majorFinding]) });
+    writeRun(s.config, RUN_B, { review: validReview([majorFinding]) });
+    const other = `/api/stories/${STORY}/runs/${RUN_B}/review`;
+    await s.ok('POST', `${base}/gaps/GAP-U-01/answer`, { expectedRevision: 0, answer: 'Only for run A.' });
+    const b = await s.ok('GET', other);
+    assert.equal(b.gapsRevision, 1, 'run B is classified on its own first open');
+    assert.equal(b.gaps.find((g: Json) => g.gapId === 'GAP-U-01').status, 'open');
+    assert.ok(b.gaps.every((g: Json) => g.answer === null), 'no answer of run A appears in run B');
+    assert.equal((await s.raw('GET', `/api/stories/${STORY + 1}/runs/${RUN_A}/review`)).status >= 400, true, 'another story');
+  });
+});
+
+describe('Playwright Tests workflow routes (Execute, Stage E1)', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute`;
+
+  it('shows cases and test data without values, and writes nothing (no execute folder, no review files)', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, { design: needsData(), review: validReview([majorFinding]) });
+    const runDir = path.join(s.config.artifactRoot, String(STORY), RUN_A);
+    // The review's own first open stores the classification (revision 1); the value is then supplied through the existing review route.
+    await s.ok('GET', `/api/stories/${STORY}/runs/${RUN_A}/review`);
+    await s.ok('POST', `/api/stories/${STORY}/runs/${RUN_A}/review/test-data/TD-001`, { expectedRevision: 1, value: 'VCC-4711', applyToAll: true });
+    const v = await s.ok('GET', base);
+    assert.equal(v.storyId, STORY);
+    assert.equal(v.runId, RUN_A);
+    assert.equal(v.state, null, 'no plan has been started');
+    assert.ok(v.cases.length > 0 && v.cases.every((c: Json) => ['approved', 'rejected', 'pending'].includes(c.decision) && typeof c.title === 'string'));
+    assert.ok(v.testData.length > 0 && v.testData.every((d: Json) => typeof d.name === 'string' && Array.isArray(d.descriptions) && !('value' in d)));
+    assert.ok(!JSON.stringify(v).includes('VCC-4711'), 'no supplied value is returned');
+    assert.ok(!existsSync(path.join(runDir, 'execute')), 'a read creates no execute folder');
+  });
+
+  it('refuses an unknown, failed or malformed run and a story that does not own it', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, {});
+    writeRun(s.config, RUN_B, { review: null });
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/${RUN_B}/execute`)).status, 404, 'a failed run');
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/not-a-run/execute`)).status, 400);
+    assert.equal((await s.raw('GET', `/api/stories/abc/runs/${RUN_A}/execute`)).status, 400);
+    assert.equal((await s.raw('GET', `/api/stories/${STORY + 1}/runs/${RUN_A}/execute`)).status >= 400, true);
+  });
+
+  it('is read-only: no write method exists on the route, and a damaged state.json is refused unchanged', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, {});
+    assert.ok([404, 405].includes((await s.raw('POST', base, {})).status));
+    assert.ok([404, 405].includes((await s.raw('PUT', base, {})).status));
+    const file = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', 'state.json');
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, '{ broken');
+    const r = await s.raw('GET', base);
+    assert.equal(r.status, 409);
+    assert.equal(readFileSync(file, 'utf8'), '{ broken');
+  });
+});
+
+describe('Playwright Tests workflow routes (Execute, Stage E2): the planner job', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute`;
+  const ORION = 'https://devtest.example.com/orion/queue';
+  /** Browser test doubles for the planner: no Edge, no MCP server. `tabs` is the page the fake browser reports. */
+  const engine = (o: { tabs?: () => string; sleepMs?: number; life?: { unlocked: number; locked: number; stopped: number } } = {}): EngineDeps => {
+    const profile = mkdtempSync(path.join(os.tmpdir(), 'gk-pw-profile-'));
+    const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, process.cwd(), TEST_ENVIRONMENTS);
+    const life = o.life ?? { unlocked: 0, locked: 0, stopped: 0 };
+    const client = {
+      connect: async () => {}, close: async () => {}, listTools: async () => ['browser_navigate', 'browser_tabs', 'browser_snapshot'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      callTool: async (name: string) => { const text = name === 'browser_tabs' ? (o.tabs?.() ?? `- 0: (current) [App](${ORION})`) : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
+    } as unknown as McpHttpClient;
+    return {
+      edgeVersion: () => '158.0.0.0', browserConfig: () => bcfg, environmentPolicy: TEST_ENVIRONMENTS, sleep: () => new Promise((r) => setTimeout(r, o.sleepMs ?? 10)),
+      lockProfile: () => { life.locked += 1; return () => { life.unlocked += 1; }; },
+      startServer: async () => ({ url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => { life.stopped += 1; return 'killed' as const; } }),
+      client: () => client,
+    };
+  };
+  const plan = (ids: string[]) => ({
+    schemaVersion: '1.0', storyId: STORY, generationRunId: RUN_A, environment: 'devtest', summary: 'Synthetic plan.', explorationNotes: [],
+    cases: ids.map((id) => ({ localCaseId: id, application: 'orion', startingPoint: 'Orion landing page', preconditions: [], steps: [{ order: 1, action: 'Open the registry', expected: 'The registry is shown', sourceStep: 1, locatorHint: null }], dataNeeds: [], observations: [], risks: [], limitations: [] })),
+  });
+  const approved = async (s: S, ids = ['TC-001']) => { let v = await workspace(s, RUN_A, { design: needsData(), review: validReview([]) }); for (const id of ids) v = await approveCase(s, v, id); return v; };
+  const planner = (ids: string[]) => async (req: ClaudeRunRequest): Promise<ClaudeRunOutcome> => {
+    if (req.session?.stage !== 'PlaywrightPlanning') throw new Error(`unexpected session ${req.session?.stage}`);
+    req.onProgress?.({ kind: 'tool', detail: 'mcp__playwright__browser_snapshot' });
+    req.onProgress?.({ kind: 'tool', detail: 'mcp__playwright__browser_navigate' });
+    return outcome(plan(ids));
+  };
+
+  it('plans as a job with real stage and tool progress, saves a draft revision and shows it, with no plan.md', async () => {
+    const life = { unlocked: 0, locked: 0, stopped: 0 };
+    const s = await start({ run: planner(['TC-001']), executionEngine: engine({ life }) });
+    await approved(s);
+    const before = await s.ok('GET', base);
+    assert.equal(before.state, null);
+    assert.deepEqual(before.environments.map((e: Json) => e.key), ['devtest', 'qastage']);
+    const job = await s.ok('POST', `${base}/plan`, { environment: 'devtest' });
+    assert.equal(job.kind, 'playwright-plan');
+    assert.equal(job.state, 'queued');
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.deepEqual(done.result, { attemptId: 'P001', planRevision: 1, status: 'succeeded' });
+    const stages = done.logs.map((l: Json) => /^Stage: Playwright plan (\d)\/6: /.exec(l.message)?.[1]).filter(Boolean);
+    assert.deepEqual(stages, ['1', '2', '3', '3', '4', '5', '6'], 'the job reports the real backend steps');
+    assert.ok(done.logs.some((l: Json) => /^Stage: Playwright test planning \(guarded read-only browser session\)$/.test(l.message)), 'and the session stage');
+    assert.equal(done.logs.filter((l: Json) => /^tool call: mcp__playwright__browser_/.test(l.message)).length, 2, 'tool activity is the real tool-call events');
+    assert.equal(done.session.stage, 'PlaywrightPlanning');
+    const v = await s.ok('GET', base);
+    assert.equal(v.state.status, 'draft');
+    assert.equal(v.plan.revision, 1);
+    assert.match(v.plan.markdown, /## Scenario 1: TC-001 /);
+    assert.equal(v.attempts[0].status, 'succeeded');
+    assert.deepEqual(v.revisions, [1]);
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute');
+    assert.deepEqual(readdirSync(dir).sort(), ['audit.jsonl', 'planner', 'revisions', 'state.json']);
+    assert.ok(!existsSync(path.join(dir, 'plan.md')));
+    assert.deepEqual(life, { unlocked: 1, locked: 1, stopped: 1 });
+    // the existing execution workflow and the run's other records are untouched
+    assert.ok(!existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'executions')));
+    assert.ok(!JSON.stringify(done).match(/[A-Za-z]:\\\\Users/));
+  });
+
+  it('refuses requests it cannot honour before queuing a job, with strict bodies', async () => {
+    const s = await start({ run: planner(['TC-001']), executionEngine: engine() });
+    writeRun(s.config, RUN_A, { design: needsData(), review: validReview([]) });
+    const noCases = await s.raw('POST', `${base}/plan`, { environment: 'devtest' });
+    assert.equal(noCases.status, 409);
+    assert.match(noCases.json.error, /no approved test cases/);
+    await approved(s);
+    assert.equal((await s.raw('POST', `${base}/plan`, { environment: 'production' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/plan`, { environment: 'devtest', prompt: 'x' })).status, 400, 'no free-form field is accepted');
+    assert.equal((await s.raw('POST', `${base}/plan`, { environment: 'devtest', url: 'https://example.org' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/plan`, {})).status, 400);
+    assert.equal((await s.raw('POST', `${base}/plan`, { environment: 'devtest' }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', `${base}/plan`, { environment: 'devtest' }, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/plan`, { environment: 'devtest' })).status, 400);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'playwright-plan').length, 0, 'nothing was queued');
+  });
+
+  it('allows one planner job per story at a time and cancels one that is signing in automatically, releasing the browser', async () => {
+    const life = { unlocked: 0, locked: 0, stopped: 0 };
+    const s = await start({ run: planner(['TC-001']), executionEngine: engine({ life, sleepMs: 300, tabs: () => '- 0: (current) [Sign in](https://login.idp.example/authorize?state=x)' }) });
+    await approved(s);
+    const job = await s.ok('POST', `${base}/plan`, { environment: 'devtest' });
+    const running = await s.waitJob(job.jobId, ['running']);
+    for (let i = 0; i < 100 && !(await s.ok('GET', `/api/jobs/${job.jobId}`)).logs.some((l: Json) => /Playwright plan 3\/6: Checking sign-in/.test(l.message)); i += 1) await new Promise((r) => setTimeout(r, 20));
+    const waiting = await s.ok('GET', `/api/jobs/${job.jobId}`);
+    assert.ok(waiting.logs.some((l: Json) => /Playwright plan 3\/6: Checking sign-in/.test(l.message)), 'the job is at the sign-in step');
+    assert.ok(!waiting.logs.some((l: Json) => /ACTION REQUIRED/.test(l.message)), 'no person is asked to sign in');
+    assert.doesNotMatch(String(waiting.stage), /waiting for you/);
+    const again = await s.raw('POST', `${base}/plan`, { environment: 'devtest' });
+    assert.equal(again.status, 409);
+    assert.equal(again.json.code, 'job-conflict');
+    assert.equal(running.kind, 'playwright-plan');
+    await s.ok('POST', `/api/jobs/${job.jobId}/cancel`, {});
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'cancelled', JSON.stringify(done));
+    assert.deepEqual(life, { unlocked: 1, locked: 1, stopped: 1 }, 'the lock and the server were released');
+    const v = await s.ok('GET', base);
+    assert.deepEqual(v.revisions, []);
+    assert.equal(v.attempts[0].status, 'cancelled');
+  });
+
+  it('a failed output is reported by the job and saves no revision; the read route never returns a value', async () => {
+    const s = await start({ run: async () => outcome({ nonsense: true }), executionEngine: engine() });
+    await approved(s);
+    const done = await s.waitJob((await s.ok('POST', `${base}/plan`, { environment: 'devtest' })).jobId);
+    assert.equal(done.state, 'failed');
+    assert.match(done.error, /does not match the plan schema/);
+    const v = await s.ok('GET', base);
+    assert.equal(v.state.status, 'failed');
+    assert.deepEqual(v.revisions, []);
+    assert.equal(v.plan, null);
+    assert.ok(v.testData.every((d: Json) => !('value' in d)));
+  });
+});
+
+describe('Playwright Tests workflow routes (Execute, Stage E3): edit, approve, revoke', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute`;
+  const ORION = 'https://devtest.example.com/orion/queue';
+  const engine = (): EngineDeps => {
+    const profile = mkdtempSync(path.join(os.tmpdir(), 'gk-pw-profile-'));
+    const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, process.cwd(), TEST_ENVIRONMENTS);
+    const client = {
+      connect: async () => {}, close: async () => {}, listTools: async () => ['browser_navigate', 'browser_tabs', 'browser_snapshot'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      callTool: async (name: string) => { const text = name === 'browser_tabs' ? `- 0: (current) [App](${ORION})` : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
+    } as unknown as McpHttpClient;
+    return {
+      edgeVersion: () => '158.0.0.0', browserConfig: () => bcfg, environmentPolicy: TEST_ENVIRONMENTS, sleep: () => new Promise((r) => setTimeout(r, 10)),
+      lockProfile: () => () => undefined, startServer: async () => ({ url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }), client: () => client,
+    };
+  };
+  const planOut = () => ({
+    schemaVersion: '1.0', storyId: STORY, generationRunId: RUN_A, environment: 'devtest', summary: 'Synthetic plan.', explorationNotes: [],
+    cases: [{ localCaseId: 'TC-001', application: 'orion', startingPoint: 'Orion landing page', preconditions: [], steps: [{ order: 1, action: 'Open the registry', expected: 'The registry is shown', sourceStep: 1, locatorHint: null }], dataNeeds: [], observations: [], risks: [], limitations: [] }],
+  });
+  const withPlan = async (opts: Opts = {}) => {
+    const s = await start({ run: async () => outcome(planOut()), executionEngine: engine(), ...opts });
+    const v = await workspace(s, RUN_A, { design: needsData(), review: validReview([]) });
+    await approveCase(s, v, 'TC-001');
+    const job = await s.ok('POST', `${base}/plan`, { environment: 'devtest' });
+    assert.equal((await s.waitJob(job.jobId)).state, 'completed');
+    return s;
+  };
+  const planFile = (s: S) => path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', 'plan.md');
+
+  it('any authenticated Workspace user approves with a typed name; the identity is the session actor, and plan.md appears only then', async () => {
+    // "someone.else" is not an authorized reviewer (cases were approved by the reviewer); no reviewer list applies to the plan.
+    const first = await withPlan();
+    const s = await start({ actor: 'someone.else', root: first.config.repoRoot, run: async () => outcome(planOut()), executionEngine: engine() });
+    let v = await s.ok('GET', base);
+    assert.ok(!existsSync(planFile(s)));
+    const approved = await s.ok('POST', `${base}/approve`, { expectedRevision: v.state.revision, planRevision: v.plan.revision, typedName: 'Pat Example' });
+    assert.equal(approved.planSha256, v.plan.sha256);
+    assert.ok(existsSync(planFile(s)));
+    v = await s.ok('GET', base);
+    assert.equal(v.state.status, 'approved');
+    assert.equal(v.state.approved.approvedBy, 'someone.else');
+    assert.equal(v.state.approved.acknowledgedName, 'Pat Example');
+    assert.deepEqual(v.problems, []);
+    const revoked = await s.ok('POST', `${base}/revoke`, { expectedRevision: v.state.revision, typedName: 'Pat Example' });
+    assert.deepEqual(revoked, { ok: true });
+    assert.ok(!existsSync(planFile(s)));
+    assert.equal((await s.ok('GET', base)).state.status, 'draft');
+  });
+
+  it('an edit is a new revision and ends an approval', async () => {
+    const s = await withPlan();
+    let v = await s.ok('GET', base);
+    await s.ok('POST', `${base}/approve`, { expectedRevision: v.state.revision, planRevision: 1, typedName: 'A' });
+    v = await s.ok('GET', base);
+    const edited = await s.ok('PUT', `${base}/plan`, { expectedRevision: v.state.revision, markdown: `${v.plan.markdown}\n- Edited TC-001.\n` });
+    assert.equal(edited.planRevision, 2);
+    assert.equal(edited.approvalEnded, true);
+    assert.ok(!existsSync(planFile(s)));
+    v = await s.ok('GET', base);
+    assert.deepEqual(v.revisions, [1, 2]);
+    assert.equal(v.state.approved, null);
+  });
+
+  it('reports a plan.md that does not match the approval and never repairs it', async () => {
+    const s = await withPlan();
+    const v = await s.ok('GET', base);
+    await s.ok('POST', `${base}/approve`, { expectedRevision: v.state.revision, planRevision: 1, typedName: 'A' });
+    writeFileSync(planFile(s), 'tampered\n');
+    const after = await s.ok('GET', base);
+    assert.ok(after.problems.some((p: string) => /does not match the approved revision/.test(p)));
+    assert.equal(readFileSync(planFile(s), 'utf8'), 'tampered\n');
+  });
+
+  it('refuses stale or unknown input, strict bodies, a missing token and a missing session', async () => {
+    const s = await withPlan();
+    const v = await s.ok('GET', base);
+    const good = { expectedRevision: v.state.revision, planRevision: 1, typedName: 'A' };
+    assert.equal((await s.raw('POST', `${base}/approve`, { ...good, expectedRevision: 99 })).status, 409);
+    assert.equal((await s.raw('POST', `${base}/approve`, { ...good, typedName: ' ' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/approve`, { ...good, actor: 'someone' })).status, 400, 'the identity is never taken from the request');
+    assert.equal((await s.raw('POST', `${base}/approve`, { ...good, approvedBy: 'x' })).status, 400);
+    assert.equal((await s.raw('PUT', `${base}/plan`, { expectedRevision: v.state.revision, markdown: 'x', path: '/etc' })).status, 400);
+    assert.equal((await s.raw('PUT', `${base}/plan`, { expectedRevision: v.state.revision, markdown: 'no case ids' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/revoke`, { expectedRevision: v.state.revision, typedName: 'A' })).status, 409, 'not approved');
+    for (const [method, p, body] of [['PUT', `${base}/plan`, { expectedRevision: 1, markdown: 'TC-001' }], ['POST', `${base}/approve`, good], ['POST', `${base}/revoke`, { expectedRevision: 1, typedName: 'A' }]] as const) {
+      assert.equal((await s.raw(method, p, body, { csrf: false })).status, 403, `${p} needs the CSRF token`);
+      assert.equal((await s.raw(method, p, body, { auth: false })).status, 401, `${p} needs the session`);
+    }
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/approve`, good)).status, 400);
+    assert.ok(!existsSync(planFile(s)));
+  });
+});
+
+describe('Playwright Tests workflow routes (Execute, Stage E4): Generate Tests', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute`;
+  const ORION = 'https://devtest.example.com/orion/queue';
+  const engine = (): EngineDeps => {
+    const profile = mkdtempSync(path.join(os.tmpdir(), 'gk-pw-profile-'));
+    const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, process.cwd(), TEST_ENVIRONMENTS);
+    const client = {
+      connect: async () => {}, close: async () => {}, listTools: async () => ['browser_navigate', 'browser_tabs', 'browser_snapshot'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      callTool: async (name: string) => { const text = name === 'browser_tabs' ? `- 0: (current) [App](${ORION})` : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
+    } as unknown as McpHttpClient;
+    return { edgeVersion: () => '158.0.0.0', browserConfig: () => bcfg, environmentPolicy: TEST_ENVIRONMENTS, sleep: () => new Promise((r) => setTimeout(r, 10)), lockProfile: () => () => undefined, startServer: async () => ({ url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }), client: () => client };
+  };
+  const planOut = () => ({
+    schemaVersion: '1.0', storyId: STORY, generationRunId: RUN_A, environment: 'devtest', summary: 'Synthetic plan.', explorationNotes: [],
+    cases: [{ localCaseId: 'TC-001', application: 'orion', startingPoint: 'Orion landing page', preconditions: [], steps: [{ order: 1, action: 'Open the registry', expected: 'The registry is shown', sourceStep: 1, locatorHint: null }], dataNeeds: [], observations: [], risks: [], limitations: [] }],
+  });
+  const spec = `import { test, expect } from '@playwright/test';\n\ntest('Scenario 1: opens the registry', async ({ page }) => {\n  await page.goto(process.env.GK_URL_ORION ?? '');\n  await expect(page.getByRole('link', { name: 'Registry' })).toBeVisible();\n});\n`;
+  const genOut = (sha: string, o: Record<string, unknown> = {}) => ({
+    schemaVersion: '1.0', storyId: STORY, generationRunId: RUN_A, planRevision: 1, planSha256: sha,
+    files: [{ path: 'orion/registry.spec.ts', content: spec }], tests: [{ file: 'orion/registry.spec.ts', name: 'Scenario 1: opens the registry', caseIds: ['TC-001'], dataNames: [] }], notes: [], ...o,
+  });
+  const ready = async (mode: { bad?: boolean } = {}) => {
+    const stages: string[] = [];
+    const s = await start({
+      executionEngine: engine(),
+      run: async (req) => {
+        stages.push(String(req.session?.stage));
+        if (req.session?.stage === 'PlaywrightPlanning') return outcome(planOut());
+        if (req.session?.stage === 'PlaywrightGeneration') {
+          const sha = /planSha256 "([0-9a-f]{64})"/.exec(req.appendSystemPrompt ?? '')?.[1] ?? '';
+          req.onProgress?.({ kind: 'tool', detail: 'StructuredOutput' });
+          return outcome(mode.bad ? genOut(sha, { tests: [{ file: 'orion/registry.spec.ts', name: 'Scenario 1: opens the registry', caseIds: ['TC-777'], dataNames: [] }] }) : genOut(sha));
+        }
+        throw new Error(`unexpected session ${req.session?.stage}`);
+      },
+    });
+    const v = await workspace(s, RUN_A, { design: needsData(), review: validReview([]) });
+    await approveCase(s, v, 'TC-001');
+    const job = await s.ok('POST', `${base}/plan`, { environment: 'devtest' });
+    assert.equal((await s.waitJob(job.jobId)).state, 'completed');
+    return { s, stages };
+  };
+  const approvePlan = async (s: S) => { const v = await s.ok('GET', base); await s.ok('POST', `${base}/approve`, { expectedRevision: v.state.revision, planRevision: 1, typedName: 'Pat Example' }); };
+
+  it('refuses before queuing while the plan is not approved, with a strict body, the token and the session', async () => {
+    const { s, stages } = await ready();
+    const notApproved = await s.raw('POST', `${base}/generate`, {});
+    assert.equal(notApproved.status, 409);
+    assert.match(notApproved.json.error, /approved plan/);
+    await approvePlan(s);
+    assert.equal((await s.raw('POST', `${base}/generate`, { prompt: 'x' })).status, 400, 'no free-form field');
+    assert.equal((await s.raw('POST', `${base}/generate`, { path: '/tmp' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/generate`, {}, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', `${base}/generate`, {}, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/generate`, {})).status, 400);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'playwright-generate').length, 0, 'nothing was queued');
+    assert.ok(!stages.includes('PlaywrightGeneration'));
+  });
+
+  it('generates as a job with real step progress and stores the generation and mapping under execute/generated/G001', async () => {
+    const { s, stages } = await ready();
+    await approvePlan(s);
+    const job = await s.ok('POST', `${base}/generate`, {});
+    assert.equal(job.kind, 'playwright-generate');
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.deepEqual(done.result, { generationId: 'G001', status: 'succeeded' });
+    assert.deepEqual(done.logs.map((l: Json) => /^Stage: Playwright generate (\d)\/5: /.exec(l.message)?.[1]).filter(Boolean), ['1', '2', '3', '4', '5']);
+    assert.equal(done.session.stage, 'PlaywrightGeneration');
+    assert.ok(done.logs.some((l: Json) => /^tool call: StructuredOutput/.test(l.message)));
+    assert.ok(stages.includes('PlaywrightGeneration'));
+    const v = await s.ok('GET', base);
+    assert.equal(v.generations.length, 1);
+    const g = v.generations[0];
+    assert.equal(g.valid, true);
+    assert.deepEqual(g.files.map((f: Json) => f.path), ['orion/registry.spec.ts']);
+    assert.deepEqual(g.mapping.mapped.map((m: Json) => [m.localCaseId, m.testIds]), [['TC-001', ['T001']]]);
+    assert.equal(v.state.latestGeneration, 'G001');
+    assert.equal(v.state.status, 'approved');
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', 'generated', 'G001');
+    assert.deepEqual(readdirSync(dir).sort(), ['manifest.json', 'orion']);
+    assert.ok(!JSON.stringify(v).match(/[A-Za-z]:\\\\Users|\/Users\//), 'no absolute path in the view');
+    assert.ok(!existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'executions')), 'the existing execution workflow is untouched');
+  });
+
+  it('a generation that fails validation is a failed job, stores nothing and shows no generation', async () => {
+    const { s } = await ready({ bad: true });
+    await approvePlan(s);
+    const job = await s.ok('POST', `${base}/generate`, {});
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'failed');
+    assert.match(done.error, /TC-777, which is not an approved case/);
+    const v = await s.ok('GET', base);
+    assert.deepEqual(v.generations, []);
+    assert.equal(v.state.latestGeneration, null);
+    assert.ok(!existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', 'generated')) || readdirSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', 'generated')).length === 0);
+  });
+});
+
+describe('Playwright Tests workflow routes (Execute, Stage E5): running a stored generation', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute`;
+  const ORION = 'https://devtest.example.com/orion/queue';
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  const engine = (): EngineDeps => {
+    const profile = mkdtempSync(path.join(os.tmpdir(), 'gk-pw-profile-'));
+    const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, process.cwd(), TEST_ENVIRONMENTS);
+    const client = {
+      connect: async () => {}, close: async () => {}, listTools: async () => ['browser_navigate', 'browser_tabs', 'browser_snapshot'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      callTool: async (name: string) => { const text = name === 'browser_tabs' ? `- 0: (current) [App](${ORION})` : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
+    } as unknown as McpHttpClient;
+    return { edgeVersion: () => '158.0.0.0', browserConfig: () => bcfg, environmentPolicy: TEST_ENVIRONMENTS, sleep: () => new Promise((r) => setTimeout(r, 10)), lockProfile: () => () => undefined, startServer: async () => ({ url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }), client: () => client };
+  };
+  const planOut = () => ({
+    schemaVersion: '1.0', storyId: STORY, generationRunId: RUN_A, environment: 'devtest', summary: 'Synthetic plan.', explorationNotes: [],
+    cases: [{ localCaseId: 'TC-001', application: 'orion', startingPoint: 'Orion landing page', preconditions: [], steps: [{ order: 1, action: 'Open the registry', expected: 'The registry is shown', sourceStep: 1, locatorHint: null }], dataNeeds: [], observations: [], risks: [], limitations: [] }],
+  });
+  const TITLE = 'Scenario 1: opens the registry';
+  const spec = `import { test, expect } from '@playwright/test';\n\ntest('${TITLE}', async ({ page }) => {\n  await page.goto(process.env.GK_URL_ORION ?? '');\n  await expect(page.getByRole('link', { name: 'Registry' })).toBeVisible();\n});\n`;
+  const genOut = (sha: string) => ({
+    schemaVersion: '1.0', storyId: STORY, generationRunId: RUN_A, planRevision: 1, planSha256: sha,
+    files: [{ path: 'orion/registry.spec.ts', content: spec }], tests: [{ file: 'orion/registry.spec.ts', name: TITLE, caseIds: ['TC-001'], dataNames: [] }], notes: [],
+  });
+  const runner = async (o: RunProcessOptions): Promise<RunProcessResult> => {
+    const out = path.join(o.cwd, 'out');
+    mkdirSync(out, { recursive: true });
+    const shot = path.join(out, 't0-final.png');
+    writeFileSync(shot, PNG);
+    writeFileSync(o.env.GK_REPORT_FILE ?? '', JSON.stringify({ suites: [{ title: 'all', file: 'all', specs: [{ title: TITLE, file: 'orion/registry.spec.ts', tests: [{ annotations: [], results: [{ status: 'passed', duration: 40, errors: [], attachments: [{ name: 'gk-final', path: shot, contentType: 'image/png' }] }] }] }], suites: [] }] }));
+    return { exitCode: 0, signal: null, stdout: '1 passed', stderr: '', timedOut: false, aborted: null, durationMs: 100, spawnError: null };
+  };
+  const ready = async () => {
+    const s = await start({
+      executionEngine: engine(), playwrightRunner: { runner, playwrightCli: () => 'fake-playwright-cli.js', testTimeoutMs: 5000 },
+      run: async (req) => {
+        if (req.session?.stage === 'PlaywrightPlanning') return outcome(planOut());
+        if (req.session?.stage === 'PlaywrightGeneration') return outcome(genOut(/planSha256 "([0-9a-f]{64})"/.exec(req.appendSystemPrompt ?? '')?.[1] ?? ''));
+        throw new Error(`unexpected session ${req.session?.stage}`);
+      },
+    });
+    const v = await workspace(s, RUN_A, { design: needsData(), review: validReview([]) });
+    await approveCase(s, v, 'TC-001');
+    assert.equal((await s.waitJob((await s.ok('POST', `${base}/plan`, { environment: 'devtest' })).jobId)).state, 'completed');
+    return s;
+  };
+  const approvePlan = async (s: S) => { const v = await s.ok('GET', base); await s.ok('POST', `${base}/approve`, { expectedRevision: v.state.revision, planRevision: 1, typedName: 'Pat Example' }); };
+  const body = { generationId: 'G001', typedName: 'Pat Example', acknowledgeWrites: true };
+
+  it('refuses before queuing: no generation, a strict body, the acknowledgement, the token and the session', async () => {
+    const s = await ready();
+    await approvePlan(s);
+    assert.equal((await s.raw('POST', `${base}/run`, body)).status, 409, 'no such generation');
+    await s.waitJob((await s.ok('POST', `${base}/generate`, {})).jobId);
+    assert.equal((await s.raw('POST', `${base}/run`, { ...body, acknowledgeWrites: false })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/run`, { generationId: 'G001', typedName: 'Pat' })).status, 400, 'the acknowledgement is required');
+    assert.equal((await s.raw('POST', `${base}/run`, { ...body, prompt: 'x' })).status, 400, 'no free-form field');
+    assert.equal((await s.raw('POST', `${base}/run`, { ...body, generationId: '../G001' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/run`, { ...body, typedName: '  ' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/run`, body, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', `${base}/run`, body, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/run`, body)).status, 400);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'playwright-run').length, 0, 'nothing was queued');
+  });
+
+  it('runs as a job with seven real steps and stores the results, evidence and the run record under execute/runs/X001', async () => {
+    const s = await ready();
+    await approvePlan(s);
+    await s.waitJob((await s.ok('POST', `${base}/generate`, {})).jobId);
+    const job = await s.ok('POST', `${base}/run`, body);
+    assert.equal(job.kind, 'playwright-run');
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.deepEqual(done.result, { executionRunId: 'X001', status: 'completed' });
+    assert.deepEqual(done.logs.map((l: Json) => /^Stage: Playwright run (\d)\/7: /.exec(l.message)?.[1]).filter(Boolean), ['1', '2', '3', '4', '5', '6', '7']);
+    const v = await s.ok('GET', base);
+    assert.equal(v.runs.length, 1);
+    const r = v.runs[0];
+    assert.equal(r.executionRunId, 'X001');
+    assert.equal(r.record.status, 'completed');
+    assert.equal(r.record.acknowledgedName, 'Pat Example');
+    assert.equal(r.problem, null);
+    assert.equal(r.results.cases.find((c: Json) => c.localCaseId === 'TC-001').outcome, 'Passed');
+    assert.ok(!JSON.stringify(v).match(/[A-Za-z]:\\Users|\/Users\//), 'no absolute path in the view');
+    assert.ok(!existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'executions')), 'the existing execution workflow is untouched');
+    assert.ok(existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', 'runs', 'X001', 'results.json')));
+  });
+
+  it('serves only evidence the verified results list, with nosniff and no-store, and refuses everything else', async () => {
+    const s = await ready();
+    await approvePlan(s);
+    await s.waitJob((await s.ok('POST', `${base}/generate`, {})).jobId);
+    await s.waitJob((await s.ok('POST', `${base}/run`, body)).jobId);
+    const v = await s.ok('GET', base);
+    const file: string = v.runs[0].results.tests[0].evidence[0]?.file ?? '';
+    assert.ok(file, 'the results list a screenshot');
+    const ok = await s.raw('GET', `${base}/runs/X001/evidence/${file}`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers['content-type'], 'image/png');
+    assert.equal(ok.headers['x-content-type-options'], 'nosniff');
+    assert.match(String(ok.headers['cache-control']), /no-store/);
+    assert.equal((await s.raw('GET', `${base}/runs/X001/evidence/${file}`, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('GET', `${base}/runs/X001/evidence/T099-final.png`)).status, 404);
+    assert.equal((await s.raw('GET', `${base}/runs/X001/evidence/unlisted.png`)).status, 400, 'not an evidence file name');
+    assert.equal((await s.raw('GET', `${base}/runs/X001/evidence/..%2Fresults.json`)).status >= 400, true);
+    assert.equal((await s.raw('GET', `${base}/runs/X999/evidence/${file}`)).status, 404);
+    assert.equal((await s.raw('GET', `${base}/runs/bad/evidence/${file}`)).status, 400);
+  });
+});
+
+describe('Execute: Create Execution Story routes', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute/execution-stories`;
+  const out = (o: Record<string, unknown> = {}) => ({
+    schemaVersion: 'gatekeeper-execution-story/1.0', storyId: STORY, generationRunId: RUN_A, title: 'Registry', summary: 'Checks the registry.',
+    instructions: [{ order: 1, instruction: 'Open the registry for <Visit ID>', expected_result: 'The registry is shown', test_case_ids: ['TC-001'], requirement_ids: [], data_refs: ['Visit ID'] }],
+    test_data: [{ name: 'Visit ID', description: 'A synthetic visit', test_case_ids: ['TC-001'], kind: 'identifier' }], ...o,
+  });
+  const ready = async (o: { approve?: boolean; story?: Record<string, unknown> } = {}) => {
+    const stages: string[] = [];
+    const s = await start({ run: async (req) => { stages.push(String(req.session?.stage)); if (req.session?.stage === 'ExecutionStory') return outcome(out(o.story)); throw new Error(`unexpected session ${req.session?.stage}`); } });
+    const v = await workspace(s, RUN_A, { design: needsData(), review: validReview([]) });
+    if (o.approve !== false) await approveCase(s, v, 'TC-001');
+    return { s, stages };
+  };
+
+  it('refuses before queuing: no approved case, a strict body, the token, the session and bad IDs', async () => {
+    const { s, stages } = await ready({ approve: false });
+    const none = await s.raw('POST', base, {});
+    assert.equal(none.status, 409);
+    assert.match(none.json.error, /no approved test cases/);
+    assert.deepEqual((await s.ok('GET', base)).approvedCases, 0);
+    const r2 = await ready();
+    assert.equal((await r2.s.raw('POST', base, { cases: ['TC-001'] })).status, 400, 'no caller-chosen cases');
+    assert.equal((await r2.s.raw('POST', base, { prompt: 'x' })).status, 400);
+    assert.equal((await r2.s.raw('POST', base, { environment: 'qastage' })).status, 400, 'no environment choice');
+    assert.equal((await r2.s.raw('POST', base, {}, { csrf: false })).status, 403);
+    assert.equal((await r2.s.raw('POST', base, {}, { auth: false })).status, 401);
+    assert.equal((await r2.s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/execution-stories`, {})).status, 400);
+    assert.equal((await r2.s.raw('GET', `${base}/not-an-id`)).status, 400);
+    assert.equal((await r2.s.raw('PUT', `${base}/not-an-id/data`, { values: [{ name: 'a', value: 'b' }] })).status, 400);
+    assert.equal((await r2.s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'execution-story').length, 0, 'nothing was queued');
+    assert.ok(!stages.includes('ExecutionStory') && !r2.stages.includes('ExecutionStory'));
+  });
+
+  it('runs as an execution-story job with real progress, collects the missing data in Execute and then saves the single artifact', async () => {
+    const { s, stages } = await ready();
+    const before = await s.ok('GET', base);
+    assert.deepEqual(before, { storyId: STORY, runId: RUN_A, approvedCases: 1, stories: [] });
+    const job = await s.ok('POST', base, {});
+    assert.equal(job.kind, 'execution-story');
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.equal(done.result.storyState, 'needs-data');
+    assert.deepEqual(done.logs.map((l: Json) => /^Stage: Execution story (\d)\/5: /.exec(l.message)?.[1]).filter(Boolean), ['1', '2', '3', '4', '5']);
+    assert.equal(done.session.stage, 'ExecutionStory');
+    assert.deepEqual(stages, ['ExecutionStory']);
+    const id = done.result.executionId as string;
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute');
+    assert.ok(!existsSync(path.join(dir, id)), 'nothing is written while data is missing');
+
+    const draft = await s.ok('GET', `${base}/${id}`);
+    assert.equal(draft.status, 'needs-data');
+    assert.deepEqual(draft.test_data_required.map((d: Json) => [d.name, d.status, d.value]), [['Visit ID', 'missing', null]]);
+    assert.deepEqual((await s.ok('GET', base)).stories, [{ executionId: id, status: 'needs-data' }]);
+
+    // refused values: strict body, unknown item and a credential-like value; the response never repeats the value
+    assert.equal((await s.raw('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: 'x', extra: 1 }] })).status, 400);
+    const secret = 'password=S3cret-Passw0rd-xyz';
+    const bad = await s.raw('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: secret }] });
+    assert.equal(bad.status, 400);
+    assert.ok(!JSON.stringify(bad.json).includes('S3cret'));
+    assert.equal((await s.raw('PUT', `${base}/${id}/data`, { values: [{ name: 'Nope', value: 'abc' }] })).status, 400);
+    assert.ok(!existsSync(path.join(dir, id)));
+
+    const saved = await s.ok('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: 'MRN: SEED-881841619 Visit ID: 975179093' }] });
+    assert.equal(saved.status, 'complete');
+    assert.deepEqual(readdirSync(path.join(dir, id)), ['execution_plan.json']);
+    const file = JSON.parse(readFileSync(path.join(dir, id, 'execution_plan.json'), 'utf8'));
+    assert.deepEqual(Object.keys(file).sort(), ['execution_story', 'test_cases_covered', 'test_data_required', 'time_taken', 'tokens_used']);
+    assert.equal(file.test_data_required[0].value, 'MRN: SEED-881841619 Visit ID: 975179093');
+    assert.equal((await s.ok('GET', `${base}/${id}`)).status, 'complete');
+    assert.deepEqual((await s.ok('GET', base)).stories, [{ executionId: id, status: 'complete' }]);
+    // a saved story is never changed
+    assert.equal((await s.raw('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: '1' }] })).status, 409);
+    // the Review store was not written
+    assert.ok(!existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json')));
+  });
+
+  it('a story that misses an approved case fails the job and saves nothing', async () => {
+    const { s } = await ready({ story: { instructions: [{ order: 1, instruction: 'Do it', expected_result: 'ok', test_case_ids: ['TC-099'], requirement_ids: [], data_refs: [] }], test_data: [] } });
+    const job = await s.ok('POST', base, {});
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'failed');
+    assert.match(done.error, /not covered|not an approved case/);
+    assert.deepEqual((await s.ok('GET', base)).stories, []);
+    assert.ok(!existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute')));
+  });
+});
+
+describe('Execute: run the saved execution story routes', () => {
+  const ORION = 'https://devtest.example.com/orion/queue';
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute/execution-stories`;
+  const storyOut = () => ({
+    schemaVersion: 'gatekeeper-execution-story/1.0', storyId: STORY, generationRunId: RUN_A, title: 'Registry', summary: 'Checks the registry.',
+    instructions: [{ order: 1, instruction: 'Open the registry for <Visit ID>', expected_result: 'The registry is shown', test_case_ids: ['TC-001'], requirement_ids: [], data_refs: ['Visit ID'] }],
+    test_data: [{ name: 'Visit ID', description: 'A synthetic visit', test_case_ids: ['TC-001'], kind: 'identifier' }],
+  });
+  const engine = (life: { locked: number; unlocked: number }): EngineDeps => {
+    const profile = mkdtempSync(path.join(os.tmpdir(), 'gk-story-run-profile-'));
+    const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, process.cwd(), TEST_ENVIRONMENTS);
+    const client = {
+      connect: async () => {}, close: async () => {}, listTools: async () => ['browser_navigate', 'browser_tabs', 'browser_snapshot'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      callTool: async (name: string) => { const text = name === 'browser_tabs' ? `- 0: (current) [App](${ORION})` : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
+    } as unknown as McpHttpClient;
+    return {
+      edgeVersion: () => '158.0.0.0', browserConfig: () => bcfg, environmentPolicy: TEST_ENVIRONMENTS, sleep: () => new Promise((r) => setTimeout(r, 10)),
+      lockProfile: () => { life.locked += 1; return () => { life.unlocked += 1; }; },
+      startServer: async () => ({ url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }), client: () => client,
+      runSession: (async (_cfg: unknown, input: Record<string, unknown>) => ({
+        name: input.name, ok: true, failure: null, structured: { steps: [{ step: 1, status: 'done', note: 'The registry was shown.' }], summary: 'Done.' }, model: 't', claudeCodeVersion: 't', playwrightServerStatus: 'connected',
+        exposedBrowserTools: [], toolCalls: [], guard: [], costUsd: 0.1, turns: 1, durationMs: 1,
+      })) as unknown as EngineDeps['runSession'],
+    };
+  };
+  const saved = async (life = { locked: 0, unlocked: 0 }) => {
+    const sessions: string[] = [];
+    const s = await start({ run: async (req) => { sessions.push(String(req.session?.stage)); if (req.session?.stage === 'ExecutionStory') return outcome(storyOut()); throw new Error(`unexpected session ${req.session?.stage}`); }, executionEngine: engine(life), reportRenderer: async () => Buffer.from('%PDF-1.7 fake') });
+    const v = await workspace(s, RUN_A, { design: needsData(), review: validReview([]) });
+    await approveCase(s, v, 'TC-001');
+    const done = await s.waitJob((await s.ok('POST', base, {})).jobId);
+    const id = done.result.executionId as string;
+    return { s, id, life, sessions, draftOnly: async () => id };
+  };
+  const supply = (s: S, id: string) => s.ok('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: 'MRN: SEED-881841619 Visit ID: 975179093' }] });
+
+  it('refuses before queuing: an unsaved story, a strict body, the token, the session and bad IDs', async () => {
+    const { s, id } = await saved();
+    assert.equal((await s.raw('POST', `${base}/${id}/execute`, {})).status, 409, 'the story still waits for its test data');
+    assert.equal((await s.raw('GET', `${base}/${id}/log`)).status, 200, 'the log of a story that never ran is simply empty');
+    assert.equal((await s.raw('GET', `${base}/${id}/execution-report.pdf`)).status, 404, 'no report before a run');
+    await supply(s, id);
+    assert.equal((await s.raw('POST', `${base}/${id}/execute`, { environment: 'qastage' })).status, 400, 'no environment, case, prompt or browser choice');
+    assert.equal((await s.raw('POST', `${base}/${id}/execute`, { prompt: 'x' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/${id}/execute`, {}, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', `${base}/${id}/execute`, {}, { auth: false })).status, 401);
+    assert.equal((await s.raw('GET', `${base}/${id}/log`, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `${base}/not-an-id/execute`, {})).status, 400);
+    assert.equal((await s.raw('GET', `${base}/not-an-id/log`)).status, 400);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/execution-stories/${id}/execute`, {})).status, 400);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'execution-story-run').length, 0, 'nothing was queued');
+  });
+
+  it('executes the saved story as an execution-story-run job and serves the scrubbed log, from a line number, with nothing else written', async () => {
+    const life = { locked: 0, unlocked: 0 };
+    const { s, id, sessions } = await saved(life);
+    await supply(s, id);
+    const job = await s.ok('POST', `${base}/${id}/execute`, {});
+    assert.equal(job.kind, 'execution-story-run');
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.equal(done.result.status, 'succeeded');
+    assert.deepEqual(sessions, ['ExecutionStory'], 'the story was not regenerated and no planner ran');
+    assert.deepEqual(life, { locked: 1, unlocked: 1 }, 'the profile lock was taken and released');
+    const log = await s.ok('GET', `${base}/${id}/log`);
+    assert.equal(log.exists, true);
+    assert.equal(log.running, false);
+    assert.match(log.lines[0], /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| Execution started$/);
+    assert.match(log.lines.at(-4), /\| Total tokens used: not reported by the provider$/);
+    assert.match(log.lines.at(-1), /\| End timestamp: /);
+    const text = JSON.stringify(log);
+    for (const secret of ['Zq7!synthetic-pass-9', 'qa.automation@example.org', '975179093']) assert.ok(!text.includes(secret), 'no credential or supplied value in the log response');
+    const rest = await s.ok('GET', `${base}/${id}/log?from=2`);
+    assert.deepEqual(rest.lines, log.lines.slice(2));
+    assert.equal((await s.raw('GET', `${base}/${id}/log?from=-1`)).status, 200, 'a bad offset is read as 0');
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', id);
+    assert.deepEqual(readdirSync(dir).sort(), ['execution-report.html', 'execution-report.pdf', 'execution-results.json', 'execution.log', 'execution_plan.json']);
+    assert.deepEqual(log.reports, { html: true, pdf: true });
+    const dl = `${base}/${id}/execution-report`;
+    const html = await s.raw('GET', `${dl}.html`);
+    assert.equal(html.status, 200);
+    assert.match(String(html.headers['content-type']), /text\/html/);
+    assert.match(String(html.headers['content-disposition']), /attachment; filename="execution-report\.html"/);
+    assert.equal(html.headers['x-content-type-options'], 'nosniff');
+    assert.match(String(html.headers['content-security-policy']), /sandbox/);
+    assert.match(String(html.headers['cache-control']), /no-store/);
+    assert.match(html.text ?? JSON.stringify(html.json), /Execution report/);
+    const pdf = await s.raw('GET', `${dl}.pdf`);
+    assert.equal(pdf.status, 200);
+    assert.equal(pdf.headers['content-type'], 'application/pdf');
+    assert.equal((await s.raw('GET', `${dl}.pdf`, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('GET', `${base}/not-an-id/execution-report.pdf`)).status, 400);
+    assert.equal((await s.raw('GET', `${dl}.docx`)).status, 404, 'only the two report names exist');
+    const plan = JSON.parse(readFileSync(path.join(dir, 'execution_plan.json'), 'utf8'));
+    assert.deepEqual(Object.keys(plan).sort(), ['execution_story', 'test_cases_covered', 'test_data_required', 'time_taken', 'tokens_used'], 'the execution plan is unchanged');
+  });
+});
+
+describe('V2 Save Plan routes (Playwright planner for a saved execution story)', () => {
+  const ORION = 'https://devtest.example.com/orion/queue';
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/execute/execution-stories`;
+  const VALUE = '975179093';
+  const storyOut = () => ({
+    schemaVersion: 'gatekeeper-execution-story/1.0', storyId: STORY, generationRunId: RUN_A, title: 'Registry', summary: 'Checks the registry.',
+    instructions: [{ order: 1, instruction: 'Open the registry for <Visit ID>', expected_result: 'The registry is shown', test_case_ids: ['TC-001'], requirement_ids: [], data_refs: ['Visit ID'] }],
+    test_data: [{ name: 'Visit ID', description: 'A synthetic visit', test_case_ids: ['TC-001'], kind: 'identifier' }],
+  });
+  const planOut = () => ({
+    schemaVersion: '1.0', storyId: STORY, generationRunId: RUN_A, environment: 'devtest', summary: 'Synthetic plan.',
+    cases: [{
+      localCaseId: 'TC-001', application: 'orion', startingPoint: 'Orion landing page', preconditions: ['Signed in.'],
+      steps: [{ order: 1, action: 'Open the page', expected: null, sourceStep: 1, locatorHint: null }, { order: 2, action: 'Read the content', expected: 'MODEL WORDING', sourceStep: 2, locatorHint: 'text "Content"' }],
+      dataNeeds: ['Visit ID'], observations: ['It loads after a delay.'], risks: [], limitations: [],
+    }],
+    explorationNotes: [],
+  });
+  const mode = { fail: false, gate: null as Promise<void> | null };
+  const engine = (): EngineDeps => {
+    const profile = mkdtempSync(path.join(os.tmpdir(), 'gk-pwplan-route-profile-'));
+    const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, process.cwd(), TEST_ENVIRONMENTS);
+    const client = {
+      connect: async () => {}, close: async () => {}, listTools: async () => ['browser_navigate', 'browser_tabs', 'browser_snapshot'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
+      callTool: async (name: string) => { const text = name === 'browser_tabs' ? `- 0: (current) [App](${ORION})` : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
+    } as unknown as McpHttpClient;
+    return {
+      edgeVersion: () => '158.0.0.0', browserConfig: () => bcfg, environmentPolicy: TEST_ENVIRONMENTS, sleep: () => new Promise((r) => setTimeout(r, 10)),
+      lockProfile: () => () => undefined,
+      startServer: async () => ({ url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }), client: () => client,
+      runSession: (async (_cfg: unknown, input: Record<string, unknown>) => { await mode.gate; return {
+        name: input.name, ok: !mode.fail, failure: mode.fail ? 'the synthetic planner failed' : null, structured: mode.fail ? null : planOut(), model: 't', claudeCodeVersion: 't', playwrightServerStatus: 'connected',
+        exposedBrowserTools: [], toolCalls: [], guard: [], costUsd: 0.1, turns: 1, durationMs: 1,
+      }; }) as unknown as EngineDeps['runSession'],
+    };
+  };
+  const setup = async (supply = true, extra: Opts = {}) => {
+    mode.fail = false;
+    mode.gate = null;
+    const s = await start({ run: async (req) => { if (req.session?.stage === 'ExecutionStory') return outcome(storyOut()); throw new Error(`unexpected session ${req.session?.stage}`); }, executionEngine: engine(), ...extra });
+    const v = await workspace(s, RUN_A, { design: needsData(), review: validReview([]) });
+    await approveCase(s, v, 'TC-001');
+    const done = await s.waitJob((await s.ok('POST', base, {})).jobId);
+    const id = done.result.executionId as string;
+    if (supply) await s.ok('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: `MRN: SEED-881841619 Visit ID: ${VALUE}` }] });
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', id);
+    return { s, id, dir, url: `${base}/${id}/playwright` };
+  };
+
+  it('saves a plan.md that a person edited: strict body, structure checked, tests cleared, no job, and the usual protections', async () => {
+    const { s, id, dir, url } = await setup();
+    const done = await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    const view = await s.ok('GET', url);
+    const edited = view.planMarkdown + '\\nA note a person added.\\n';
+    for (const body of [{}, { markdown: edited }, { markdown: edited, expectedRevision: view.revision, extra: 1 }, { markdown: '', expectedRevision: view.revision }]) assert.equal((await s.raw('PUT', `${url}/plan`, body)).status, 400, JSON.stringify(body).slice(0, 60));
+    assert.equal((await s.raw('PUT', `${url}/plan`, { markdown: edited, expectedRevision: view.revision }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('PUT', `${url}/plan`, { markdown: edited, expectedRevision: view.revision }, { auth: false })).status, 401);
+    assert.equal((await s.raw('PUT', `${url}/plan`, { markdown: edited, expectedRevision: view.revision }, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('PUT', `${url}/plan`, { markdown: '# nothing\\n', expectedRevision: view.revision })).status, 400, 'a plan without the approved cases is refused');
+    assert.equal((await s.raw('PUT', `${url}/plan`, { markdown: edited, expectedRevision: view.revision + 9 })).status, 409, 'a stale revision is refused');
+    assert.equal(readFileSync(path.join(dir, 'plan.md'), 'utf8'), view.planMarkdown, 'nothing was written by a refusal');
+    const ok = await s.ok('PUT', `${url}/plan`, { markdown: edited, expectedRevision: view.revision });
+    assert.equal(ok.revision > view.revision, true);
+    const after = await s.ok('GET', url);
+    assert.equal(after.planMarkdown, edited);
+    assert.deepEqual([after.status, after.planVerified, after.testsGenerated, after.problems], ['plan-saved', true, false, []]);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'execution-playwright-plan').length, 1, 'saving an edit queued no job');
+  });
+
+  it('refuses before queuing: an unsaved story, a strict body, the token, the session, the project and bad IDs', async () => {
+    const { s, id, url } = await setup(false);
+    assert.equal((await s.raw('POST', `${url}/plan`, {})).status, 409, 'the story still waits for its test data');
+    await s.ok('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: `MRN: SEED-881841619 Visit ID: ${VALUE}` }] });
+    for (const body of [{ environment: 'qastage' }, { prompt: 'x' }, { cases: ['TC-001'] }, { executionStory: {} }, { adoId: 1 }]) assert.equal((await s.raw('POST', `${url}/plan`, body)).status, 400, JSON.stringify(body));
+    assert.equal((await s.raw('POST', `${url}/plan`, {}, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', `${url}/plan`, {}, { auth: false })).status, 401);
+    assert.equal((await s.raw('GET', url, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `${url}/plan`, {}, { origin: 'http://evil.example' })).status, 403);
+    assert.equal((await s.raw('POST', `${url}/plan`, {}, { host: 'evil.example' })).status, 421);
+    assert.equal((await s.raw('POST', `${url}/plan`, {}, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('GET', url, undefined, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('POST', `${base}/not-an-id/playwright/plan`, {})).status, 400);
+    assert.equal((await s.raw('GET', `${base}/not-an-id/playwright`)).status, 400);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/execution-stories/${id}/playwright/plan`, {})).status, 400);
+    assert.equal((await s.raw('POST', `${base}/ES20260101T000000Z-ffffff/playwright/plan`, {})).status, 404);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'execution-playwright-plan').length, 0, 'nothing was queued');
+  });
+
+  it('shows the story-ready state, then saves the plan as an execution-playwright-plan job with only the approved artifacts', async () => {
+    const { s, id, dir, url } = await setup();
+    const before = await s.ok('GET', url);
+    assert.deepEqual([before.status, before.canSavePlan, before.planVerified, before.executeReady, before.planMarkdown], ['story-ready', true, false, false, null]);
+    const job = await s.ok('POST', `${url}/plan`, {});
+    assert.equal(job.kind, 'execution-playwright-plan');
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.equal(done.result.status, 'succeeded');
+    const after = await s.ok('GET', url);
+    assert.deepEqual([after.status, after.planVerified, after.canSavePlan, after.stale, after.executeReady, after.problems], ['plan-saved', true, true, false, true, []], 'the backend now reports Execute ready: the fixture has a saved story, a verified plan and an automated sign-in');
+    assert.match(after.planMarkdown, /Expected \[TC-001\.S2\]/);
+    assert.doesNotMatch(after.planMarkdown, /MODEL WORDING/);
+    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'plan.md', 'playwright-state.json']);
+    assert.deepEqual(readdirSync(path.join(dir, '..')).filter((n) => !n.startsWith('ES')), [], 'no run-level planner artifacts');
+    const text = JSON.stringify([after, done, readFileSync(path.join(dir, 'plan.md'), 'utf8'), readFileSync(path.join(dir, 'playwright-state.json'), 'utf8')]);
+    for (const secret of [VALUE, 'Zq7!synthetic-pass-9', 'qa.automation@example.org']) assert.ok(!text.includes(secret), 'no supplied value or credential in the response, plan or state');
+    assert.ok(done.logs.some((l: Json) => String(l.message).startsWith('[Planner] Preparing execution inputs')));
+    assert.ok(done.logs.some((l: Json) => String(l.message) === '[Planner] Plan saved successfully'));
+    assert.equal(JSON.stringify(after).match(/"pid"|"token"/), null);
+    // A valid plan can be replaced: Save Plan explores again and replaces plan.md; nothing else in the folder changes.
+    const again = await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId);
+    assert.equal(again.state, 'completed', JSON.stringify(again));
+    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'plan.md', 'playwright-state.json']);
+    const replaced = await s.ok('GET', url);
+    assert.deepEqual([replaced.status, replaced.planVerified, replaced.problems], ['plan-saved', true, []]);
+  });
+
+  it('refuses a second Save Plan while one is queued or running', async () => {
+    const { s, url } = await setup();
+    let release: () => void = () => undefined;
+    mode.gate = new Promise<void>((r) => { release = r; });
+    const first = await s.ok('POST', `${url}/plan`, {});
+    const second = await s.raw('POST', `${url}/plan`, {});
+    assert.equal(second.status, 409);
+    assert.match(second.text, /A planning job for this story is still queued or running/);
+    const exec = await s.raw('POST', `${url}/execute`, { typedName: 'Synthetic Tester' });
+    assert.equal(exec.status, 409, 'Execute is refused while Save Plan is queued or running');
+    assert.match(exec.text, /A planning job for this story is still queued or running/);
+    release();
+    await s.waitJob(first.jobId);
+    mode.gate = null;
+  });
+
+  it('records a failed planning job with its cause, keeps Execute disabled and lets the person retry', async () => {
+    const { s, dir, url } = await setup();
+    mode.fail = true;
+    const done = await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId);
+    assert.equal(done.state, 'failed');
+    assert.match(done.error, /planner session failed/);
+    const v = await s.ok('GET', url);
+    assert.deepEqual([v.status, v.canSavePlan, v.planVerified, v.executeReady, v.planMarkdown], ['plan-failed', true, false, false, null]);
+    assert.match(v.lastError.message, /planner session failed/);
+    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'playwright-state.json']);
+    mode.fail = false;
+    assert.equal((await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId)).state, 'completed');
+    assert.equal((await s.ok('GET', url)).status, 'plan-saved');
+  });
+
+  it('marks the plan stale when the execution story file changes', async () => {
+    const { s, dir, url } = await setup();
+    await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId);
+    const file = path.join(dir, 'execution_plan.json');
+    const story = JSON.parse(readFileSync(file, 'utf8'));
+    story.execution_story.summary = 'A changed summary.';
+    writeFileSync(file, JSON.stringify(story));
+    const v = await s.ok('GET', url);
+    assert.deepEqual([v.stale, v.planVerified, v.canSavePlan, v.executeReady], [true, false, true, false]);
+  });
+
+  // ------------------------------------------------------------------------------------------------------------ V2 Execute (generate -> run -> report)
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  const FAKE_PDF = Buffer.from('%PDF-1.7 fake renderer output\n%%EOF\n');
+  const sha256 = (b: Buffer | string): string => createHash('sha256').update(b).digest('hex');
+  const xmode = { run: 'completed' as 'completed' | 'failed' | 'cancel', runs: 0, renderFails: false, renders: 0 };
+  const execResults = (planSha: string, cancelled = false) => PlaywrightResults.parse({
+    schemaVersion: 'gatekeeper-playwright-results/1.0', project: 'sm1', storyId: STORY, runId: RUN_A, executionId: 'x', status: cancelled ? 'cancelled' : 'completed', planSha256: planSha, environment: 'devtest',
+    startedAt: '2026-12-14T10:00:00.000Z', endedAt: new Date().toISOString(), durationMs: 1000, startedBy: 'someone', acknowledgedName: 'someone', runner: null, signIn: null, edgeVersion: null,
+    tests: [{ testId: 'T001', file: 'a.spec.ts', title: 'TC-001 | ADO not published | t', caseId: 'TC-001', adoTestCaseId: null, status: cancelled ? 'notRun' : 'passed', durationMs: 5, error: null, blockedReason: null, selections: { matched: 0, notMatched: 0 }, blockedHosts: [], externalPassiveHosts: [] }],
+    expectedResults: [{ id: 'TC-001.S2', caseId: 'TC-001', testId: 'T001', status: cancelled ? 'not-verified' : 'passed', reason: cancelled ? 'cancelled' : null, message: null, evidence: cancelled ? null : 'T001-verify-1-TC-001.S2.png', durationMs: 5 }],
+    casesWithoutTests: [], requests: { note: 'Requests are recorded only. No request is blocked by method or by whether it references supplied data, and no runtime data isolation is claimed.', observed: 0, referencingSuppliedData: 0, notReferencing: 0, items: [] },
+    totals: { tests: 1, testsPassed: cancelled ? 0 : 1, testsFailed: 0, testsOther: cancelled ? 1 : 0, expectedResults: 1, passed: cancelled ? 0 : 1, failed: 0, notVerified: cancelled ? 1 : 0 },
+    evidence: cancelled ? [] : [{ file: 'T001-verify-1-TC-001.S2.png', sha256: sha256(PNG), bytes: PNG.length, kind: 'verify', testId: 'T001', expectedResultId: 'TC-001.S2' }], notes: [],
+  });
+  /** A Workspace with a saved plan and valid generated tests (so the real generator reuses them: no Claude session), and a fake runner process. */
+  const execSetup = async () => {
+    xmode.run = 'completed'; xmode.runs = 0; xmode.renderFails = false; xmode.renders = 0;
+    const holder: { run?: (i: Record<string, any>) => Promise<{ status: 'completed' | 'cancelled' | 'failed'; failure: { kind: string; message: string } | null; totals: null }> } = {};
+    const s0 = await setup(true, {
+      reportRenderer: async () => { xmode.renders += 1; if (xmode.renderFails) throw new Error('The local PDF renderer failed while rendering the report. Nothing was stored.'); return FAKE_PDF; },
+      executionPlaywright: { runner: { run: (i: never) => holder.run!(i) } as never },
+    });
+    await s0.s.waitJob((await s0.s.ok('POST', `${s0.url}/plan`, {})).jobId);
+    const ids = { storyId: STORY, runId: RUN_A, executionId: s0.id };
+    const store = new PlaywrightExecutionStore(s0.s.config);
+    const g = await store.begin(ids, 'generate', store.read(ids).revision);
+    await store.completeGeneration(ids, g.token, [{ name: 'a.spec.ts', content: "import { test } from '@playwright/test';\n", caseIds: ['TC-001'] }]);
+    const planSha = store.readState(ids)!.plan!.sha256;
+    holder.run = async (input) => {
+      xmode.runs += 1;
+      const b = await store.begin(ids, 'run', store.read(ids).revision);
+      if (xmode.run === 'failed') { await store.fail(ids, b.token, 'run', 'Sign-in', 'Automated sign-in stopped.'); return { status: 'failed', failure: { kind: 'sign-in', message: 'Automated sign-in stopped.' }, totals: null }; }
+      const cancelled = xmode.run === 'cancel';
+      if (cancelled) await new Promise<void>((r) => { if (input.progress.signal.aborted) r(); else input.progress.signal.addEventListener('abort', () => r()); });
+      const r = execResults(planSha, cancelled);
+      await store.completeRun(ids, b.token, { results: JSON.stringify({ ...r, executionId: s0.id }), evidence: r.evidence.map((e) => ({ name: e.file, bytes: PNG })), cancelled });
+      return { status: cancelled ? 'cancelled' : 'completed', failure: null, totals: null };
+    };
+    return { ...s0, ids, store, ex: `${base}/${s0.id}/playwright` };
+  };
+
+  it('Execute refuses before queuing: strict body, typed name, readiness, token, session, CSRF, Host, Origin, project and bad IDs', async () => {
+    const { s, id, store, ids, ex } = await execSetup();
+    const url = `${ex}/execute`;
+    assert.equal((await s.ok('GET', `${base}/${id}/playwright`)).executeReady, true, 'the backend reports Execute ready');
+    for (const body of [{}, { typedName: 1 }, { typedName: 'Pat', environment: 'qastage' }, { typedName: 'Pat', cases: ['TC-001'] }, { typedName: 'Pat', generationId: 'G001' }, { typedName: 'x'.repeat(201) }]) assert.equal((await s.raw('POST', url, body)).status, 400, JSON.stringify(body).slice(0, 60));
+    assert.equal((await s.raw('POST', url, { typedName: '   ' })).status, 400, 'a blank name is refused');
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { origin: 'http://evil.example' })).status, 403);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { host: 'evil.example' })).status, 421);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('GET', `${ex}/results`, undefined, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('POST', `${ex}/report`, {}, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.pdf`, undefined, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('GET', `${ex}/results`, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `${base}/not-an-id/playwright/execute`, { typedName: 'Pat' })).status, 400);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/runs/not-a-run/execute/execution-stories/${id}/playwright/execute`, { typedName: 'Pat' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/ES20260101T000000Z-ffffff/playwright/execute`, { typedName: 'Pat' })).status, 404);
+    assert.equal((await s.raw('GET', `${base}/not-an-id/playwright-report.pdf`)).status, 400);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'execution-playwright-execute').length, 0, 'nothing was queued');
+    assert.equal(xmode.runs, 0);
+    // not ready: a stale plan is refused with 409 and nothing is queued
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', id);
+    const file = path.join(dir, 'execution_plan.json');
+    const story = JSON.parse(readFileSync(file, 'utf8')); story.execution_story.summary = 'A changed summary.'; writeFileSync(file, JSON.stringify(story));
+    assert.equal((await s.ok('GET', `${base}/${id}/playwright`)).executeReady, false);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' })).status, 409);
+    assert.equal(store.read(ids).busy, null);
+    assert.equal(xmode.runs, 0);
+  });
+
+  it('Execute is not offered before a plan is saved', async () => {
+    const early = await setup();
+    const v = await early.s.ok('GET', early.url);
+    assert.deepEqual([v.executeReady, v.executeNote], [false, 'Save the plan first.']);
+    assert.equal((await early.s.raw('POST', `${early.url}/execute`, { typedName: 'Pat' })).status, 409);
+  });
+
+  it('one Execute job generates (reusing the valid tests), runs and reports; the results, outcomes and downloads are available and protected', async () => {
+    const { s, id, dir, ex, ids, store } = await execSetup();
+    const job = await s.ok('POST', `${ex}/execute`, { typedName: 'Pat Typed' });
+    assert.equal(job.kind, 'execution-playwright-execute');
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.deepEqual([done.result.status, done.result.phase, done.result.generation, done.result.run, done.result.report.state], ['completed', 'report', 'reused', 'completed', 'generated']);
+    assert.equal(xmode.runs, 1);
+    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'plan.md', 'playwright-evidence', 'playwright-report.html', 'playwright-report.pdf', 'playwright-results.json', 'playwright-state.json', 'tests']);
+    assert.ok(done.logs.some((l: Json) => String(l.message).startsWith('[Execute] Step 1 of 3')));
+    assert.ok(done.logs.some((l: Json) => String(l.message).startsWith('[Execute] Step 3 of 3')));
+    assert.ok(!JSON.stringify(done).includes('Pat Typed'), 'the typed name is not in the job');
+    const r = await s.ok('GET', `${ex}/results`);
+    assert.deepEqual([r.available, r.forCurrentPlan, r.report.state, r.run.status], [true, true, 'fresh', 'completed']);
+    assert.deepEqual(r.cases.map((c: Json) => [c.caseId, c.outcome]), [['TC-001', 'Passed']]);
+    assert.deepEqual(r.counts.cases, { Passed: 1, Failed: 0, Blocked: 0, 'Not Verified': 0 });
+    for (const [kind, type] of [['html', 'text/html'], ['pdf', 'application/pdf']] as const) {
+      const d = await s.raw('GET', `${base}/${id}/playwright-report.${kind}`);
+      assert.equal(d.status, 200);
+      assert.match(String(d.headers['content-type']), new RegExp(type.replace('/', '\\/')));
+      assert.match(String(d.headers['content-disposition']), new RegExp(`attachment; filename="playwright-report\\.${kind}"`));
+      assert.equal(d.headers['x-content-type-options'], 'nosniff');
+      assert.match(String(d.headers['content-security-policy']), /sandbox; default-src 'none'/);
+      assert.match(String(d.headers['cache-control']), /no-store/);
+      assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.${kind}`, undefined, { auth: false })).status, 401);
+    }
+    assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.docx`)).status, 404);
+    const html = (await s.raw('GET', `${base}/${id}/playwright-report.html`)).text;
+    assert.match(html, /Playwright Execution Report/);
+    assert.ok(!html.includes('Pat Typed') && !html.includes('Zq7!synthetic-pass-9') && !html.includes('qa.automation@example.org'));
+    assert.equal(store.read(ids).status, 'completed');
+    // A finished report that no longer matches the results is not served; it is made again on request without a test run.
+    const state = readFileSync(path.join(dir, 'playwright-state.json'), 'utf8');
+    writeFileSync(path.join(dir, 'playwright-report.pdf'), Buffer.from('%PDF-1.7 replaced\n'));
+    assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.pdf`)).status, 409);
+    assert.equal((await s.ok('GET', `${ex}/results`)).report.state, 'invalid');
+    const again = await s.ok('POST', `${ex}/report`, {});
+    assert.equal(again.state, 'fresh');
+    assert.equal(xmode.runs, 1, 'regenerating the report started no test');
+    assert.equal(readFileSync(path.join(dir, 'playwright-state.json'), 'utf8'), state, 'the state is unchanged');
+    assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.pdf`)).status, 200);
+    assert.equal((await s.raw('POST', `${ex}/report`, { x: 1 })).status, 400);
+  });
+
+  it('a report failure keeps the results, finishes with a warning, and Generate report works without running a test', async () => {
+    const { s, id, dir, ex } = await execSetup();
+    xmode.renderFails = true;
+    const done = await s.waitJob((await s.ok('POST', `${ex}/execute`, { typedName: 'Pat' })).jobId);
+    assert.equal(done.state, 'completed');
+    assert.equal(done.result.report.state, 'failed');
+    assert.match(done.result.report.message, /renderer failed/);
+    assert.ok(done.logs.some((l: Json) => l.level === 'warn' && /Generate report/.test(String(l.message))));
+    assert.equal(xmode.runs, 1);
+    assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith('playwright-report')), []);
+    const r = await s.ok('GET', `${ex}/results`);
+    assert.deepEqual([r.available, r.report.state], [true, 'none']);
+    assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.pdf`)).status, 404);
+    assert.equal((await s.raw('POST', `${ex}/report`, {})).status >= 400, true, 'the renderer still fails');
+    xmode.renderFails = false;
+    assert.equal((await s.ok('POST', `${ex}/report`, {})).state, 'fresh');
+    assert.equal(xmode.runs, 1, 'no test was run again');
+    assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.html`)).status, 200);
+  });
+
+  it('a failed run is reported as failed, keeps what it had and offers no report when there are no results', async () => {
+    const { s, ex, dir } = await execSetup();
+    xmode.run = 'failed';
+    const done = await s.waitJob((await s.ok('POST', `${ex}/execute`, { typedName: 'Pat' })).jobId);
+    assert.equal(done.state, 'failed');
+    assert.match(done.error, /Automated sign-in stopped/);
+    assert.deepEqual([done.result.run, done.result.report.state], ['failed', 'skipped']);
+    assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith('playwright-report') || n === 'playwright-results.json'), []);
+    assert.equal((await s.ok('GET', `${ex}/results`)).available, false);
+    xmode.run = 'completed';
+    assert.equal((await s.waitJob((await s.ok('POST', `${ex}/execute`, { typedName: 'Pat' })).jobId)).state, 'completed', 'the person can run again');
+  });
+
+  it('cancelling a running Execute job stores partial results and still makes the report', async () => {
+    const { s, ex, id } = await execSetup();
+    xmode.run = 'cancel';
+    const job = await s.ok('POST', `${ex}/execute`, { typedName: 'Pat' });
+    for (let i = 0; i < 100 && xmode.runs === 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(xmode.runs, 1, 'the run started');
+    assert.equal((await s.raw('POST', `${ex}/execute`, { typedName: 'Pat' })).status, 409, 'a second Execute is refused while one runs');
+    assert.equal((await s.raw('POST', `${ex}/plan`, {})).status, 409, 'Save Plan is refused while Execute runs');
+    await s.ok('POST', `/api/jobs/${job.jobId}/cancel`, {});
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'cancelled', JSON.stringify(done));
+    assert.deepEqual([done.result.run, done.result.report.state], ['cancelled', 'generated']);
+    const r = await s.ok('GET', `${ex}/results`);
+    assert.deepEqual([r.run.status, r.run.partial, r.cases[0].outcome, r.report.state], ['cancelled', true, 'Not Verified', 'fresh']);
+    assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.pdf`)).status, 200);
+  });
+
 });

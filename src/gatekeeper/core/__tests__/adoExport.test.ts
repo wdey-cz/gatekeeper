@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { buildAdoExport, csvCell, EXPORT_COLUMNS } from '../publish/adoExport';
+import { buildAdoExport, csvCell, EXPORT_COLUMNS, IMPORT_COLUMNS } from '../publish/adoExport';
 import type { WorkingCase } from '../publish/workspace';
 import { TestCase } from '../schemas/testDesign';
 import { testCase } from './fixtures/design';
@@ -84,5 +84,52 @@ describe('Stage 4 ADO CSV export', () => {
     const r = buildAdoExport([]);
     assert.deepEqual(r.included, []);
     assert.equal(lines(r.csv).length, 1);
+  });
+});
+
+describe('Azure DevOps import profile (Review → Test cases)', () => {
+  const profile = { importProfile: { areaPath: 'Example Project' } };
+  it('leaves the original export byte for byte unchanged without the profile', () => {
+    const cases = [working(1, 'Approved'), working(2, 'NeedsReview')];
+    assert.equal(buildAdoExport(cases, {}).csv, buildAdoExport(cases).csv);
+    assert.equal(lines(buildAdoExport(cases).csv)[0], EXPORT_COLUMNS.join(','));
+  });
+
+  it('writes the import columns, ordered steps with separate action and expected result, and the case fields once', () => {
+    const r = buildAdoExport([working(1, 'Approved', { steps: [{ action: 'Open the page', expectedResult: 'The page opens.' }, { action: 'Click Save', expectedResult: 'A saved message shows.' }, { action: 'Close the page', expectedResult: '' }] })], profile);
+    assert.deepEqual(r.included, ['TC-001']);
+    const l = lines(r.csv);
+    assert.equal(l[0], IMPORT_COLUMNS.join(','));
+    assert.equal(l.length, 4);
+    assert.ok(l[1].startsWith(',Test Case,Synthetic case 1,1,Open the page,The page opens.,Example Project,,Design,1,'), l[1]);
+    assert.equal(l[2], ',,,2,Click Save,A saved message shows.,,,,,');
+    assert.equal(l[3], ',,,3,Close the page,,,,,,');
+    assert.ok(r.csv.startsWith('﻿') && r.csv.endsWith('\r\n'));
+  });
+
+  it('leaves ID and Assigned To blank, sets State to Design, and puts objective, preconditions and test data in the description as escaped HTML', () => {
+    const r = buildAdoExport([working(1, 'Approved', { objective: 'Check <b>bold</b> & more', preconditions: ['A user exists', 'The "page" is open'], testData: [{ name: 'Patient ID', description: 'An existing patient', value: null, source: 'placeholder', sensitive: false }] })], profile);
+    const row = lines(r.csv)[1];
+    assert.ok(row.startsWith(',Test Case,'), 'ID is blank');
+    assert.ok(row.includes(',Example Project,,Design,'), 'Area Path, blank Assigned To, State');
+    assert.ok(row.includes('<p><b>Objective:</b> Check &lt;b&gt;bold&lt;/b&gt; &amp; more</p>'), row);
+    assert.match(row, /<li>A user exists<\/li>/);
+    assert.match(row, /&quot;page&quot; is open/);
+    assert.match(row, /Patient ID: An existing patient \(to be prepared\)/);
+    assert.ok(!row.includes('<b>bold</b>'), 'case text is escaped, never markup');
+  });
+
+  it('applies the same selection rules as the original export, and contains no reviewer, hash or local ID', () => {
+    const r = buildAdoExport([working(1, 'Approved'), working(2, 'Approved', { disposition: 'extend', existingTestCaseIds: [1004] }), working(3, 'Published'), working(4, 'NeedsReview')], profile);
+    assert.deepEqual(r.included, ['TC-001']);
+    assert.equal(r.skipped.length, 2);
+    assert.equal(r.notApproved, 1);
+    for (const s of [APPROVER, 'h'.repeat(64), 'TC-001', '2026-01-01']) assert.ok(!r.csv.includes(s), `must not contain ${s}`);
+  });
+
+  it('writes a case without steps as one row', () => {
+    const r = buildAdoExport([working(1, 'Approved', { steps: [] })], profile);
+    assert.ok(lines(r.csv)[1].startsWith(',Test Case,Synthetic case 1,,,,Example Project,,Design,1,'));
+    assert.equal(lines(r.csv).length, 2);
   });
 });

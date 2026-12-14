@@ -10,6 +10,23 @@ import { AdoProjectError, configForTarget, readProjectEvidence, resolveStoryTarg
 import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from '../config';
 import { canonicalStoryUrl, InputError, parseStoryInput, STORY_ENV, storyFromEnv, type StoryInput } from '../input';
 import { generateForStory } from '../pipeline';
+import { AnswerError } from '../pipeline/questions';
+import { PipelineStoreError } from '../pipeline/runStore';
+import { generateJobOutcome, registerPipelineRoutes } from './pipelineRoutes';
+import { ReviewError, ReviewService } from '../review/service';
+import { registerReviewRoutes } from './reviewRoutes';
+import { registerExecuteRoutes } from './executeRoutes';
+import { PlaywrightPlanService } from '../execute/service';
+import { PlaywrightGenerateService } from '../execute/generate';
+import { ExecutionStoryService } from '../execute/executionStory';
+import { ExecutionStoryRunService } from '../execute/executionStoryRun';
+import { ExecutionPlaywrightExecuteService } from '../execute/playwrightExecute';
+import { ExecutionPlaywrightGenerateService } from '../execute/playwrightGenerate';
+import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
+import { ExecutionPlaywrightReportService } from '../execute/playwrightReportService';
+import { ExecutionPlaywrightRunService, type ExecutionRunDeps } from '../execute/playwrightRun';
+import { PlaywrightRunService, type PlaywrightRunDeps } from '../execute/run';
+import { ExecuteError } from '../execute/store';
 import { browserEnvSources, loadEnvironmentBrowserConfig } from '../browser/config';
 import { PROJECTS, productInfo } from '../../identity';
 import { configurationSummary, readConfigSources, type ConfigSources } from '../../env';
@@ -28,7 +45,7 @@ import { AdoTargetError, AdoTargetService } from '../publish/adoTarget';
 import { PublicationError, PublicationPlanner, readStoredPlan } from '../publish/plan';
 import { RegistryStore } from '../publish/registry';
 import { buildAdoExport } from '../publish/adoExport';
-import { listRuns, listStories, readRunView, RunLoadError } from '../publish/runs';
+import { listRuns, listStories, loadRun as loadStoredRun, readRunView, RunLoadError } from '../publish/runs';
 import { assertPublicationId, assertRunId, assertStoryId, hashOf, PUBLICATION_ID, RUN_ID, StaleRevisionError, StoreError } from '../publish/store';
 import { defaultActor, ResolutionKind, WorkspaceError, WorkspaceService } from '../publish/workspace';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
@@ -42,6 +59,12 @@ import { parseSuiteReference, SUITE_ERROR_STATUS, SuiteProvider, SuiteSourceErro
 import { DOCUMENT_ERROR_STATUS, DocumentSourceError, documentSourceAvailability, parseWikiReference, previewUpload, uploadForSave, WikiProvider } from '../resources/externalDocument';
 import { DOCUMENT_LIMITS } from '../resources/schema';
 import { ResourceError, ResourceService } from '../resources/service';
+import { LibraryError, ReferenceLibraryService } from '../resources/library/store';
+import { registerLibraryRoutes } from './libraryRoutes';
+import { RunOnlyResourceStore } from '../resources/runonly/store';
+import { registerRunResourceRoutes } from './runResourceRoutes';
+import { resolveReferenceResources } from '../resources/library/resolve';
+import type { ResourceStage } from '../resources/schema';
 import { ReportError } from '../report/collect';
 import { PdfRenderError, type PdfRenderer } from '../report/pdf';
 import { REPORT_ID, ReportService } from '../report/service';
@@ -77,6 +100,10 @@ export interface ServerDeps {
   edgeVersion?: () => string | null;
   /** Execution engine overrides (tests: fake browser server, MCP client and sessions). */
   executionEngine?: EngineDeps;
+  /** Test seam for the Playwright run service (Execute workflow, Stage E5): the runner process, the CLI path and the per-test timeout. */
+  playwrightRunner?: Pick<PlaywrightRunDeps, 'runner' | 'playwrightCli' | 'testTimeoutMs'>;
+  /** Test seam for V2 Execute: the Playwright runner process of the run service, or the whole run service (tests: no Edge, no process). */
+  executionPlaywright?: { run?: Pick<ExecutionRunDeps, 'runner' | 'playwrightCli' | 'testTimeoutMs' | 'glueSource' | 'workspaceRoot'>; runner?: Pick<ExecutionPlaywrightRunService, 'run'> };
   /** Milestone 5: PDF renderer for QA reports (tests inject a fake; default: local headless Chromium). */
   reportRenderer?: PdfRenderer;
   dev?: boolean;
@@ -119,8 +146,13 @@ const DocWikiRef = { wiki: z.string().max(200).optional(), pageId: z.union([z.nu
 const Rev = z.number().int().nonnegative();
 const Hash = z.string().regex(/^[0-9a-f]{64}$/);
 const Ids = z.array(z.number().int().positive()).max(200);
+/** V2: `runOnly` is either every accepted story resource (true) or the resource IDs a person selected for this run. */
+const JobResources = z.object({ library: z.boolean().optional(), runOnly: z.union([z.boolean(), z.array(z.string().regex(/^TMP-\d{4}$/)).max(50)]).optional() }).strict();
 const Bodies = {
   input: z.object({ input: z.string().min(1).max(300) }).strict(),
+  // GateKeeper V2 (Stage 3): an explicit choice to give a run the project reference library and/or the staged run-only
+  // resources. Absent or both false: the run behaves exactly as before (per-story resources only).
+  jobInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional() }).strict(),
   rev: z.object({ expectedRevision: Rev }).strict(),
   edit: z.object({ expectedRevision: Rev, expectedCaseRevision: z.number().int().positive(), content: z.record(z.string(), z.unknown()) }).strict(),
   add: z.object({ expectedRevision: Rev, content: z.record(z.string(), z.unknown()) }).strict(),
@@ -144,7 +176,7 @@ const Bodies = {
     previewSha256: Hash, typedPlanName: z.string().min(1).max(300), expectedRevision: Rev,
   }).strict(),
   // Milestone 4B.1 execution planning and approval
-  execGenerate: z.object({ environment: z.string().max(40), caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional() }).strict(),
+  execGenerate: z.object({ environment: z.string().max(40), caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional(), resources: JobResources.optional() }).strict(),
   execRev: z.object({ expectedPlanRevision: z.number().int().positive() }).strict(),
   execEdit: z.object({ expectedPlanRevision: z.number().int().positive(), expectedEntryRevision: z.number().int().positive(), draft: z.record(z.string(), z.unknown()) }).strict(),
   execAssess: z.object({ expectedPlanRevision: z.number().int().positive(), kind: z.string().max(40), rationale: z.string().max(2000) }).strict(),
@@ -284,6 +316,10 @@ export function createApp(deps: ServerDeps) {
   const workspaces = new WorkspaceService(config, { now: deps.now });
   // R.8B-B1: review uses the existing reviewer allowlist through the workspace's authorize rule (no second list).
   const resources = new ResourceService(config, { authorize: (a, what, opts) => workspaces.authorize(a, what, opts), now: deps.now });
+  // GateKeeper V2 reference library (project level, under project_knowledge/<project>/). Separate from the per-story store above.
+  const library = new ReferenceLibraryService(config, { now: deps.now });
+  // Stage 2: temporary, run-only resources. Memory only (two-hour lifetime); never written anywhere.
+  const runOnly = new RunOnlyResourceStore(config, { now: deps.now });
   const registry = new RegistryStore(config.artifactRoot, deps.now, config.project);
   // The publishing destination of each run (plan and static parent suite), selected by a person; read-only toward Azure DevOps.
   const adoTargets = new AdoTargetService(config, { client: client ?? undefined, authorize: (a, what, opts) => workspaces.authorize(a, what, opts), registry, now: deps.now });
@@ -358,6 +394,7 @@ export function createApp(deps: ServerDeps) {
   api.use('/stories/:storyId/publications', requireCapability('publish'));
   api.use('/stories/:storyId/runs/:runId/ado-target', requireCapability('publish'));
   api.use('/stories/:storyId/runs/:runId/executions', requireCapability('execution-plan'));
+  api.use('/stories/:storyId/runs/:runId/execute', requireCapability('execution-plan'));
   // R.8B-B1: resources serve analysis, generation and execution planning; any one of them makes them available.
   const requireAnyCapability = (names: string[]) => (_req: Request, _res: Response, next: NextFunction) => {
     if (!names.some((n) => config.project.capabilities.includes(n))) { next(new HttpError(403, `Project "${config.project.id}" supports none of ${names.join(', ')}.`, 'capability-unavailable')); return; }
@@ -365,6 +402,8 @@ export function createApp(deps: ServerDeps) {
   };
   api.use('/stories/:storyId/resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
   api.use('/stories/:storyId/runs/:runId/resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
+  api.use('/library', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
+  api.use('/stories/:storyId/run-only-resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
 
   api.get('/session', (_req, res) => { res.json({ csrfToken: deps.secrets.csrf, csrfHeader: CSRF_HEADER, actor }); });
 
@@ -432,6 +471,28 @@ export function createApp(deps: ServerDeps) {
       if (error instanceof AdoProjectError) throw new HttpError(409, error.message, `ado-project-${error.code}`);
       throw new HttpError(400, (error as Error).message);
     }
+  });
+
+  /**
+   * Read-only display aid: the title and type of the story in its own project, read live through the existing REST client.
+   * The input is resolved exactly like `/story/resolve` (no organization, project or URL beyond it). It never writes, never
+   * starts Claude and returns nothing but the sanitized title and type; any failure is a null title, not an error.
+   */
+  api.post('/story/title', async (req, res) => {
+    const { input } = body(Bodies.input, req);
+    let story: StoryInput;
+    try { story = resolveInput(input); } catch (error) {
+      if (error instanceof AdoProjectError) throw new HttpError(409, error.message, `ado-project-${error.code}`);
+      throw new HttpError(400, (error as Error).message);
+    }
+    const none = { title: null, type: null };
+    if (!connection || !client) { res.json(none); return; }
+    try {
+      const [item] = await client.getWorkItemsBatch([story.storyId], ['System.Title', 'System.WorkItemType', 'System.TeamProject']);
+      const text = (v: unknown, max: number): string | null => { const t = typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max) : ''; return t || null; };
+      const inProject = String(item?.fields['System.TeamProject'] ?? '').toLowerCase() === connection.project.toLowerCase();
+      res.json(item && inProject ? { title: text(item.fields['System.Title'], 300), type: text(item.fields['System.WorkItemType'], 60) } : none);
+    } catch { res.json(none); }
   });
 
   api.get('/stories', (_req, res) => {
@@ -505,6 +566,15 @@ export function createApp(deps: ServerDeps) {
     const suiteId = parseSuiteReference(b.suite);
     const { content: _content, ...preview } = await (await suiteProvider(b.planId)).retrieve(suiteId, b.caseIds, suiteOpts(storyId));
     res.json(preview);
+  });
+
+  registerLibraryRoutes({
+    api, library, actor, suiteProvider,
+    allowTicketValues: config.generation.allowTicketValues, now: deps.now,
+  });
+  registerRunResourceRoutes({
+    api, store: runOnly, actor, parseStory: storyParam,
+    suiteProvider, wikiProvider: () => wikiProvider(), target: () => config.target, allowTicketValues: config.generation.allowTicketValues,
   });
 
   // R.8B-B3: external documents. Each read is an explicit user action; nothing is stored by a preview.
@@ -593,7 +663,7 @@ export function createApp(deps: ServerDeps) {
   api.get('/stories/:storyId/runs/:runId/resources', (req, res) => {
     const { storyId, runId } = run(req);
     const view = readRunView(config.artifactRoot, storyId, runId);
-    const r = readRunSnapshot(config.artifactRoot, storyId, runId, view.manifest);
+    const r = readRunSnapshot(config.artifactRoot, storyId, runId);
     const s = r.snapshot;
     let planning: Record<string, unknown> | null = null;
     let planningProblem: string | null = null;
@@ -643,11 +713,15 @@ export function createApp(deps: ServerDeps) {
   });
   api.get('/stories/:storyId/runs/:runId/workspace/export.csv', (req, res) => {
     const { storyId, runId } = run(req);
-    const result = buildAdoExport(workspaces.require(storyId, runId).cases);
+    // The Azure DevOps import profile (V2) is opt-in; without it the file is exactly what it always was. Its Area Path is the story's Azure DevOps project name.
+    const profile = req.query.profile;
+    if (profile !== undefined && profile !== 'import') throw new HttpError(400, 'Unknown export profile.');
+    const areaPath = profile === 'import' ? resolveStoryTarget({ targets: config.targets, evidence: readProjectEvidence(config.artifactRoot, storyId), selection: null }).project : null;
+    const result = buildAdoExport(workspaces.require(storyId, runId).cases, areaPath ? { importProfile: { areaPath } } : {});
     if (result.included.length === 0) throw new HttpError(409, 'No approved case can be exported.', 'nothing-to-export');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', `attachment; filename="gatekeeper-${storyId}-${runId}-test-cases.csv"`);
+    res.setHeader('Content-Disposition', `attachment; filename="gatekeeper-${storyId}-${runId}-${areaPath ? 'ado-import' : 'test-cases'}.csv"`);
     res.type('text/csv; charset=utf-8').send(result.csv);
   });
   api.post('/stories/:storyId/runs/:runId/workspace/validate/:caseId', (req, res) => {
@@ -741,24 +815,106 @@ export function createApp(deps: ServerDeps) {
   });
 
   // ---- jobs (Claude workflows)
+  /** Stage 3: library and run-only resources for a new run, resolved and checked now; undefined when the job did not ask for them. */
+  const referenceResources = async (storyId: number, stages: ResourceStage[], opt: z.infer<typeof JobResources> | undefined) => {
+    // A list holds the story resources a person selected for this run; an empty list selects none.
+    const ro = Array.isArray(opt?.runOnly) ? (opt.runOnly.length ? opt.runOnly : false) : Boolean(opt?.runOnly);
+    if (!opt?.library && !ro) return undefined;
+    return resolveReferenceResources({ config, library, runOnly, suiteProvider, wikiProvider: () => wikiProvider(), now: deps.now }, storyId, stages, { library: Boolean(opt?.library), runOnly: ro });
+  };
+  /** The pipeline's deps for a job: the job's Claude runner, stage announcements, the run's ID as soon as it exists, and the credentials to keep out of files. */
+  const pipelineJobDeps = (ctx: JobContext) => ({
+    run: jobRunner(ctx), onStage: (label: string) => ctx.stage(label), onRunCreated: (runId: string) => ctx.setRunId(runId),
+    executable: deps.claudeExecutable, plan: deps.analysisPlan, now: deps.now, secrets: () => credentialForms,
+  });
   api.post('/jobs/analyze', (req, res) => {
-    const input = resolveOrThrow(body(Bodies.input, req).input);
+    const jb = body(Bodies.jobInput, req);
+    const input = resolveOrThrow(jb.input);
     const job = jobs.submit({ kind: 'analyze', storyId: input.storyId }, async (ctx) => {
-      const r = await analyzeStory(input, config, { run: jobRunner(ctx), executable: deps.claudeExecutable, plan: deps.analysisPlan });
+      const libraryResources = await referenceResources(input.storyId, ['analysis'], jb.resources);
+      const r = await analyzeStory(input, config, { run: jobRunner(ctx), executable: deps.claudeExecutable, plan: deps.analysisPlan, ...(libraryResources ? { libraryResources } : {}) });
       const runId = r.artifactDir ? path.basename(r.artifactDir) : null;
       return { state: runStatusToJob(r.status, r.failure?.kind), runId, result: { status: r.status, issues: r.issues.length }, error: r.failure?.message ?? null };
     });
     res.status(202).json(job);
   });
   api.post('/jobs/generate', (req, res) => {
-    const input = resolveOrThrow(body(Bodies.input, req).input);
+    const jb = body(Bodies.jobInput, req);
+    const input = resolveOrThrow(jb.input);
     const job = jobs.submit({ kind: 'generate', storyId: input.storyId }, async (ctx) => {
-      const r = await generateForStory(input, config, 'generate', { run: jobRunner(ctx), executable: deps.claudeExecutable, plan: deps.analysisPlan });
-      const runId = r.artifactDir ? path.basename(r.artifactDir) : null;
-      // Incomplete (CLI exit code 3) keeps every generated case reviewable.
-      return { state: runStatusToJob(r.status, r.failure?.kind), runId, result: { status: r.status, statusReasons: r.statusReasons, testCases: r.design?.testCases.length ?? 0 }, error: r.failure?.message ?? null };
+      const libraryResources = await referenceResources(input.storyId, ['analysis', 'generation', 'review'], jb.resources);
+      const request = { input: jb.input, resources: { ...(jb.resources?.library !== undefined ? { library: jb.resources.library } : {}), ...(jb.resources?.runOnly !== undefined ? { runOnly: jb.resources.runOnly } : {}) } };
+      // The run exists as soon as the job starts (its ID is shown while the stages work); a stage failure keeps everything done so far.
+      const r = await generateForStory(input, config, 'generate', { ...pipelineJobDeps(ctx), request, ...(libraryResources ? { libraryResources } : {}) });
+      // Only a run whose five stages all completed is complete; one with open findings stays reviewable (incomplete, CLI exit code 3).
+      return generateJobOutcome(r);
     });
     res.status(202).json(job);
+  });
+  registerPipelineRoutes({
+    api, config, jobs, storyParam, runParam, jobDeps: pipelineJobDeps,
+    resourcesFor: (storyId, request) => referenceResources(storyId, ['analysis', 'generation', 'review'], request),
+  });
+  // Review redesign (Stage R1): gaps and required test data of one completed run. Test case approvals stay in the workspace routes above.
+  registerReviewRoutes({
+    api, config, storyParam, runParam, actor, badRequest: (message) => new HttpError(400, message),
+    service: new ReviewService(config, { now: deps.now, assertRunUsable: (storyId, runId) => { workspaces.loadRun(storyId, runId); }, readWorkspace: (storyId, runId) => workspaces.read(storyId, runId), syncDecisions: (storyId, runId, caseIds) => workspaces.syncDecisions(storyId, runId, caseIds) }),
+    // The story list spans every configured ADO project, so it verifies the run itself and leaves the ADO-project check to each story's routes.
+    listingService: new ReviewService(config, { now: deps.now, assertRunUsable: (storyId, runId) => { loadStoredRun(config.artifactRoot, storyId, runId); }, readWorkspace: (storyId, runId) => workspaces.read(storyId, runId) }),
+  });
+  // Playwright Tests workflow (Execute). The view has no syncDecisions, so opening it writes nothing. Stage E2: one planner attempt as a job,
+  // through the existing guarded, read-only browser path (the engine's browser test doubles are shared, so tests run without Edge or Claude).
+  const executeReview = new ReviewService(config, { now: deps.now, assertRunUsable: (storyId, runId) => { workspaces.loadRun(storyId, runId); }, readWorkspace: (storyId, runId) => workspaces.read(storyId, runId) });
+  const playwrightPlanner = (ctx?: JobContext) => new PlaywrightPlanService(config, executeReview, workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, ...deps.executionEngine });
+  const playwrightGenerator = (ctx?: JobContext) => new PlaywrightGenerateService(config, executeReview, workspaces, { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
+  const executionStories = (ctx?: JobContext) => new ExecutionStoryService(config, executeReview, workspaces, { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
+  // Which Save Plan or Execute job of the story is queued or running ('execute' wins when both are listed). They exclude each other.
+  const playwrightJobActive = (storyId: number, runId: string): false | 'plan' | 'execute' => {
+    const live = jobs.list().filter((j) => (j.kind === 'execution-playwright-plan' || j.kind === 'execution-playwright-execute') && j.storyId === storyId && (j.runId === null || j.runId === runId) && (j.state === 'queued' || j.state === 'running'));
+    return live.some((j) => j.kind === 'execution-playwright-execute') ? 'execute' : live.length ? 'plan' : false;
+  };
+  const execPlaywrightPlanner = (ctx?: JobContext) => new ExecutionPlaywrightPlanService(config, executionStories(ctx), playwrightPlanner(ctx), { now: deps.now, executeCheck: (ids) => execPwExecutor().readiness(ids), jobActive: playwrightJobActive });
+  // V2 Execute: one job = generate (valid tests are reused) -> run -> report, from the existing services only. Readiness is the backend's.
+  const execPwReporter = new ExecutionPlaywrightReportService(config, { now: deps.now, render: deps.reportRenderer });
+  const execPwGenerator = (ctx?: JobContext) => new ExecutionPlaywrightGenerateService(config, executionStories(ctx), { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
+  const execPwRunService = new ExecutionPlaywrightRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, ...(deps.executionPlaywright?.run ?? {}) });
+  const execPwExecutor = (ctx?: JobContext) => new ExecutionPlaywrightExecuteService(config, executionStories(), execPwGenerator(ctx), deps.executionPlaywright?.runner ?? execPwRunService, execPwReporter, { now: deps.now, jobActive: playwrightJobActive, ...(deps.executionEngine?.browserConfig ? { browserConfig: deps.executionEngine.browserConfig } : {}), ...(deps.executionEngine?.environmentPolicy ? { environmentPolicy: deps.executionEngine.environmentPolicy } : {}) });
+  const storyRunner = (ctx?: JobContext) => new ExecutionStoryRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, render: deps.reportRenderer });
+  const playwrightRunner = (_ctx?: JobContext) => new PlaywrightRunService(config, executeReview, workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, ...(deps.playwrightRunner ?? {}) });
+  registerExecuteRoutes({
+    api, config, actor, storyParam, runParam, review: executeReview, planner: playwrightPlanner(), generator: playwrightGenerator(), runner: playwrightRunner(),
+    stories: executionStories(),
+    execPlan: execPlaywrightPlanner(),
+    startExecPlan: ({ storyId, runId, executionId }) => jobs.submit({ kind: 'execution-playwright-plan', storyId, runId }, async (ctx) => {
+      const r = await execPlaywrightPlanner(ctx).savePlan({ storyId, runId, executionId, actor, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId, status: r.status }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    execute: execPwExecutor(),
+    startExecute: ({ storyId, runId, executionId, typedName }) => jobs.submit({ kind: 'execution-playwright-execute', storyId, runId }, async (ctx) => {
+      const r = await execPwExecutor(ctx).execute({ storyId, runId, executionId, typedName, actor, progress: ctx });
+      return { state: r.status, runId, result: { executionId, status: r.status, phase: r.phase, generation: r.generation, run: r.run, report: r.report }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    storyRun: storyRunner(),
+    startStoryRun: ({ storyId, runId, executionId }) => jobs.submit({ kind: 'execution-story-run', storyId, runId }, async (ctx) => {
+      const r = await storyRunner(ctx).run({ storyId, runId, executionId, actor, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId, status: r.status, totalTokens: r.totalTokens }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    startStory: ({ storyId, runId }) => jobs.submit({ kind: 'execution-story', storyId, runId }, async (ctx) => {
+      const r = await executionStories(ctx).generate({ storyId, runId, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId: r.executionId, status: r.status, storyState: r.state }, error: r.failure ? [r.failure.message, ...r.issues].join(' | ').slice(0, 1500) : null };
+    }),
+    startRun: ({ storyId, runId, generationId, typedName, acknowledgeWrites }) => jobs.submit({ kind: 'playwright-run', storyId, runId }, async (ctx) => {
+      const r = await playwrightRunner(ctx).run({ storyId, runId, generationId, typedName, acknowledgeWrites, actor, progress: ctx });
+      return { state: r.status, runId, result: { executionRunId: r.executionRunId, status: r.status }, error: r.failure?.message ?? null };
+    }),
+    startGenerate: ({ storyId, runId }) => jobs.submit({ kind: 'playwright-generate', storyId, runId }, async (ctx) => {
+      const r = await playwrightGenerator(ctx).generate({ storyId, runId, actor, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { generationId: r.generationId, status: r.status }, error: r.failure ? [r.failure.message, ...r.issues].join(' | ').slice(0, 1500) : null };
+    }),
+    startPlan: ({ storyId, runId, environment }) => jobs.submit({ kind: 'playwright-plan', storyId, runId }, async (ctx) => {
+      const r = await playwrightPlanner(ctx).plan({ storyId, runId, environment, actor, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { attemptId: r.attemptId, planRevision: r.planRevision, status: r.status }, error: r.failure?.message ?? null };
+    }),
   });
   api.post('/stories/:storyId/runs/:runId/workspace/review', (req, res) => {
     const { storyId, runId } = run(req);
@@ -807,7 +963,7 @@ export function createApp(deps: ServerDeps) {
   // writes to Azure DevOps. Execution runs only approved cases, through the engine and its gateway.
   const executions = (ctx?: JobContext) => new ExecutionPlanService(config, workspaces, registry, { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
   const exec = (req: Request) => ({ ...run(req), executionId: execParam(String(req.params.executionId)) });
-  const engine = (ctx?: JobContext) => new ExecutionEngine(config, executions(ctx), workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, run: ctx ? jobRunner(ctx) : baseRun, ...deps.executionEngine });
+  const engine = (ctx?: JobContext) => new ExecutionEngine(config, executions(ctx), workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, run: ctx ? jobRunner(ctx) : baseRun, reviewData: executeReview, ...deps.executionEngine });
   const envInfo = (key: string) => {
     try {
       const b = loadEnvironmentBrowserConfig(key, browserEnvSources(repoRoot, process.env, config.project), repoRoot, undefined, config.project);
@@ -836,7 +992,9 @@ export function createApp(deps: ServerDeps) {
     executions().preflight({ storyId, runId, environment: b.environment, caseIds: b.caseIds });
     const job = jobs.submit({ kind: 'execution-plan', storyId, runId }, async (ctx) => {
       ctx.stage('execution planning');
-      const r = await executions(ctx).generate({ storyId, runId, environment: b.environment, caseIds: b.caseIds, actor, signal: ctx.signal });
+      // Stage 4: library and run-only resources only when the request asks for them; resolved and checked now, frozen in the plan.
+      const libraryResources = await referenceResources(storyId, ['execution-planning'], b.resources);
+      const r = await executions(ctx).generate({ storyId, runId, environment: b.environment, caseIds: b.caseIds, actor, signal: ctx.signal, ...(libraryResources ? { libraryResources } : {}) });
       return { state: 'completed', runId, result: { executionId: r.executionId, cases: r.plan.cases.length, revision: r.plan.revision }, error: null };
     });
     res.status(202).json(job);
@@ -915,7 +1073,8 @@ export function createApp(deps: ServerDeps) {
       results: e.results(k),
       evidence: e.evidenceIndex(k).items,
       amendments: executions().amendments(k).records,
-      readiness: { runnable: r.runnable.map((x) => x.localCaseId), skipped: r.skipped, blockers: r.blockers, suppliable: suppliableData(r.runnable) },
+      log: e.executionLog(k),
+      readiness: { runnable: r.runnable.map((x) => x.localCaseId), skipped: r.skipped, blockers: r.blockers, suppliable: suppliableData(r.runnable), reviewData: e.reviewDataStatus(k) },
     });
   });
   api.get('/stories/:storyId/runs/:runId/executions/:executionId/evidence/:evidenceId', (req, res) => {
@@ -1122,13 +1281,13 @@ export function createApp(deps: ServerDeps) {
       const storyPath = /^\/stories\/(\d{1,15})(?:\/|$)/.exec(req.path);
       if (storyPath) return resolveStoryTarget({ targets, evidence: readProjectEvidence(baseConfig.artifactRoot, Number(storyPath[1])), selection });
       if (req.path.startsWith('/stories/')) throw new HttpError(400, 'Invalid story ID.');
-      if (req.method === 'POST' && (req.path === '/jobs/analyze' || req.path === '/jobs/generate')) {
+      if (req.method === 'POST' && (req.path === '/jobs/analyze' || req.path === '/jobs/generate' || req.path === '/story/title')) {
         const raw = typeof req.body?.input === 'string' ? req.body.input : '';
         let input: StoryInput;
         try { input = parseStoryInput([raw.trim()], storyScope); } catch (error) { throw new HttpError(400, (error as Error).message); }
         return resolveStoryTarget({ targets, evidence: readProjectEvidence(baseConfig.artifactRoot, input.storyId), selection: input.project });
       }
-      if (req.path === '/ado' || req.path.startsWith('/ado/')) return resolveStoryTarget({ targets, evidence: noEvidence, selection });
+      if (req.path === '/ado' || req.path.startsWith('/ado/') || req.path.startsWith('/library/suites')) return resolveStoryTarget({ targets, evidence: noEvidence, selection });
       if (req.method === 'GET' && req.path === '/settings' && selection) return resolveStoryTarget({ targets, evidence: noEvidence, selection });
       return null;
     };
@@ -1167,6 +1326,8 @@ export function mapError(error: unknown): { status: number; message: string; cod
   if (error instanceof ZodError) return { status: 400, message: `Invalid request: ${error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ')}`, code: 'invalid-request' };
   if (error instanceof SyntaxError) return { status: 400, message: 'Malformed JSON body.', code: 'invalid-request' };
   if (error instanceof StaleRevisionError) return { status: 409, message: error.message, code: 'stale' };
+  if (error instanceof ReviewError) return { status: { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409 }[error.code], message: error.message, code: error.code };
+  if (error instanceof ExecuteError) return { status: { 'invalid-input': 400, 'not-found': 404, 'invalid-state': 409 }[error.code], message: error.message, code: error.code };
   if (error instanceof JobConflictError) return { status: 409, message: error.message, code: 'job-conflict' };
   if (error instanceof WorkspaceError) {
     const status = { 'not-found': 404, exists: 409, 'invalid-input': 400, 'invalid-state': 409, 'validation-failed': 422, blocked: 422, unauthorized: 403 }[error.code];
@@ -1188,6 +1349,10 @@ export function mapError(error: unknown): { status: number; message: string; cod
     const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, limit: 422 }[error.code];
     return { status, message: error.message, code: error.code };
   }
+  if (error instanceof LibraryError) {
+    const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, limit: 422, duplicate: 409 }[error.code];
+    return { status, message: error.message, code: `library-${error.code}` };
+  }
   if (error instanceof ReportError) {
     const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409 }[error.code];
     return { status, message: error.message, code: `report-${error.code}` };
@@ -1196,6 +1361,11 @@ export function mapError(error: unknown): { status: number; message: string; cod
   if (error instanceof SnapshotError) return { status: 409, message: error.message, code: 'resource-snapshot' };
   if (error instanceof SuiteSourceError) return { status: SUITE_ERROR_STATUS[error.code], message: error.message, code: `suite-${error.code}` };
   if (error instanceof DocumentSourceError) return { status: DOCUMENT_ERROR_STATUS[error.code], message: error.message, code: `document-${error.code}` };
+  if (error instanceof PipelineStoreError) {
+    const status = { 'invalid-input': 400, 'not-found': 404, isolation: 409, busy: 409, 'invalid-state': 409, 'invalid-output': 422, 'upstream-incomplete': 409, 'upstream-missing': 422, 'upstream-corrupt': 422, 'upstream-stale': 409, 'run-corrupt': 422 }[error.code];
+    return { status, message: error.message, code: `run-${error.code}` };
+  }
+  if (error instanceof AnswerError) return { status: 400, message: error.message, code: 'invalid-answers' };
   if (error instanceof InputError) return { status: 400, message: error.message, code: 'invalid-input' };
   if (error instanceof RunLoadError) return { status: 404, message: error.message, code: 'run' };
   if (error instanceof AdoTargetError) {

@@ -24,10 +24,7 @@ const MULTI_ENV = { ...ORG_ONLY, ADO_PROJECTS: 'Alpha,Beta' };
 const NONE = { runs: 0, projects: [] as string[], withoutEvidence: 0 };
 const multiConfig = (): GatekeeperConfig => ({ ...loadConfig(MULTI_ENV, process.cwd()), artifactRoot: mkdtempSync(path.join(os.tmpdir(), 'gk-multi-')) });
 const withRun = (config: GatekeeperConfig, runId: string, inputProject?: string): void => {
-  const dir = writeRun(config, runId);
-  if (inputProject === undefined) return;
-  const file = path.join(dir, 'manifest.json');
-  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), inputProject }));
+  writeRun(config, runId, { adoProject: inputProject ?? null });
 };
 const url = (project: string, id = STORY): string => `https://dev.azure.com/ExampleOrg/${project}/_workitems/edit/${id}`;
 const code = (fn: () => unknown): string => { try { fn(); } catch (e) { return e instanceof AdoProjectError ? e.code : `other:${(e as Error).message}`; } return 'none'; };
@@ -218,7 +215,7 @@ describe('story-analysis boundary', () => {
     const ok = await analyzeStory(input, config, { run: async () => outcome(reportedIn('Alpha')), executable: 'unused', plan: TEST_PLAN });
     assert.equal(ok.status, 'complete', ok.issues.map((i) => i.message).join('; '));
     const manifest = JSON.parse(readFileSync(path.join(ok.artifactDir!, 'manifest.json'), 'utf8'));
-    assert.equal(manifest.inputProject, 'Alpha', 'the run records its project as inputProject');
+    assert.equal(manifest.inputProject, 'Alpha', 'the analysis-only run keeps its legacy manifest and records its project as inputProject');
   });
 
   it('harvests with the story target of one project', () => {

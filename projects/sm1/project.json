@@ -18,7 +18,9 @@
         "observations": [
           "The landing page /orion/queue lists pending reviews with synthetic patient-level fields (names, record numbers, visit IDs, ages); the owner confirmed Devtest and QAstage data is synthetic. Owner e-mail addresses may be employees: they are redacted.",
           "Client-side routes: /orion/system-health, /orion/admin-config (Roles, Groups, Permissions as plain buttons). \"Back to App\" is history-back.",
-          "Per-item buttons embed a person's name; use row-scoped locators. The account button name is the user's email."
+          "Per-item buttons embed a person's name; use row-scoped locators. The account button name is the user's email.",
+          "Locating a visit (observed in the Devtest qualification 4B.2.1C): type the plain Visit ID into the work queue searchbox named \"Search by Visit ID or patient name\" and submit; check that exactly the expected row matched. A Visit ID is not a URL or route and never builds one.",
+          "Opening a review (observed once): the row-scoped \"Start Review\" control opened the chart at /orion/evidence-engine?reviewId=... . The reviewId is assigned by the application and is not the Visit ID. Opening a chart can assign a reviewer (a data change). The chart header did not show the Visit ID. Condition cards, the supporting evidence modal and highlight editing have not been observed."
         ]
       }
     },

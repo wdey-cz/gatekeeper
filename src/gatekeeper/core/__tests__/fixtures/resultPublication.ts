@@ -93,10 +93,10 @@ export interface RpEnv {
 }
 
 /** A synthetic story with an approved workspace, one execution plan and no attempts yet. */
-export async function rpSetup(env: Record<string, string> = {}): Promise<RpEnv> {
+export async function rpSetup(env: Record<string, string> = {}, runOpts: { mutateDossier?: (d: Record<string, any>) => void } = {}): Promise<RpEnv> {
   const repo = newRepo({ ...RP_ENV, ...env });
   const config: Sm1Config = { ...repo.config, execution: real.execution };
-  writeRun(config, RUN_A, { design: executionDesign() });
+  writeRun(config, RUN_A, { design: executionDesign(), mutateDossier: runOpts.mutateDossier });
   const ws = new WorkspaceService(config);
   await ws.init(STORY, RUN_A, ACTOR);
   for (const id of ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']) {

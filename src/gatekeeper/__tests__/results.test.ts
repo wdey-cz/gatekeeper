@@ -1,7 +1,7 @@
 // Milestone R.1: gatekeeper results. Synthetic execution artifacts in a temporary repository, validated
 // by the real result schemas. Nothing is executed, approved or published.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -10,6 +10,7 @@ import { Attempt, ExecutionResults, EvidenceIndex } from '../core/execution/resu
 import { runGatekeeper } from '../cli';
 import { formatDuration, parseResultsArgs, runResultsCli } from '../results';
 import { TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
+import { writeRun } from '../core/__tests__/fixtures/publishFakes';
 
 const STORY = 1001;
 const RUN_A = '20260101T000000Z-aaaaaa';
@@ -38,6 +39,8 @@ function repo(): Repo {
 }
 
 function execution(r: Repo, runId: string, executionId: string, opts: { attempts?: Attempt[]; evidence?: number; resultsRaw?: unknown; plan?: boolean } = {}): string {
+  // The run itself is a stored pipeline run (run.json and stage outputs); the execution folder lives beside them.
+  if (!existsSync(path.join(r.config.artifactRoot, String(STORY), runId, 'run.json'))) writeRun(r.config, runId);
   const dir = path.join(r.config.artifactRoot, String(STORY), runId, 'executions', executionId);
   mkdirSync(dir, { recursive: true });
   if (opts.plan !== false) writeFileSync(path.join(dir, 'execution-plan.json'), JSON.stringify({ createdAt: '2026-01-03T09:00:00.000Z', createdBy: 'Synthetic Reviewer', revision: 3, environment: 'devtest', cases: [{}, {}, {}] }));
@@ -93,7 +96,7 @@ describe('gatekeeper results: listing', () => {
     const none = await run(r, [String(STORY)]);
     assert.equal(none.code, 0);
     assert.match(none.out, /No generation runs exist for story 1001/);
-    mkdirSync(path.join(r.config.artifactRoot, String(STORY), RUN_A), { recursive: true });
+    writeRun(r.config, RUN_A);
     const empty = await run(r, [String(STORY)]);
     assert.equal(empty.code, 0);
     assert.match(empty.out, /No execution plans or results exist yet/);
@@ -134,7 +137,7 @@ describe('gatekeeper results: one execution', () => {
     assert.equal(d.code, 0, d.err);
     for (const re of [/Story: +1001/, new RegExp(`Generation run: +${RUN_A}`), new RegExp(`Execution: +${EXEC_1} \\(plan r3\\)`), /Attempt: +X002 \(retry of X001\) of 2/, /Environment: +devtest/,
       /Browser: +Microsoft Edge \(msedge 140\.0\.1\.2\)/, /Status: +completed/, /Selected cases: +3/, /Passed: +1/, /Failed: +1/, /Blocked: +1/, /NotAutomatable: +0/, /NotExecuted: +0/,
-      /Duration: +2 min 5 s/, /Evidence items: +0/, new RegExp(`Artifacts: +artifacts/sm1/1001/${RUN_A}/executions/${EXEC_1}`), /X001 +cancelled/]) assert.match(d.out, re);
+      /Duration: +2 min 5 s/, /Evidence items: +0/, new RegExp(`Artifacts: +pipeline_artifacts/sm1/1001/${RUN_A}/executions/${EXEC_1}`), /X001 +cancelled/]) assert.match(d.out, re);
     const first = await run(r, [String(STORY), '--execution', EXEC_1, '--attempt', 'X001']);
     assert.match(first.out, /Evidence items: +4/);
     assert.match(first.out, /NotExecuted: +3/);
@@ -142,7 +145,7 @@ describe('gatekeeper results: one execution', () => {
     assert.equal(j.selectedCases, 3);
     assert.equal(j.attempt.attemptId, 'X002');
     assert.equal(j.durationMs, 125000);
-    assert.equal(j.summaryFile, `artifacts/sm1/1001/${RUN_A}/executions/${EXEC_1}/execution-summary.md`);
+    assert.equal(j.summaryFile, `pipeline_artifacts/sm1/1001/${RUN_A}/executions/${EXEC_1}/execution-summary.md`);
   });
 
   it('reports a plan without attempts as not executed yet', async () => {

@@ -25,12 +25,14 @@ import { ResourceError, ResourceService } from '../resources/service';
 import { readRunSnapshot, SUITE_PLANNING_RULE } from '../resources/snapshot';
 import { validDesign, validReview } from './fixtures/design';
 import { executionDesign, plannerOutput } from './fixtures/execution';
-import { outcome, scripted } from './fixtures/fakeClaude';
-import { ACTOR, newRepo, PublishFake, RUN_A, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { outcome, scripted as scriptedBase } from './fixtures/fakeClaude';
+import { ACTOR, newRepo, PublishFake, RUN_A, STORY, writeRun, type Json, adaptScript, runManifest, ROOT_OF, stageData } from './fixtures/publishFakes';
 import { CASE, seedSuite, SUITE, SUITE_PATH } from './fixtures/suites';
 import { validAnalysis } from './fixtures/synthetic';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
+/** Scripts are written in the order analysis (with Azure DevOps tools), design, review; the pipeline's fetch and plan sessions share the first outcome (see adaptLegacyScript). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 const AUTHOR = 'qa.author';
 const OTHER = 'someone.else';
 const NOW = '2026-12-09T10:00:00.000Z';
@@ -220,16 +222,14 @@ describe('R.8B-B2 selective retrieval and normalization', () => {
     assert.ok(!JSON.stringify(s).includes('synthetic.person@example.com'), 'never echoed');
     await assert.rejects(env.provider.retrieveForSave(SUITE, [CASE.email], 'a'.repeat(64), opts(env)), (x: unknown) => code('data')(x) && !(x as Error).message.includes('@example.com'));
 
-    // A record identifier inside step text is refused under the ticket-value rule; allowed when ticket values are approved.
-    assert.match((await env.provider.retrieve(SUITE, [CASE.identifier], opts(env))).problems[0].message, /record identifier/);
-    const allowed = suiteEnv({ allowTicketValues: true });
-    assert.equal((await allowed.provider.retrieve(SUITE, [CASE.identifier], opts(allowed))).storable, true);
-    // Structural ADO identifiers are typed metadata: the six-digit case ID and revision appear in the rendered text,
-    // which would fail the free-text check, while the case itself passes.
+    // A record identifier inside step text is kept (owner decision 2026-12-12), whatever the setting.
+    const ids = await env.provider.retrieve(SUITE, [CASE.identifier], opts(env));
+    assert.equal(ids.storable, true);
+    assert.match(ids.text ?? '', /visit 1234567/);
     const clean = await env.provider.retrieve(SUITE, [CASE.clean], opts(env));
     assert.equal(clean.storable, true);
     assert.ok(clean.text!.includes(`Test case ${CASE.clean} (revision 4)`));
-    assert.ok(textProblems(clean.text!, STORY, false).length > 0, 'the rendered header is not passed through the free-text check');
+    assert.deepEqual(textProblems(clean.text!, STORY, false), [], 'numbers in the rendered text are not problems');
   });
 
   it('maps provider failures to sanitized errors, retries only within the client bounds and leaves no resource state', async () => {
@@ -373,22 +373,22 @@ describe('R.8B-B2 suite resources in analysis, generation, repair, review and pl
     assert.equal(block(repair.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'repair sees the same evidence');
     assert.equal(block(review.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'the independent review sees the same evidence');
     assert.ok(block(ana.prompt, 'SUPPLEMENTARY_RESOURCES')!.includes(used.resourceId), 'analysis receives it too');
-    assert.deepEqual(requests.map((q) => q.toolProfile), ['ado-read', 'none', 'none', 'none'], 'no tool changes, no live retrieval');
+    assert.deepEqual(requests.map((q) => q.toolProfile), ['none', 'none', 'none', 'none'], 'no tool changes, no live retrieval');
     assert.match(repair.prompt, new RegExp(`${CASE.clean} was not found`));
 
     const dir = r.artifactDir!;
-    const dossier = JSON.parse(readFileSync(path.join(dir, 'discovery.json'), 'utf8'));
+    const dossier = (stageData(dir, 'fetch').dossier as Json);
     assert.ok(!dossier.existingCoverage.some((x: Json) => x.testCaseId === CASE.clean), 'never merged into existing coverage');
     // The frozen snapshot reproduces exactly the text of the accepted revision.
-    const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot!;
+    const m = runManifest(ROOT_OF(dir), STORY, path.basename(dir));
+    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot!;
     const frozen = snap.resources.find((x) => x.resourceId === used.resourceId)!;
     const revisionFile = JSON.parse(readFileSync(path.join(env.svc.dir(STORY), 'revisions', `${used.resourceId}.r0001.json`), 'utf8'));
     assert.equal(frozen.text, renderSuiteText(revisionFile.content));
     // A later refresh does not change the run.
     env.fake.items.get(CASE.clean)!.fields['System.Title'] = 'Changed later';
     await env.svc.edit(STORY, { actor: AUTHOR, expectedRevision: rev(env), resourceId: used.resourceId, expectedResourceRevision: 1, title: used.title, stages: used.stages, suite: await retrieved(env, [CASE.clean, CASE.second]) });
-    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot, snap);
+    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot, snap);
   });
 
   it('planning receives the frozen suite context with its rules; imported steps never become approved actions', async () => {

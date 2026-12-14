@@ -35,7 +35,7 @@ export interface TestDesignContext {
   dossier: Dossier;
   analysis: Analysis;
   maxTestCases: number;
-  /** SM1_ALLOW_TICKET_VALUES: record identifiers from tickets may be copied only when approved. */
+  /** SM1_ALLOW_TICKET_VALUES (kept for callers; numeric identifiers are never refused for their length since 2026-12-12). */
   allowTicketValues?: boolean;
   /** Defaults to the current rules; pass `coverageRulesOf(manifest)` for a stored run. */
   coverageRules?: CoverageRulesVersion;
@@ -100,7 +100,7 @@ export function knownAdoIds(dossier: Dossier): Set<string> {
   return new Set([...ids].map(String));
 }
 
-/** Digit runs long enough to be record identifiers (visit, patient, chart, document IDs). */
+/** Digit runs of six or more digits. No validator refuses them any more (owner decision 2026-12-12); kept for compatibility. */
 export const IDENTIFIER_RUN = /(?<![\d.])\d{6,}(?![\d.])/g;
 
 const norm = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -153,8 +153,6 @@ export function validateTestDesign(raw: unknown, ctx: TestDesignContext): TestDe
   const requirementIds = new Set(analysis.requirements.map((r) => r.localId));
   const existing = new Map(dossier.existingCoverage.map((e) => [e.testCaseId, e]));
   const rootProduct = dossier.items.find((i) => i.id === dossier.rootId)?.product ?? null;
-  const known = knownAdoIds(dossier);
-  const APPROVAL = 'use a <placeholder> (copying record identifiers from tickets requires approval: SM1_ALLOW_TICKET_VALUES=true)';
 
   const titles = new Map<string, string>();
   const stepSignatures = new Map<string, string>();
@@ -197,11 +195,9 @@ export function validateTestDesign(raw: unknown, ctx: TestDesignContext): TestDe
       }
     });
     const text = caseText(c);
+    // Personal data and credentials are refused. Numbers are never refused for their length (owner decision 2026-12-12):
+    // patient IDs, MRNs, appointment and work item IDs and other test data identifiers stay exactly as written.
     for (const { re, label } of SENSITIVE_PATTERNS) if (re.test(text)) err(where, `Possible sensitive data (${label}) in case text; use a placeholder.`);
-    if (!ctx.allowTicketValues) {
-      const unknownIds = [...new Set(text.match(IDENTIFIER_RUN) ?? [])].filter((n) => !known.has(n));
-      if (unknownIds.length > 0) err(where, `Possible record identifier(s) ${unknownIds.join(', ')} in case text; ${APPROVAL}.`);
-    }
 
     // Local references are not rejected (the design stays valid) and never rewritten: a person corrects them.
     for (const { field, reference } of localCaseReferences(c)) {

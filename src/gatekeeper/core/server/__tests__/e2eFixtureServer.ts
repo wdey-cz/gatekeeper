@@ -123,7 +123,7 @@ const browserCall = (n: string, a: Record<string, unknown> = {}): McpCallResult 
 };
 let sessionNo = 0;
 const executionEngine: EngineDeps = {
-  browserConfig: () => loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: 'https://devtest.example.com/orion/queue', DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SM1_BROWSER_PROFILE_DIR: mkdtempSync(path.join(os.tmpdir(), 'sm1-e2e-profile-')) }, mkdtempSync(path.join(os.tmpdir(), 'sm1-e2e-repo-')), TEST_ENVIRONMENTS),
+  browserConfig: () => loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: 'https://devtest.example.com/orion/queue', DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: mkdtempSync(path.join(os.tmpdir(), 'sm1-e2e-profile-')) }, mkdtempSync(path.join(os.tmpdir(), 'sm1-e2e-repo-')), TEST_ENVIRONMENTS),
   environmentPolicy: TEST_ENVIRONMENTS, lockProfile: () => () => {}, sleep: async () => {},
   startServer: async (o) => { mkdirSync(o.outputDir, { recursive: true }); return { url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }; },
   client: () => ({ connect: async () => {}, close: async () => {}, listTools: async () => EXECUTION_TOOL_NAMES.map((name) => ({ name })), callTool: async (n: string, a?: Record<string, unknown>) => browserCall(n, a) }) as unknown as McpHttpClient,
@@ -164,14 +164,9 @@ async function seedResources(): Promise<void> {
     await svc.select(STORY, { actor: ACTOR, expectedRevision: rev(), resourceId: e.resourceId });
   };
   await acceptSelect(await add('Synthetic design note', ['generation', 'review'], 'Synthetic design note: describe boundary cases with placeholder values.'));
-  const dir = path.join(config.artifactRoot, String(STORY), RUN_A);
+  // The run's frozen snapshot is part of its fetch stage output: write RUN_A again with the snapshot (before any workspace exists).
   const snap = buildRunSnapshot(svc, config.project, STORY, RUN_A, '2026-01-01T00:00:00.000Z', ['analysis', 'generation', 'review'])!;
-  const text = `${JSON.stringify(snap, null, 2)}\n`;
-  writeFileSync(path.join(dir, SNAPSHOT_FILE), text);
-  const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-  m.files.push({ name: SNAPSHOT_FILE, sha256: sha(text) });
-  m.supplementaryResources = manifestResources(snap);
-  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(m));
+  writeRun(config, RUN_A, { snapshot: snap as unknown as Json });
   await acceptSelect(await add('Synthetic planning note', ['execution-planning'], 'Synthetic planning note: prefer read-only navigation first.'));
   await add('Synthetic analysis draft', ['analysis'], 'Synthetic analysis draft awaiting review.');
 }

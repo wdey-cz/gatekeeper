@@ -1,0 +1,269 @@
+// Execute "Create Execution Story": one tool-less session consolidates all approved cases into execution_plan.json. Synthetic runs only: no
+// Azure DevOps, no Claude, no browser, no network.
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { EXECUTION_ID, ExecutionStoryService, PLAN_FILE, checkDataValue, forgetStoryDrafts, validateStory, type StoryOutput } from '../execute/executionStory';
+import { ExecuteError, ExecuteStore } from '../execute/store';
+import { loadRun } from '../publish/runs';
+import { WorkspaceService } from '../publish/workspace';
+import { SecretBox } from '../review/secrets';
+import { ReviewService } from '../review/service';
+import type { ClaudeRunOutcome, ClaudeRunRequest } from '../runtime/claude';
+import { CANCELLED } from '../runtime/process';
+import { loadConfig } from '../config';
+import { TEST_TARGET_ENV } from './fixtures/target';
+import { validDesign, validReview } from './fixtures/design';
+import { outcome } from './fixtures/fakeClaude';
+import { ACTOR, newRepo, RUN_A, STORY, writeRun } from './fixtures/publishFakes';
+
+const SECRET = 'S3cret-Passw0rd-xyz';
+const FIVE = ['execution_story', 'test_cases_covered', 'test_data_required', 'time_taken', 'tokens_used'];
+
+afterEach(() => forgetStoryDrafts());
+
+async function setup(o: { approve?: string[]; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome> } = {}) {
+  const repo = newRepo();
+  const config = { ...repo.config, execution: loadConfig(TEST_TARGET_ENV, process.cwd()).execution };
+  writeRun(config, RUN_A, { design: validDesign() as never, review: validReview([]) });
+  const workspaces = new WorkspaceService(config);
+  await workspaces.init(STORY, RUN_A, ACTOR);
+  for (const id of o.approve ?? ['TC-001', 'TC-002']) {
+    let w = workspaces.require(STORY, RUN_A);
+    const c = w.cases.find((x) => x.localCaseId === id)!;
+    await workspaces.markReady(STORY, RUN_A, { actor: ACTOR, expectedRevision: w.revision, localCaseId: id, expectedCaseRevision: c.revision });
+    w = workspaces.require(STORY, RUN_A);
+    await workspaces.approveCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: w.revision, localCaseId: id, expectedCaseRevision: c.revision, expectedContentHash: c.contentHash });
+  }
+  const keyFile = path.join(config.artifactRoot, '..', 'story-test-key', 'review.key');
+  const review = new ReviewService(config, { now: () => new Date('2026-03-01T00:00:00.000Z'), assertRunUsable: (s, r) => { loadRun(config.artifactRoot, s, r); }, readWorkspace: (s, r) => workspaces.read(s, r), secrets: new SecretBox(() => keyFile) });
+  const requests: ClaudeRunRequest[] = [];
+  let clock = Date.parse('2026-12-13T10:00:00.000Z');
+  const service = new ExecutionStoryService(config, review, workspaces, {
+    now: () => { clock += 500; return new Date(clock); }, executable: 'unused',
+    run: async (r) => { requests.push(r); return (o.run ?? (async () => outcome(null, { ok: false })))(r); },
+  });
+  const stages: string[] = [];
+  const progress = (signal?: AbortSignal) => ({ ...(signal ? { signal } : {}), stage: (s: string) => stages.push(s), log: () => undefined });
+  const runDir = path.join(config.artifactRoot, String(STORY), RUN_A);
+  const reqs = (id: string): string[] => workspaces.read(STORY, RUN_A)!.cases.find((c) => c.localCaseId === id)!.case.requirementIds;
+  return { config, service, workspaces, requests, stages, progress, runDir, reqs, dir: path.join(runDir, 'execute') };
+}
+
+const instr = (order: number, ids: string[], reqs: string[], extra: Record<string, unknown> = {}) => ({ order, instruction: `Do step ${order} in the browser`, expected_result: `Result ${order} is shown`, test_case_ids: ids, requirement_ids: reqs, data_refs: [], ...extra });
+const story = (s: Awaited<ReturnType<typeof setup>>, o: Record<string, unknown> = {}): StoryOutput => ({
+  schemaVersion: 'gatekeeper-execution-story/1.0', storyId: STORY, generationRunId: RUN_A, title: 'Registry checks', summary: 'Checks the registry for the approved cases.',
+  instructions: [instr(1, ['TC-001'], s.reqs('TC-001').slice(0, 1)), instr(2, ['TC-001', 'TC-002'], [])],
+  test_data: [], ...o,
+}) as StoryOutput;
+const withUsage = (o: ClaudeRunOutcome, usage: unknown): ClaudeRunOutcome => ({ ...o, result: { ...o.result!, usage } as never });
+const storyDirs = (dir: string): string[] => (existsSync(dir) ? readdirSync(dir).filter((n) => EXECUTION_ID.test(n)) : []);
+const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)])) : []);
+const outside = (runDir: string): string[] => walk(runDir).filter((f) => !f.includes(`${path.sep}execute${path.sep}`)).map((f) => path.relative(runDir, f)).sort();
+
+describe('Create Execution Story: generation and the single artifact', () => {
+  it('saves exactly five top-level fields when coverage is complete and no data is missing, with provider tokens and measured time', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => withUsage(outcome(story(t)), { inputTokens: 1200, outputTokens: 800, thinkingTokens: null, cacheCreationInputTokens: null, cacheReadInputTokens: 50 }) });
+    const before = outside(t.runDir);
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(r.status, "succeeded", JSON.stringify(r));
+    assert.equal(r.state, 'complete');
+    assert.match(r.executionId!, EXECUTION_ID);
+    // exactly one folder with exactly one file
+    assert.deepEqual(storyDirs(t.dir), [r.executionId]);
+    assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)), [PLAN_FILE]);
+    const file = JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'));
+    assert.deepEqual(Object.keys(file).sort(), FIVE);
+    assert.deepEqual(file.tokens_used, { input_tokens: 1200, output_tokens: 800, thinking_tokens: null, cache_creation_input_tokens: null, cache_read_input_tokens: 50 });
+    assert.ok(Number.isInteger(file.time_taken) && file.time_taken > 0);
+    assert.equal(file.execution_story.environment, 'devtest');
+    assert.equal(file.execution_story.instructions.length, 2);
+    // coverage is derived by the backend from the instructions
+    assert.deepEqual(file.test_cases_covered.map((c: { test_case_id: string }) => c.test_case_id), ['TC-001', 'TC-002']);
+    assert.deepEqual(file.test_cases_covered[0].instruction_orders, [1, 2]);
+    assert.deepEqual(file.test_cases_covered[1].instruction_orders, [2]);
+    assert.deepEqual(file.test_data_required, []);
+    // nothing else is created or changed in the run; real progress steps were reported
+    assert.deepEqual(outside(t.runDir), before);
+    assert.equal(t.stages.length, 5);
+    assert.match(t.stages[2], /^Execution story 3\/5: Writing the execution story/);
+    // the Playwright workflow's store is not affected by the new folder
+    const store = new ExecuteStore(t.config);
+    assert.equal(store.readState(STORY, RUN_A), null);
+    assert.deepEqual(store.runIds(STORY, RUN_A), []);
+    assert.deepEqual(store.attemptIds(STORY, RUN_A), []);
+    // it can be read back
+    assert.equal(t.service.read(STORY, RUN_A, r.executionId!).status, 'complete');
+  });
+
+  it('reports tokens as null when the provider reported none (never estimated or zero)', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t)) });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8')).tokens_used, null);
+  });
+
+  it('gives the session every approved case with its steps and expected results, no tools, and no unapproved case', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t, { instructions: [instr(1, ['TC-001'], [])] })) });
+    await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    const req = t.requests[0];
+    assert.equal(req.toolProfile, 'none');
+    assert.equal(req.session?.stage, 'ExecutionStory');
+    const k = t.workspaces.read(STORY, RUN_A)!.cases;
+    for (const id of ['TC-001', 'TC-002']) {
+      assert.ok(req.prompt.includes(`"localCaseId": "${id}"`), `${id} is in the prompt`);
+      for (const s of k.find((c) => c.localCaseId === id)!.case.steps) assert.ok(req.prompt.includes(s.action.replace(/</g, '\\u003c')), `a step of ${id} is in the prompt`);
+    }
+    const unapproved = k.map((c) => c.localCaseId).filter((id) => !['TC-001', 'TC-002'].includes(id));
+    for (const id of unapproved) assert.ok(!req.prompt.includes(`"localCaseId": "${id}"`), `${id} is not approved and not sent`);
+  });
+
+  it('does not finalize when an approved case is not covered, and writes nothing', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t, { instructions: [instr(1, ['TC-001'], [])] })) });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(r.status, 'failed');
+    assert.equal(r.failure?.kind, 'incomplete-coverage');
+    assert.ok(r.issues.some((i) => /TC-002/.test(i)));
+    assert.deepEqual(storyDirs(t.dir), []);
+    assert.equal(existsSync(t.dir), false, 'no execute folder is created by a refused story');
+  });
+
+  it('refuses a story that names a case that is not approved, wrong IDs and gaps in the numbering', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t, { instructions: [instr(1, ['TC-001', 'TC-002', 'TC-003'], []), instr(3, ['TC-001'], ['REQ-999'])] })) });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(r.status, 'failed');
+    const text = r.issues.join(' | ');
+    assert.match(text, /TC-003, which is not an approved case/);
+    assert.match(text, /REQ-999/);
+    assert.match(text, /without gaps/);
+    assert.deepEqual(storyDirs(t.dir), []);
+  });
+
+  it('fails without writing on a session failure, a malformed output and a credential-like story text', async () => {
+    const failed = await setup({ run: async () => outcome(null, { ok: false, kind: 'timeout' }) });
+    const a = await failed.service.generate({ storyId: STORY, runId: RUN_A, progress: failed.progress() });
+    assert.equal(a.status, 'failed');
+    assert.equal(a.failure?.kind, 'session');
+    const bad = await setup({ run: async () => outcome({ title: 'x' }) });
+    const b = await bad.service.generate({ storyId: STORY, runId: RUN_A, progress: bad.progress() });
+    assert.equal(b.failure?.kind, 'invalid-output');
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t, { instructions: [instr(1, ['TC-001', 'TC-002'], [], { instruction: `Sign in with password=${SECRET}` })] })) });
+    const c = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(c.status, 'failed');
+    assert.ok(!JSON.stringify(c).includes(SECRET), 'the refusal never repeats the text');
+    for (const x of [failed, bad, t]) assert.deepEqual(storyDirs(x.dir), []);
+  });
+
+  it('cancellation stops before anything is saved', async () => {
+    const ac = new AbortController();
+    const t = await setup({ run: async () => { ac.abort(); return outcome(null, { ok: false, kind: 'cancelled', message: CANCELLED }); } });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress(ac.signal) });
+    assert.equal(r.status, 'cancelled');
+    assert.deepEqual(storyDirs(t.dir), []);
+  });
+
+  it('refuses to start without approved cases, and reports the approved count only', async () => {
+    const t = await setup({ approve: [] });
+    assert.throws(() => t.service.preflight(STORY, RUN_A), (e) => e instanceof ExecuteError && /no approved test cases/.test(e.message));
+    const ok = await setup();
+    assert.equal(ok.service.preflight(STORY, RUN_A).approved, 2);
+    assert.deepEqual(ok.service.overview(STORY, RUN_A), { approvedCases: 2, stories: [] });
+  });
+});
+
+describe('Create Execution Story: test data is collected in Execute and owned by the story', () => {
+  const dataOut = (s: Awaited<ReturnType<typeof setup>>) => story(s, {
+    instructions: [instr(1, ['TC-001'], [], { data_refs: ['Visit ID'] }), instr(2, ['TC-002'], [], { data_refs: ['Login password'] })],
+    test_data: [
+      { name: 'Visit ID', description: 'A synthetic visit to open', test_case_ids: ['TC-001'], kind: 'identifier' },
+      { name: 'Login password', description: 'The account password', test_case_ids: ['TC-002'], kind: 'credential' },
+    ],
+  });
+
+  it('holds the draft in memory while data is missing, writes nothing, then saves once the identifier is supplied; credentials are never collected', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(dataOut(t)) });
+    const before = outside(t.runDir);
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(r.state, 'needs-data');
+    assert.deepEqual(storyDirs(t.dir), [], 'nothing is written while data is missing');
+    const draft = t.service.read(STORY, RUN_A, r.executionId!);
+    assert.equal(draft.status, 'needs-data');
+    assert.deepEqual(draft.test_data_required.map((d) => [d.name, d.status, d.value]), [['Visit ID', 'missing', null], ['Login password', 'withheld', null]]);
+    assert.deepEqual(t.service.overview(STORY, RUN_A).stories, [{ executionId: r.executionId, status: 'needs-data' }]);
+
+    // refused values never repeat the value and change nothing
+    const refuse = (name: string, value: string) => assert.throws(() => t.service.supplyData({ storyId: STORY, runId: RUN_A, executionId: r.executionId!, values: [{ name, value }] }), (e) => e instanceof ExecuteError && !e.message.includes(value) && e.code === 'invalid-input');
+    refuse('Login password', SECRET);
+    refuse('Visit ID', `password=${SECRET}`);
+    refuse('Visit ID', 'https://example.com/chart/1');
+    refuse('Visit ID', 'tester@example.com');
+    refuse('Visit ID', 'a"b');
+    refuse('Visit ID', '   ');
+    refuse('Other', 'zz9');
+    assert.deepEqual(storyDirs(t.dir), []);
+
+    const done = t.service.supplyData({ storyId: STORY, runId: RUN_A, executionId: r.executionId!, values: [{ name: 'visit id', value: 'MRN: SEED-881841619 Visit ID: 975179093' }] });
+    assert.equal(done.status, 'complete');
+    assert.deepEqual(storyDirs(t.dir), [r.executionId]);
+    const text = readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8');
+    const file = JSON.parse(text);
+    assert.deepEqual(Object.keys(file).sort(), FIVE);
+    assert.deepEqual(file.test_data_required.map((d: { name: string; status: string; value: string | null }) => [d.name, d.status, d.value]), [['Visit ID', 'supplied', 'MRN: SEED-881841619 Visit ID: 975179093'], ['Login password', 'withheld', null]]);
+    assert.ok(!text.includes(SECRET));
+    // the story's data is its own: nothing was written to Review, and no other artifact appeared
+    assert.deepEqual(outside(t.runDir), before);
+    assert.ok(!existsSync(path.join(t.runDir, 'review', 'gaps.json')));
+    // saved stories are never changed or replaced
+    assert.throws(() => t.service.supplyData({ storyId: STORY, runId: RUN_A, executionId: r.executionId!, values: [{ name: 'Visit ID', value: '1' }] }), /already saved/);
+    assert.throws(() => t.service.supplyData({ storyId: STORY, runId: RUN_A, executionId: r.executionId!, values: [{ name: 'Login password', value: 'x' }] }), /already saved/);
+  });
+
+  it('a draft is lost on restart: it is not found, and nothing was saved', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(dataOut(t)) });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    forgetStoryDrafts();
+    assert.throws(() => t.service.read(STORY, RUN_A, r.executionId!), (e) => e instanceof ExecuteError && e.code === 'not-found');
+    assert.throws(() => t.service.supplyData({ storyId: STORY, runId: RUN_A, executionId: r.executionId!, values: [{ name: 'Visit ID', value: '1' }] }), (e) => e instanceof ExecuteError && e.code === 'not-found');
+  });
+
+  it('a credential credential-only story saves at once, with the credential withheld and no value', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t, { test_data: [{ name: 'Login password', description: 'The account password', test_case_ids: ['TC-001'], kind: 'credential' }] })) });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(r.state, 'complete');
+    const file = JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'));
+    assert.deepEqual(file.test_data_required.map((d: { status: string; value: unknown }) => [d.status, d.value]), [['withheld', null]]);
+  });
+
+  it('validates values: free text with spaces is allowed; quotes, addresses, e-mail and credentials are not', () => {
+    assert.equal(checkDataValue('Visit', ' MRN: SEED-881841619 Visit ID: 975179093 '), 'MRN: SEED-881841619 Visit ID: 975179093');
+    assert.equal(checkDataValue('N', '9'.repeat(30)), '9'.repeat(30));
+    for (const bad of ['', 'x'.repeat(501), '<b>', "it's", 'a@b.co', 'see https://x.test/', 'token=abc123456789', '`x`', 'tab\tx']) assert.throws(() => checkDataValue('N', bad), ExecuteError, bad);
+  });
+});
+
+describe('Create Execution Story: validateStory', () => {
+  const cases = [{ localCaseId: 'TC-001', title: 'One', requirementIds: ['REQ-001'] }, { localCaseId: 'TC-002', title: 'Two', requirementIds: [] }];
+  const base = (o: Partial<StoryOutput> = {}): StoryOutput => ({ schemaVersion: 'gatekeeper-execution-story/1.0', storyId: STORY, generationRunId: RUN_A, title: 't', summary: 's', instructions: [instr(1, ['TC-001', 'TC-002'], ['REQ-001'])], test_data: [], ...o }) as StoryOutput;
+  it('accepts full coverage and derives the covered list with traceability', () => {
+    const v = validateStory(base(), STORY, RUN_A, cases);
+    assert.deepEqual(v.issues, []);
+    assert.deepEqual(v.covered, [{ test_case_id: 'TC-001', title: 'One', requirement_ids: ['REQ-001'], instruction_orders: [1] }, { test_case_id: 'TC-002', title: 'Two', requirement_ids: [], instruction_orders: [1] }]);
+  });
+  it('refuses a wrong story or run, an unlisted data reference and duplicate data names', () => {
+    const v = validateStory(base({ storyId: STORY + 1, generationRunId: 'x', instructions: [instr(1, ['TC-001', 'TC-002'], [], { data_refs: ['Ghost'] })], test_data: [{ name: 'A', description: 'd', test_case_ids: ['TC-001'], kind: 'identifier' }, { name: 'a', description: 'd', test_case_ids: ['TC-001'], kind: 'identifier' }] }), STORY, RUN_A, cases);
+    const text = v.issues.join(' | ');
+    assert.match(text, /storyId/);
+    assert.match(text, /generationRunId/);
+    assert.match(text, /"Ghost"/);
+    assert.match(text, /listed more than once/);
+  });
+});

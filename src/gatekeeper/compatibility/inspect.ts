@@ -9,6 +9,7 @@ import { ATTEMPT_ID, countOutcomes, EvidenceIndex, ExecutionResults } from '../c
 import { RESULT_PUBLICATION_FILE, ResultPublications } from '../core/execution/resultPublication';
 import { Amendments, EXECUTION_ENGINE, EXECUTION_ENGINE_4B1, EXECUTION_ID, ExecutionApprovals, ExecutionPlan } from '../core/execution/schema';
 import { PIPELINE_MANIFEST_SCHEMA_VERSION } from '../core/pipeline';
+import { openRunStore, PipelineStoreError } from '../core/pipeline/runStore';
 import { publicationMarker } from '../core/publish/adoFormat';
 import { PublicationResultsRecord } from '../core/publish/execute';
 import { PublicationApproval, publicationKeyOf, publicationPlanDigest, type PublicationPlan } from '../core/publish/plan';
@@ -21,6 +22,7 @@ import { ReadOnlyTree } from './fsread';
 import { REPORT_FOLDER, ReportRecord } from '../core/report/service';
 import { hashOf } from '../core/publish/store';
 import { ResourceCollection, ResourceRevision } from '../core/resources/schema';
+import { contentHashOf, originalFileName, parseRunOnlyCollection, parseRunOnlyRevision, revisionFileName, RUN_ONLY_FOLDER } from '../core/resources/runonly/store';
 import { planContextProblem, readRunSnapshot, SNAPSHOT_FILE } from '../core/resources/snapshot';
 import {
   COMPATIBILITY_REPORT_VERSION, CompatibilityReport, FindingLog, overallStatus, statusCounts,
@@ -225,6 +227,7 @@ class Inspector {
         continue;
       }
       if (e.name === 'resources' && e.kind === 'dir') { this.resources(storyId, e.abs); continue; }
+      if (e.name === RUN_ONLY_FOLDER && e.kind === 'dir') { this.runOnlyResources(storyId, e.abs); continue; }
       if (e.name === 'ado-registry.json') continue;
       if (e.name === '.registry' && e.kind === 'dir') { this.lockCheck(ids, e.abs); continue; }
       this.add(ids, 'unrecognized', e.abs, 'recognized artifact', 'INFO', 'Not a recognized story-level artifact; not inspected.', false);
@@ -237,7 +240,10 @@ class Inspector {
     this.counts.runs += 1;
     const ids = { storyId, runId };
     const mf = path.join(dir, 'manifest.json');
-    const raw = this.record(ids, 'run-manifest', mf, true);
+    const runJson = path.join(dir, 'run.json');
+    // A run of the pipeline run store has run.json; a run kept in the earlier analysis-only layout has a manifest instead.
+    const pipelineRun = this.tree.kind(runJson) === 'file';
+    const raw = pipelineRun ? null : this.record(ids, 'run-manifest', mf, true);
     const entries = this.tree.list(dir);
     this.linkCheck(ids, entries);
     const execDir = entries.find((e) => e.name === 'executions' && e.kind === 'dir');
@@ -245,7 +251,8 @@ class Inspector {
     if (reportDir) this.qaReports(ids, reportDir.abs);
     const targetDir = entries.find((e) => e.name === 'ado-target');
     if (targetDir) this.adoTarget(ids, targetDir);
-    if (isObj(raw)) { this.projectTag(ids, 'run-manifest', mf, raw.gatekeeperProject, `Run ${runId}`); this.runManifest(ids, dir, mf, raw); }
+    if (pipelineRun) this.pipelineRunRecord(ids, dir, runJson);
+    else if (isObj(raw)) { this.projectTag(ids, 'run-manifest', mf, raw.gatekeeperProject, `Run ${runId}`); this.runManifest(ids, dir, mf, raw); }
     if (execDir) {
       const ex = this.tree.list(execDir.abs);
       this.linkCheck(ids, ex);
@@ -254,6 +261,41 @@ class Inspector {
         if (!EXECUTION_ID.test(e.name)) { this.add(ids, 'unrecognized', e.abs, 'recognized artifact', 'INFO', 'Not an execution folder (the name is not an execution ID); not inspected.', false); continue; }
         this.execution(storyId, runId, e.name, e.abs);
       }
+    }
+  }
+
+  /** A run of the pipeline run store: run.json, then every stage output through the store's own verification (read-only). */
+  private pipelineRunRecord(ids: Required<Pick<Ids, 'storyId' | 'runId'>>, dir: string, file: string): void {
+    let store: ReturnType<typeof openRunStore>['store'];
+    let record: ReturnType<typeof openRunStore>['record'];
+    try { ({ store, record } = openRunStore(this.o.artifactRoot, ids.storyId, ids.runId)); } catch (error) {
+      this.checks += 1;
+      this.add(ids, 'run', file, 'run record', 'FAIL', error instanceof PipelineStoreError ? error.message : 'run.json cannot be read.');
+      return;
+    }
+    if (!this.projectTag(ids, 'run', file, record.gatekeeperProject, `Run ${ids.runId}`)) return;
+    const complete = record.status === 'completed';
+    let ok = 0;
+    for (const c of store.checkRun(ids.storyId, ids.runId)) {
+      if (c.state === 'ok') { ok += 1; continue; }
+      if (c.state === 'problem') { this.checks += 1; this.add(ids, 'run', file, `stage ${c.stage}`, 'FAIL', c.message ?? `Stage ${c.stage} does not verify.`, true); continue; }
+      if (complete) { this.checks += 1; this.add(ids, 'run', file, `stage ${c.stage}`, 'FAIL', `Stage ${c.stage} has no output in a run recorded as complete.`, true); }
+    }
+    if (!complete) this.add(ids, 'run', file, 'run state', 'INFO', `The run is recorded as ${record.status.replace('_', ' ')}${record.currentStage ? ` at ${record.currentStage}` : ''} (an incomplete workflow, not corruption).`, false);
+    else this.add(ids, 'run', file, 'run record', 'PASS', `Pipeline run, ${plural(ok, 'stage output')} verified (hash and upstream chain).`);
+    if (record.stages.fetch.status === 'completed') {
+      const snap = path.join(dir, SNAPSHOT_FILE);
+      const r = readRunSnapshot(this.o.artifactRoot, ids.storyId, ids.runId);
+      if (!this.c(r.problem === null)) this.add(ids, 'resource-snapshot', snap, 'resource snapshot', 'FAIL', `${r.problem} Nothing was re-resolved.`, true);
+      else if (r.snapshot) this.add(ids, 'resource-snapshot', snap, 'resource snapshot', 'PASS', `${plural(r.snapshot.resources.length, 'frozen resource')} for ${r.snapshot.stagesRun.join(', ')}; digest verified.`);
+    }
+    try {
+      const v = readRunView(this.o.artifactRoot, ids.storyId, ids.runId);
+      this.checks += 1;
+      for (const p of v.problems) this.add(ids, 'run', dir, 'stage outputs', complete ? 'FAIL' : 'INFO', complete ? `${p} (run recorded as complete).` : `${p} The run is recorded as ${record.status}.`, complete);
+      if (v.problems.length === 0 && v.designValid) this.add(ids, 'run', dir, 'stage outputs', 'PASS', `The stored outputs parse with the current schemas (valid test design${v.review ? ', with a valid review' : ''}).`);
+    } catch {
+      this.add(ids, 'run', dir, 'stage outputs', 'FAIL', 'The run could not be read by the run reader.');
     }
   }
 
@@ -300,7 +342,7 @@ class Inspector {
     // R.8B-B1: a run that froze supplementary resources (no earlier run has the key).
     if (m.supplementaryResources !== undefined) {
       const snap = path.join(dir, SNAPSHOT_FILE);
-      const r = readRunSnapshot(this.o.artifactRoot, ids.storyId, ids.runId, m);
+      const r = readRunSnapshot(this.o.artifactRoot, ids.storyId, ids.runId);
       if (!this.c(r.problem === null)) this.add(ids, 'resource-snapshot', snap, 'resource snapshot', 'FAIL', `${r.problem} Nothing was re-resolved.`, true);
       else if (this.projectTag(ids, 'resource-snapshot', snap, r.snapshot!.project, `Resource snapshot of run ${ids.runId}`)) {
         const s = r.snapshot!;
@@ -393,6 +435,77 @@ class Inspector {
     this.audit(ids, path.join(dir, 'audit.jsonl'), true, c.revision);
   }
 
+  // ------------------------------------------------------------------ story-level run-only resources (GateKeeper V2)
+
+  /**
+   * The durable run-only store of one story. Read-only: the collection (schema, project and story identity), every
+   * non-deleted revision file (schema, identity, content hash), the original of each document revision (SHA-256) and the
+   * audit chain must agree. Nothing is repaired, and no content is reported.
+   */
+  private runOnlyResources(storyId: number, dir: string): void {
+    const ids = { storyId };
+    const entries = this.tree.list(dir);
+    this.linkCheck(ids, entries);
+    this.lockCheck(ids, dir);
+    for (const e of entries) {
+      if (e.kind === 'link' || ['collection.json', 'audit.jsonl', 'revisions', 'originals', '.lock'].includes(e.name)) continue;
+      this.add(ids, 'unrecognized', e.abs, 'recognized artifact', 'INFO', 'Not a recognized run-only resource artifact; not inspected.', false);
+    }
+    const file = path.join(dir, 'collection.json');
+    const raw = this.record(ids, 'resource-collection', file, true);
+    if (raw === null) return;
+    let c: ReturnType<typeof parseRunOnlyCollection>;
+    try { c = parseRunOnlyCollection(raw); } catch { this.checks += 1; this.add(ids, 'resource-collection', file, 'recognized run-only resource schema', 'FAIL', 'collection.json does not match run-only resource schema 1.0 (unrecognized or damaged).'); return; }
+    if (!this.projectTag(ids, 'resource-collection', file, c.project, `Run-only resources of story ${storyId}`)) return;
+    if (!this.c(c.storyId === storyId)) { this.add(ids, 'resource-collection', file, 'identity', 'FAIL', 'The record names a different story than its folder.'); return; }
+    const revDir = path.join(dir, 'revisions');
+    const revFiles = this.tree.list(revDir);
+    this.linkCheck(ids, revFiles);
+    const expected = new Set<string>();
+    const originals = new Set<string>();
+    let bad = 0;
+    let verified = 0;
+    for (const e of c.entries) {
+      if (e.status === 'deleted') continue;
+      for (const ref of e.revisions) {
+        const name = revisionFileName(e.id, ref.revision);
+        expected.add(name);
+        const abs = path.join(revDir, name);
+        const v = this.record(ids, 'resource-revision', abs, true);
+        if (v === null) { bad += 1; continue; }
+        let rv: ReturnType<typeof parseRunOnlyRevision>;
+        try { rv = parseRunOnlyRevision(v); } catch { bad += 1; this.checks += 1; this.add(ids, 'resource-revision', abs, 'recognized run-only resource schema', 'FAIL', 'The revision does not match run-only resource schema 1.0.'); continue; }
+        if (!this.c(rv.id === e.id && rv.revision === ref.revision && rv.type === e.type && contentHashOf(rv.type, rv.name, rv.content) === ref.contentSha256)) {
+          bad += 1; this.add(ids, 'resource-revision', abs, 'identity and content hash', 'FAIL', `${e.id} revision ${ref.revision} names a different resource, or its content does not match its recorded hash.`); continue;
+        }
+        verified += 1;
+        const k = rv.content as { type?: string; fileSha256?: string; format?: string };
+        if (k.type === 'document' && typeof k.fileSha256 === 'string' && typeof k.format === 'string' && /^[0-9a-f]{64}$/.test(k.fileSha256) && /^[a-z0-9]{2,8}$/.test(k.format)) {
+          const oname = originalFileName(k.fileSha256, k.format);
+          originals.add(oname);
+          const oabs = path.join(dir, 'originals', oname);
+          if (!this.c(this.tree.kind(oabs) === 'file')) { bad += 1; this.add(ids, 'resource-revision', oabs, 'original file present', 'FAIL', `The original uploaded file of ${e.id} revision ${ref.revision} is missing.`); }
+          else if (!this.c(this.tree.sha256(oabs) === k.fileSha256)) { bad += 1; this.add(ids, 'resource-revision', oabs, 'original file hash', 'FAIL', `The original uploaded file of ${e.id} revision ${ref.revision} no longer matches its recorded SHA-256.`); }
+        }
+      }
+      const current = e.revisions.find((r) => r.revision === e.revision);
+      if (!this.c(current !== undefined && current.contentSha256 === e.contentSha256)) { bad += 1; this.add(ids, 'resource-collection', file, 'current revision', 'FAIL', `${e.id}'s entry does not match its current revision ${e.revision}.`); }
+      const decided = e.status === 'accepted' || e.status === 'rejected';
+      if (!this.c(decided ? e.reviewedBy !== null && e.reviewedAt !== null : e.status !== 'pending' || e.reviewedBy === null)) { bad += 1; this.add(ids, 'resource-collection', file, 'review record', 'FAIL', `${e.id} is ${e.status}, but its review record does not match.`); }
+    }
+    for (const f of revFiles) {
+      if (f.kind === 'file' && !expected.has(f.name)) this.add(ids, 'resource-revision', f.abs, 'referenced revision', 'WARNING', 'A revision file that the collection does not reference (an interrupted write or a deleted resource); it is never used and was not removed.');
+    }
+    for (const f of this.tree.list(path.join(dir, 'originals'))) {
+      if (f.kind === 'file' && !originals.has(f.name)) this.add(ids, 'resource-revision', f.abs, 'referenced original', 'WARNING', 'An original file that no revision references (an interrupted write); it is never used and was not removed.');
+    }
+    if (bad === 0) {
+      const n = (s: string) => c.entries.filter((e) => e.status === s).length;
+      this.add(ids, 'resource-collection', file, 'run-only resource collection', 'PASS', `Collection revision ${c.revision}: ${plural(c.entries.filter((e) => e.status !== 'deleted').length, 'resource')} (${n('accepted')} accepted, ${n('pending')} pending, ${n('rejected')} rejected, ${n('retired')} retired, ${n('deleted')} deleted record${n('deleted') === 1 ? '' : 's'}); ${plural(verified, 'revision file')} verified.`);
+    }
+    this.audit(ids, path.join(dir, 'audit.jsonl'), true, c.revision);
+  }
+
   // ------------------------------------------------------------------ review workspaces
 
   private workspace(storyId: number, runId: string, dir: string): void {
@@ -468,6 +581,13 @@ class Inspector {
 
   /** The run manifest's recorded file hashes (read-only), or null when there is no readable manifest. */
   private manifestHashes(runDir: string): Map<string, string> | null {
+    // A pipeline run: the test design and its review are one stage output, so both names map to its recorded hash.
+    const rj = this.tree.json(path.join(runDir, 'run.json'));
+    if (rj.state === 'ok' && isObj(rj.value) && isObj(rj.value.stages)) {
+      const out = (rj.value.stages as Json).test_generation;
+      const sha = isObj(out) && isObj(out.output) && typeof out.output.sha256 === 'string' ? out.output.sha256 : null;
+      return sha ? new Map([['test-cases.json', sha], ['review.json', sha]]) : new Map();
+    }
     const r = this.tree.json(path.join(runDir, 'manifest.json'));
     if (r.state !== 'ok' || !isObj(r.value) || !Array.isArray(r.value.files)) return null;
     return new Map((r.value.files as unknown[]).filter(isObj).filter((f) => typeof f.name === 'string' && typeof f.sha256 === 'string').map((f) => [f.name as string, f.sha256 as string]));
@@ -652,7 +772,7 @@ class Inspector {
     if (plan.resourceContext) {
       const problem = planContextProblem(plan.resourceContext) ?? (plan.planner.inputs.supplementaryResourcesSha256 !== plan.resourceContext.digest ? 'The planner inputs do not record the resource context digest.' : null);
       if (!this.c(problem === null)) this.add(ids, 'execution-plan', planFile, 'resource context', 'FAIL', problem!, true);
-      else this.add(ids, 'execution-plan', planFile, 'resource context', 'PASS', `${plural(plan.resourceContext.inherited?.resources.length ?? 0, 'inherited resource')} and ${plural(plan.resourceContext.additional?.resources.length ?? 0, 'additional planning resource')}; digest verified and bound into new approvals.`);
+      else this.add(ids, 'execution-plan', planFile, 'resource context', 'PASS', `${plural(plan.resourceContext.inherited?.resources.length ?? 0, 'inherited resource')} and ${plural(plan.resourceContext.additional?.resources.length ?? 0, 'additional planning resource')}${plan.resourceContext.additional?.retrieval ? ' (with a verified retrieval record for large documents)' : ''}; digest verified and bound into new approvals.`);
     }
     if (this.c(plan.dataPolicy?.version !== this.project.policy.dataPolicy.version)) this.add(ids, 'execution-plan', planFile, 'data policy', 'INFO', `The plan needs a data policy reassessment (policy ${plan.dataPolicy?.version ?? 'none'} -> ${this.project.policy.dataPolicy.version}) before any case can run. A person does this in the Execute tab; the inspection reassessed nothing.`, false);
     const caseIds = new Set<string>();

@@ -6,6 +6,7 @@ import { productInfo, SOURCE_REPO_ROOT } from '../../identity';
 import type { GatekeeperConfig } from '../config';
 import { RESULT_PUBLICATION_FILE } from '../execution/resultPublication';
 import { assertRunId, assertStoryId, fileSha256, hashOf, PUBLICATION_ID, readJsonIfExists, within, withLock, writeJsonExclusive } from '../publish/store';
+import { PIPELINE_STAGES } from '../pipeline/stages';
 import { SNAPSHOT_FILE } from '../resources/snapshot';
 import { collectReport, ReportError, type ReportScope } from './collect';
 import { headerFooter, renderReportHtml } from './html';
@@ -90,7 +91,7 @@ export class ReportService {
     const root = this.deps.config.artifactRoot;
     const story = String(scope.storyId);
     const rel: string[] = [
-      ...['manifest.json', 'discovery.json', 'analysis.json', 'test-cases.json', 'review.json', 'coverage.json', SNAPSHOT_FILE].map((f) => path.posix.join(story, scope.runId, f)),
+      ...['run.json', ...PIPELINE_STAGES.map((st) => `stages/${st}/output.json`)].map((f) => path.posix.join(story, scope.runId, f)),
       path.posix.join(story, 'ado-registry.json'), path.posix.join(story, 'workspaces', scope.runId, 'workspace.json'),
     ];
     const pubDir = within(root, story, 'publications');

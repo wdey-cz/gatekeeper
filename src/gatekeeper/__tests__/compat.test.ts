@@ -110,9 +110,9 @@ describe('configuration and storage compatibility', () => {
     assert.equal(config.generation.maxTestCases, 12);
   });
 
-  it('the artifact root stays artifacts/sm1 and skills keep their sm1-* paths', () => {
+  it('the SM1 artifact root is pipeline_artifacts/sm1 (storage Stage A) and skills keep their sm1-* paths', () => {
     const config = loadConfig({ ...TEST_TARGET_ENV }, REPO);
-    assert.equal(config.artifactRoot, path.join(REPO, 'artifacts', 'sm1'));
+    assert.equal(config.artifactRoot, path.join(REPO, 'pipeline_artifacts', 'sm1'));
     // R.4 (deliberate update): headless sessions use the generic gatekeeper-* skills with the project's
     // knowledge as data; the legacy sm1-* skills stay in place for interactive use (/sm1-analyze and so on).
     assert.equal(config.skillPath, path.join(REPO, '.claude', 'skills', 'gatekeeper-analyze', 'SKILL.md'));

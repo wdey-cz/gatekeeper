@@ -79,8 +79,8 @@ export interface GenerationConfig {
   maxFieldChars: number;
   maxPackChars: number;
   /**
-   * Whether concrete record identifiers stated in tickets (visit, patient, chart, document IDs) may be
-   * copied into generated cases. Off by default: AGENTS.md allows supplied values only when approved.
+   * SM1_ALLOW_TICKET_VALUES: whether execution sessions may receive test data values taken from ADO tickets (data
+   * source 3). Numeric identifiers are never refused for their length anywhere (owner decision 2026-12-12).
    */
   allowTicketValues: boolean;
 }
@@ -208,24 +208,28 @@ export function frameworkEnvSources(repoRoot = process.cwd(), env: NodeJS.Proces
 export const sm1EnvSources = frameworkEnvSources;
 
 /**
- * The artifact root rule of loadConfig (default artifacts/sm1, always a subdirectory of the repository),
+ * The artifact root rule of loadConfig (default pipeline_artifacts/sm1, always a subdirectory of the repository),
  * on its own so read-only diagnostics can use it without the Azure DevOps target (Milestone R.3).
  */
+/** The repository folder that holds the run and story data of every project (one sub-folder per project ID). */
+export const PIPELINE_ARTIFACTS_FOLDER = 'pipeline_artifacts';
+
 export function resolveArtifactRoot(env: NodeJS.ProcessEnv, repoRoot: string, project: ProjectContext = defaultProjectContext()): string {
-  // Milestone R.4: every other project has its own isolated root, artifacts/projects/<id>, which no setting moves.
+  // Every other project has its own isolated root, pipeline_artifacts/<id>, which no setting moves.
   if (!project.policy.legacy) {
-    if (env.SM1_ARTIFACT_ROOT !== undefined) throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} relocates the historical SM1 artifacts only; project ${project.id} always uses artifacts/projects/${project.id}.`), 'SM1_ARTIFACT_ROOT');
-    return path.resolve(repoRoot, 'artifacts', 'projects', project.id);
+    if (env.SM1_ARTIFACT_ROOT !== undefined) throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} relocates the historical SM1 artifacts only; project ${project.id} always uses ${PIPELINE_ARTIFACTS_FOLDER}/${project.id}.`), 'SM1_ARTIFACT_ROOT');
+    return path.resolve(repoRoot, PIPELINE_ARTIFACTS_FOLDER, project.id);
   }
   const artifactRoot = path.resolve(repoRoot, env.SM1_ARTIFACT_ROOT ?? project.policy.legacy.artifactRoot);
   const relative = path.relative(repoRoot, artifactRoot);
   if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) {
     throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} must be a subdirectory of the repository; got "${artifactRoot}".`), 'SM1_ARTIFACT_ROOT');
   }
-  // The isolated project namespaces are never shared with SM1.
-  const projects = path.relative(path.resolve(repoRoot, 'artifacts', 'projects'), artifactRoot);
-  if (projects === '' || (!projects.startsWith('..') && !path.isAbsolute(projects))) {
-    throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} must not point into artifacts/projects/, which holds the isolated roots of other projects.`), 'SM1_ARTIFACT_ROOT');
+  // pipeline_artifacts/ holds one isolated root per project; SM1's root may be relocated within pipeline_artifacts/sm1 or anywhere
+  // else in the repository, but never onto the folder that holds the roots or into another project's root.
+  const inPipeline = path.relative(path.resolve(repoRoot, PIPELINE_ARTIFACTS_FOLDER), artifactRoot);
+  if (inPipeline === '' || (!inPipeline.startsWith('..') && !path.isAbsolute(inPipeline) && inPipeline.split(path.sep)[0] !== project.id)) {
+    throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} must not point at ${PIPELINE_ARTIFACTS_FOLDER}/ itself or into another project's root there; ${PIPELINE_ARTIFACTS_FOLDER}/${project.id} is this project's.`), 'SM1_ARTIFACT_ROOT');
   }
   return artifactRoot;
 }

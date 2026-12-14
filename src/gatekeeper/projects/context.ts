@@ -70,7 +70,7 @@ export interface ProjectContext {
   readonly knowledge: { analysis: readonly KnowledgeResource[]; execution: readonly KnowledgeResource[] };
   readonly automation: { pageObjectRoots: readonly string[]; stepDefinitionRoots: readonly string[] };
   readonly capabilities: readonly string[];
-  /** True only for the historical SM1 namespace (untagged records, artifacts/sm1, sm1-aification, sm1 markers). */
+  /** True only for the historical SM1 namespace (untagged records, the SM1 artifact root, sm1-aification, sm1 markers). */
   readonly legacyNamespace: boolean;
 }
 

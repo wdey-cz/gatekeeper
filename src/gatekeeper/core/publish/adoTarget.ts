@@ -161,10 +161,10 @@ export class AdoTargetService {
     const dir = this.runDir(storyId, runId);
     const tree = this.tree();
     if (tree.kind(dir) !== 'dir' || !tree.contained(dir)) throw new AdoTargetError('not-found', `Run ${runId} does not exist for story ${storyId}.`);
-    const m = tree.json(path.join(dir, 'manifest.json'));
-    if (m.state !== 'ok' || !m.value || typeof m.value !== 'object') throw new AdoTargetError('invalid-state', `The manifest of run ${runId} cannot be read.`);
-    const manifest = m.value as Record<string, unknown>;
-    // Run manifests name their Gatekeeper project as `gatekeeperProject` (`inputProject` is the Azure DevOps project).
+    const m = tree.json(path.join(dir, 'run.json'));
+    if (m.state !== 'ok' || !m.value || typeof m.value !== 'object') throw new AdoTargetError('invalid-state', `The record of run ${runId} cannot be read.`);
+    const manifest: Record<string, unknown> = { ...(m.value as Record<string, unknown>), inputProject: (m.value as Record<string, unknown>).adoProject };
+    // run.json names its Gatekeeper project as `gatekeeperProject` and the Azure DevOps project as `adoProject`.
     try { checkRecordProject(this.project, typeof manifest.gatekeeperProject === 'string' ? manifest.gatekeeperProject : undefined, `Run ${runId}`); } catch (error) { if (error instanceof ProjectBindingError) throw new AdoTargetError('invalid-state', error.message); throw error; }
     if (this.config.multiProject) {
       const recorded = manifest.inputProject;

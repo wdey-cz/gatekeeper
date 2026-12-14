@@ -156,7 +156,7 @@ export type CaseResult = z.infer<typeof CaseResult>;
 export const OutcomeCounts = z.object({ Passed: z.number().int(), Failed: z.number().int(), Blocked: z.number().int(), NotAutomatable: z.number().int(), NotExecuted: z.number().int() }).strict();
 export type OutcomeCounts = z.infer<typeof OutcomeCounts>;
 
-export const AuthCheck = z.object({ app: z.string(), outcome: z.string(), signInRequired: z.boolean(), manualStep: z.boolean(), ssoEmailEntered: z.boolean(), durationMs: z.number(), note: z.string() }).strict();
+export const AuthCheck = z.object({ app: z.string(), outcome: z.string(), signInRequired: z.boolean(), manualStep: z.boolean(), ssoEmailEntered: z.boolean(), durationMs: z.number(), note: z.string(), autoSignIn: z.enum(['off', 'not-needed', 'succeeded', 'blocked']).optional(), autoSignInReason: z.string().max(40).nullable().optional() }).strict();
 
 export const SuppliedDataRecord = z.object({
   name: z.string().min(1).max(120),

@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { FAKE_PAT } from '../../../utils/ado/__tests__/fakeAdo';
 import { inspectArtifacts } from '../../compatibility/inspect';
 import { loadConfig } from '../config';
-import { buildTraceability, readCoverageFile, refMatch, writeTraceability, type CoverageFileView } from '../output/traceability';
-import { generateForStory } from '../pipeline';
+import { buildTraceability, readCoverageFile, refMatch, type CoverageFileView } from '../output/traceability';
+import type { AnalyzeDeps } from '../analyze';
+import { generateForStory, TRACEABILITY_STAGE_LABEL } from '../pipeline';
 import type { ClaudeRunOutcome, ClaudeRunRequest } from '../runtime/claude';
 import { Analysis } from '../schemas/analysis';
 import { Review } from '../schemas/review';
@@ -16,10 +17,12 @@ import { TestDesign } from '../schemas/testDesign';
 import { majorFinding, testCase, validDesign, validReview } from './fixtures/design';
 import { syntheticToolCalls, validAnalysis } from './fixtures/synthetic';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { adaptLegacyScript, stageData } from './fixtures/publishFakes';
 
 type Json = Record<string, any>;
 const AC = 'Microsoft.VSTS.Common.AcceptanceCriteria';
 const sha = (b: string | Buffer): string => createHash('sha256').update(b).digest('hex');
+const pct = (n: number, d: number): number | null => (d === 0 ? null : Math.round((n / d) * 1000) / 10);
 
 interface Opts { analysis?: (a: Json) => void; design?: (d: Json) => void; review?: null | ((r: Json) => void); manifest?: Json; coverage?: CoverageFileView | null }
 function build(o: Opts = {}): Json {
@@ -115,6 +118,29 @@ describe('Stage 3 traceability classification', () => {
     assert.equal(none.reviewAvailable, false);
     assert.ok(none.targets.every((t: Json) => t.coverageClass !== 'full'), 'nothing is full without an independent review');
     assert.ok(target(none, 'REQ-001').reasons.includes('review-unavailable'));
+  });
+
+  it('an unavailable review is reported as not confirmed, apart from uncovered, and the recorded claims stay as stored', () => {
+    const withReview = build({ design: (d) => claim(d, 'REQ-002', 'uncovered') });
+    const none = build({ review: null, design: (d) => { claim(d, 'REQ-002', 'uncovered'); } });
+    assert.equal(none.reviewAvailable, false);
+    const sum = none.summary as Json;
+    // Every in-scope requirement that has linked cases is "review" (not confirmed). None is full or partial, and none is
+    // turned into uncovered merely because the review is missing.
+    const linked = none.targets.filter((t: Json) => t.inDenominator && t.cases.length > 0);
+    assert.ok(linked.length > 0);
+    assert.ok(linked.every((t: Json) => t.coverageClass === 'review' && t.reasons.includes('review-unavailable')));
+    assert.equal(sum.counts.full + sum.counts.partial, 0);
+    assert.equal(sum.counts.review, linked.length, 'the unavailable ones are counted as not confirmed, so the UI never has to show them as 0');
+    assert.equal(sum.percent.needsReview, pct(sum.counts.review, sum.inDenominator));
+    // The generation's own claims are copied as recorded; they are neither upgraded nor downgraded.
+    const claimed = (r: Json) => r.targets.map((t: Json) => [t.targetId, t.claimedStatus]);
+    assert.deepEqual(claimed(none), claimed(withReview), 'claims do not depend on the review');
+    assert.ok(none.targets.every((t: Json) => t.reviewStatus === null), 'no review verdict is invented');
+    // A requirement with no linked case and an uncovered claim is genuinely uncovered, with or without a review.
+    const unlinked = (r: Json) => r.targets.filter((t: Json) => t.cases.length === 0 && t.claimedStatus === 'uncovered').map((t: Json) => t.coverageClass);
+    assert.ok(unlinked(none).every((c: string) => c === 'uncovered'));
+    assert.deepEqual(unlinked(none), unlinked(withReview));
   });
 
   it('keeps blocked and assumption-dependent cases out of full coverage', () => {
@@ -232,7 +258,7 @@ describe('Stage 3 traceability classification', () => {
   });
 });
 
-describe('Stage 3 writer and pipeline integration', () => {
+describe('Stage 3 traceability in the generate pipeline', () => {
   const config = () => ({ ...loadConfig(TEST_TARGET_ENV, process.cwd()), artifactRoot: mkdtempSync(path.join(os.tmpdir(), 'gk-trace-')) });
   const outcome = (structured: unknown, opts: { ok?: boolean; ado?: boolean } = {}): ClaudeRunOutcome => {
     const ok = opts.ok ?? true;
@@ -253,119 +279,60 @@ describe('Stage 3 writer and pipeline integration', () => {
     return next;
   };
   const analyzeOk = () => outcome(validAnalysis(), { ado: true });
-  const go = (run: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>, cfg = config()) =>
-    generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run, executable: 'unused', plan: TEST_PLAN });
+  const go = (run: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>, cfg = config(), extra: Partial<AnalyzeDeps> = {}) =>
+    generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run: adaptLegacyScript(run).run, executable: 'unused', plan: TEST_PLAN, ...extra });
   const happy = (cfg = config()) => go(scripted(analyzeOk(), outcome(validDesign()), outcome(validReview())), cfg);
-  /** name -> sha256 of every file below a folder. */
-  const hashes = (dir: string): Record<string, string> => {
-    const out: Record<string, string> = {};
-    for (const f of readdirSync(dir, { recursive: true }) as string[]) {
-      if (statSync(path.join(dir, f)).isFile()) out[f] = sha(readFileSync(path.join(dir, f)));
-    }
-    return out;
-  };
-  const appendixOf = (cfg: { artifactRoot: string }, runDir: string): string => path.join(cfg.artifactRoot, 'appendix', '1001', path.basename(runDir));
 
-  it('the pipeline writes traceability.json automatically, leaving the canonical run and manifest unchanged', async () => {
+  it('the requirement targets are a stage of their own and the map to test cases is part of the test generation output', async () => {
     const cfg = config();
     const r = await happy(cfg);
     assert.equal(r.status, 'complete', r.statusReasons.join('; '));
-    const appendix = appendixOf(cfg, r.artifactDir!);
-    assert.deepEqual(readdirSync(appendix).sort(), ['fetch.json', 'plan.json', 'traceability.json']);
-    assert.deepEqual(readdirSync(r.artifactDir!).sort(), ['analysis.json', 'analysis.md', 'coverage.json', 'discovery.json', 'manifest.json', 'review.json', 'test-cases.json', 'test-cases.md']);
-    const manifest = JSON.parse(readFileSync(path.join(r.artifactDir!, 'manifest.json'), 'utf8'));
-    assert.equal(manifest.files.length, 7);
-    assert.ok(!JSON.stringify(manifest).includes('traceability'));
-    const rec = JSON.parse(readFileSync(path.join(appendix, 'traceability.json'), 'utf8')) as Json;
+    const dir = r.artifactDir!;
+    assert.deepEqual(readdirSync(dir).sort(), ['run.json', 'stages']);
+    assert.ok(!readdirSync(path.join(cfg.artifactRoot, '1001')).includes('appendix'), 'no appendix folder');
+    const targets = stageData(dir, 'traceability');
+    assert.equal(targets.ruleSet, 'traceability-2');
+    const gen = stageData(dir, 'test_generation');
+    const rec = gen.requirementMap as Json;
     assert.equal(rec.kind, 'requirement-traceability');
-    assert.equal(rec.runId, path.basename(r.artifactDir!));
-    assert.equal(rec.basis.coverageRulesRecorded, manifest.stages.generate.coverageRules);
+    assert.equal(rec.runId, path.basename(dir));
+    assert.equal(rec.basis.coverageRulesRecorded, gen.coverageRules);
     assert.equal(rec.summary.targetsTotal, 5);
     assert.equal(rec.summary.counts.full + rec.summary.counts.review, 5);
-    for (const [key, name] of [['testCases', 'test-cases.json'], ['analysis', 'analysis.json'], ['coverage', 'coverage.json'], ['review', 'review.json'], ['discovery', 'discovery.json']] as const) {
-      assert.equal(rec.inputs[key].sha256, sha(readFileSync(path.join(r.artifactDir!, name))));
-      assert.equal(rec.inputs[key].sha256, manifest.files.find((f: Json) => f.name === name).sha256);
-    }
-    assert.equal(rec.inputs.appendixPlan.sha256, sha(readFileSync(path.join(appendix, 'plan.json'))));
-    assert.equal(rec.inputs.appendixFetch.sha256, sha(readFileSync(path.join(appendix, 'fetch.json'))));
-    assert.ok(!r.report.includes('traceability record was not written'));
+    assert.equal(r.traceability, 'written');
+    assert.ok(!existsSync(path.join(dir, 'manifest.json')), 'no derived manifest file is persisted');
   });
 
-  it('writing into an existing appendix folder leaves the Stage 2 files and the run folder byte-identical; it is write-once', async () => {
-    const cfg = config();
-    const r = await happy(cfg);
-    const appendix = appendixOf(cfg, r.artifactDir!);
-    const runId = path.basename(r.artifactDir!);
-    const first = readFileSync(path.join(appendix, 'traceability.json'), 'utf8');
-    assert.throws(() => writeTraceability(cfg.artifactRoot, 1001, runId), /already exists/);
-    assert.equal(readFileSync(path.join(appendix, 'traceability.json'), 'utf8'), first, 'never overwritten');
-    rmSync(path.join(appendix, 'traceability.json'));
-    const stage2 = { fetch: readFileSync(path.join(appendix, 'fetch.json')), plan: readFileSync(path.join(appendix, 'plan.json')) };
-    const runBefore = hashes(r.artifactDir!);
-    const written = writeTraceability(cfg.artifactRoot, 1001, runId, { now: () => new Date('2026-12-11T00:00:00.000Z') });
-    assert.equal(written.sha256, sha(readFileSync(path.join(appendix, 'traceability.json'))));
-    assert.deepEqual(readFileSync(path.join(appendix, 'fetch.json')), stage2.fetch);
-    assert.deepEqual(readFileSync(path.join(appendix, 'plan.json')), stage2.plan);
-    assert.deepEqual(hashes(r.artifactDir!), runBefore, 'the canonical run folder is unchanged');
-    assert.equal(JSON.parse(readFileSync(path.join(appendix, 'traceability.json'), 'utf8')).recordedAt, '2026-12-11T00:00:00.000Z');
-    assert.deepEqual(readdirSync(appendix).sort(), ['fetch.json', 'plan.json', 'traceability.json']);
+  it('announces the mapping step last, after the fetch, plan, design and review sessions have finished', async () => {
+    let sessions = 0;
+    const run = scripted(analyzeOk(), outcome(validDesign()), outcome(validReview()));
+    const stages: Array<{ label: string; sessionsDone: number }> = [];
+    await go(async (req) => { const o = await run(req); sessions += 1; return o; }, config(), { onStage: (label) => stages.push({ label, sessionsDone: sessions }) });
+    const last = stages[stages.length - 1];
+    assert.equal(last.label, TRACEABILITY_STAGE_LABEL);
+    assert.equal(TRACEABILITY_STAGE_LABEL, 'mapping requirements to test cases');
+    assert.equal(last.sessionsDone, 3, 'fetch, design and review ran (the plan session is answered by the adapter)');
+    assert.equal(stages.filter((x) => x.label === TRACEABILITY_STAGE_LABEL).length, 1);
   });
 
-  it('creates the appendix folder for a run that predates Stage 2', async () => {
-    const cfg = config();
-    const r = await happy(cfg);
-    const appendix = appendixOf(cfg, r.artifactDir!);
-    rmSync(appendix, { recursive: true });
-    writeTraceability(cfg.artifactRoot, 1001, path.basename(r.artifactDir!));
-    assert.deepEqual(readdirSync(appendix), ['traceability.json']);
-    assert.equal(JSON.parse(readFileSync(path.join(appendix, 'traceability.json'), 'utf8')).inputs.appendixPlan, null);
-  });
-
-  it('refuses a run whose canonical files no longer match the manifest hashes', async () => {
-    const cfg = config();
-    const r = await happy(cfg);
-    const appendix = appendixOf(cfg, r.artifactDir!);
-    rmSync(path.join(appendix, 'traceability.json'));
-    writeFileSync(path.join(r.artifactDir!, 'coverage.json'), `${readFileSync(path.join(r.artifactDir!, 'coverage.json'), 'utf8')} `);
-    assert.throws(() => writeTraceability(cfg.artifactRoot, 1001, path.basename(r.artifactDir!)), /do not match their manifest hashes/);
-    assert.ok(!readdirSync(appendix).includes('traceability.json'));
-  });
-
-  it('writes no traceability for an invalid or failed generation, and reports no failure for that', async () => {
-    const cfg = config();
+  it('an invalid design or a failed generation produces no map, never announces the step and never completes the run', async () => {
     const bad = validDesign() as Json;
     bad.testCases.push({ ...bad.testCases[0], localCaseId: 'TC-006' });
-    const r = await go(scripted(analyzeOk(), outcome(bad), outcome(bad)), cfg);
-    assert.equal(r.status, 'invalid');
-    assert.ok(!readdirSync(appendixOf(cfg, r.artifactDir!)).includes('traceability.json'));
-    assert.ok(!r.report.includes('traceability record was not written'));
+    const none: string[] = [];
+    const cfg = config();
+    const inv = await go(scripted(analyzeOk(), outcome(bad), outcome(bad)), cfg, { onStage: (l) => none.push(l) });
+    assert.equal(inv.status, 'invalid');
+    assert.equal(inv.runStatus, 'failed');
+    assert.equal(inv.traceability, 'not-run');
+    assert.ok(!existsSync(path.join(inv.artifactDir!, 'stages', 'test_generation', 'output.json')));
     const failedCfg = config();
-    const f = await go(scripted(analyzeOk(), outcome(null, { ok: false })), failedCfg);
-    assert.equal(f.status, 'failed');
-    assert.ok(!readdirSync(appendixOf(failedCfg, f.artifactDir!)).includes('traceability.json'));
+    const fail = await go(scripted(analyzeOk(), outcome(null, { ok: false })), failedCfg, { onStage: (l) => none.push(l) });
+    assert.equal(fail.status, 'failed');
+    assert.ok(!none.includes(TRACEABILITY_STAGE_LABEL));
+    assert.equal(fail.traceability, 'not-run');
   });
 
-  it('a write failure is non-fatal: status, manifest and canonical files are unchanged and the report says so', async () => {
-    const baseline = await happy();
-    const cfg = config();
-    writeFileSync(path.join(cfg.artifactRoot, 'appendix'), 'a regular file blocks the appendix folder');
-    const r = await happy(cfg);
-    assert.equal(r.status, baseline.status);
-    assert.deepEqual(r.statusReasons, baseline.statusReasons);
-    assert.deepEqual(readdirSync(r.artifactDir!).sort(), readdirSync(baseline.artifactDir!).sort());
-    assert.equal(JSON.parse(readFileSync(path.join(r.artifactDir!, 'manifest.json'), 'utf8')).status, 'complete');
-    assert.match(r.report, /The traceability record was not written: /);
-    assert.ok(!r.report.slice(r.report.indexOf('## Appendix artifacts')).includes(os.tmpdir()));
-  });
-
-  it('writes nothing when artifact writing is disabled', async () => {
-    const cfg = config();
-    const r = await generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run: scripted(analyzeOk(), outcome(validDesign()), outcome(validReview())), executable: 'unused', plan: TEST_PLAN, writeArtifacts: false });
-    assert.equal(r.artifactDir, null);
-    assert.deepEqual(readdirSync(cfg.artifactRoot), []);
-  });
-
-  it('doctor --artifacts reports no failure with the traceability file present, and writes nothing', async () => {
+  it('doctor --artifacts reports no failure for a run with the map, and writes nothing', async () => {
     const cfg = config();
     await happy(cfg);
     const before = (readdirSync(cfg.artifactRoot, { recursive: true }) as string[]).sort();

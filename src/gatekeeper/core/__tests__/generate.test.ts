@@ -23,6 +23,7 @@ import { validateAnalysis } from '../validation/analysis';
 import { validateReview } from '../validation/review';
 import { coverageConcerns, coverageRulesOf, CURRENT_COVERAGE_RULES, validateTestDesign } from '../validation/testDesign';
 import { majorFinding, validDesign, validReview } from './fixtures/design';
+import { adaptLegacyScript, readRunRecord, stageData } from './fixtures/publishFakes';
 import { syntheticToolCalls, validAnalysis } from './fixtures/synthetic';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
@@ -293,16 +294,22 @@ describe('validateTestDesign', () => {
     assert.match(warnings(r), /not observable/);
   });
 
-  it('rejects record identifiers copied from tickets unless approved, but allows ADO IDs', () => {
+  it('keeps identifiers of any length in generated cases; personal data is still refused (owner decision 2026-12-12)', () => {
     const d = validDesign();
     cases(d)[0].testData = [{ name: 'Visit', description: 'Devtest visit named in the story', value: '3002661', source: 'ticket', sensitive: false }];
-    (cases(d)[1].steps as Json[])[0].action = 'Open test case 1004 as described in comment 501 of story 1001';
+    (cases(d)[1].steps as Json[])[0].action = 'Open appointment 1234567890 for patient MRN 450123, test case 1004 and comment 501 of story 1001';
+    (cases(d)[1].steps as Json[])[0].expectedResult = 'Appointment 1234567890 is listed for MRN 450123.';
     const dd = dossier();
     const ctx = { dossier: dd, analysis: analysis(dd), maxTestCases: 40 };
-    const blocked = validateTestDesign(d, ctx);
-    assert.match(errors(blocked), /record identifier\(s\) 3002661 .*SM1_ALLOW_TICKET_VALUES/);
-    assert.doesNotMatch(errors(blocked), /1004|501|1001/, 'known ADO and comment IDs are not flagged');
+    const r = validateTestDesign(d, ctx);
+    assert.equal(r.valid, true, errors(r));
+    assert.doesNotMatch(errors(r), /record identifier/);
     assert.equal(validateTestDesign(d, { ...ctx, allowTicketValues: true }).valid, true);
+    for (const text of ['Mail jane.doe@example.com', 'SSN 123-45-6789', 'Call 555-123-4567', 'password: Hunter2Hunter2']) {
+      const bad = validDesign();
+      (cases(bad)[1].steps as Json[])[0].action = text;
+      assert.match(errors(validateTestDesign(bad, ctx)), /Possible sensitive data/, text);
+    }
     assert.throws(() => loadConfig({ ...TEST_TARGET_ENV, SM1_ALLOW_TICKET_VALUES: 'maybe' }, process.cwd()), /true or false/);
     assert.equal(loadConfig({ ...TEST_TARGET_ENV, SM1_ALLOW_TICKET_VALUES: 'true' }, process.cwd()).generation.allowTicketValues, true);
   });
@@ -524,35 +531,40 @@ describe('generateForStory pipeline with an injected runtime', () => {
       args: [],
     };
   };
+  // The script is written in the order analysis (with Azure DevOps tools), design, review; the adapter serves the analysis outcome to
+  // both the fetch and the plan session of the pipeline (see adaptLegacyScript).
   const scripted = (...outcomes: ClaudeRunOutcome[]) => {
     const requests: ClaudeRunRequest[] = [];
-    const run = async (req: ClaudeRunRequest): Promise<ClaudeRunOutcome> => {
+    const base = async (req: ClaudeRunRequest): Promise<ClaudeRunOutcome> => {
       requests.push(req);
       const next = outcomes.shift();
       if (!next) throw new Error('unexpected extra Claude session');
       return next;
     };
-    return { run, requests };
+    const adapted = adaptLegacyScript(base);
+    return { run: adapted.run, requests, planRequests: adapted.planRequests };
   };
   const analyzeOk = () => outcome(validAnalysis(), { ado: true });
   const go = (run: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>, cfg = config()) =>
     generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run, executable: 'unused', plan: TEST_PLAN });
-  const readJson = (dir: string, name: string) => JSON.parse(readFileSync(path.join(dir, name), 'utf8'));
 
-  // No test plan is selected (the normal case: the plan is not configured). The analysis session is told not to use
+  // No test plan is selected (the normal case: the plan is not configured). The fetch session is told not to use
   // test plan tools, plan-dependent coverage is not searched, and the run does not need a plan to be complete.
   const goNoPlan = (run: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>, cfg = config()) =>
     generateForStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, 'generate', { run, executable: 'unused' });
   const noPlanAnalysis = () => outcome({ ...validAnalysis(), suiteCandidates: [] }, { ado: true });
 
-  it('analyzes, generates and reviews without any test plan, and the run is complete', async () => {
+  it('fetches, plans, generates and reviews without any test plan, and the run is complete', async () => {
     const s = scripted(noPlanAnalysis(), outcome(validDesign()), outcome(validReview()));
     const result = await goNoPlan(s.run);
     assert.equal(result.status, 'complete', result.statusReasons.join('; '));
-    assert.deepEqual(s.requests.map((r) => r.toolProfile), ['ado-read', 'none', 'none']);
+    assert.equal(result.runStatus, 'completed');
+    assert.deepEqual(s.requests.map((r) => r.toolProfile), ['ado-read', 'none', 'none'], 'fetch, design and review; the plan session reached the script through the adapter');
+    assert.equal(s.planRequests.length, 1);
+    assert.equal(s.planRequests[0].toolProfile, 'none');
     assert.match(s.requests[0].appendSystemPrompt!, /No test plan is selected for this analysis\. Do not call any testplan tool/);
     assert.doesNotMatch(s.requests[0].appendSystemPrompt!, /Existing coverage comes only from test plan/);
-    const discovery = readJson(result.artifactDir!, 'discovery.json');
+    const discovery = stageData(result.artifactDir!, 'fetch').dossier;
     assert.equal(discovery.testPlan, null);
     assert.deepEqual(discovery.suites, []);
     assert.deepEqual(discovery.suiteCases, []);
@@ -567,15 +579,18 @@ describe('generateForStory pipeline with an injected runtime', () => {
   it('ignores test plan tool calls that a session makes anyway, and says so', async () => {
     const s = scripted(noPlanAnalysis(), outcome(validDesign()), outcome(validReview()));
     const result = await goNoPlan(s.run);
-    const discovery = readJson(result.artifactDir!, 'discovery.json');
+    const discovery = stageData(result.artifactDir!, 'fetch').dossier;
     assert.deepEqual(discovery.suites, [], 'the synthetic session listed plan 50, but no plan was selected');
     assert.ok(discovery.retrievalWarnings.some((w: string) => /test plan tool call\(s\) in the session were ignored/.test(w)));
   });
 
   it('refuses an analysis that cites a suite, because no suite was listed without a plan', async () => {
-    const result = await goNoPlan(scripted(outcome(validAnalysis(), { ado: true })).run);
+    const s = scripted(outcome(validAnalysis(), { ado: true }));
+    const result = await goNoPlan(s.run);
     assert.equal(result.status, 'invalid');
+    assert.equal(result.stoppedAt, 'plan');
     assert.ok(result.statusReasons.length > 0);
+    assert.equal(s.requests.length, 1, 'no design session was started');
   });
 
   it('still reports an incomplete dossier as incomplete when a plan is not the cause', async () => {
@@ -583,33 +598,31 @@ describe('generateForStory pipeline with an injected runtime', () => {
     const o = noPlanAnalysis();
     const result = await goNoPlan(scripted({ ...o, toolCalls: calls }, outcome(validDesign()), outcome(validReview())).run);
     assert.notEqual(result.status, 'complete');
-    assert.equal(readJson(result.artifactDir!, 'discovery.json').completeness.complete, false);
+    assert.equal(stageData(result.artifactDir!, 'fetch').dossier.completeness.complete, false);
   });
 
-  it('runs analysis, tool-less generation and a fresh tool-less review, and writes all artifacts', async () => {
+  it('runs the five stages once each and stores every output in the run folder', async () => {
     const s = scripted(analyzeOk(), outcome(validDesign()), outcome(validReview()));
     const result = await go(s.run);
     assert.equal(result.status, 'complete', result.statusReasons.join('; '));
-    assert.deepEqual(readdirSync(result.artifactDir!).sort(), ['analysis.json', 'analysis.md', 'coverage.json', 'discovery.json', 'manifest.json', 'review.json', 'test-cases.json', 'test-cases.md']);
+    assert.deepEqual(readdirSync(result.artifactDir!).sort(), ['run.json', 'stages']);
+    assert.deepEqual(readdirSync(path.join(result.artifactDir!, 'stages')).sort(), ['fetch', 'library_analysis', 'plan', 'test_generation', 'traceability']);
     assert.deepEqual(s.requests.map((r) => r.toolProfile), ['ado-read', 'none', 'none']);
     assert.match(s.requests[1].prompt, /Scenario: Show widget as text/, 'generation receives the original AC text');
     assert.match(s.requests[2].prompt, /<<<SM1_TEST_DESIGN_BEGIN>>>/, 'review receives the design');
     assert.notEqual(s.requests[1].prompt, s.requests[2].prompt);
-    const manifest = readJson(result.artifactDir!, 'manifest.json');
-    assert.equal(manifest.command, 'generate');
-    assert.equal(manifest.status, 'complete');
-    assert.equal(manifest.freshness.reusedCachedDossier, false);
-    assert.equal(manifest.adoWrites.attempted, 0);
-    assert.equal(manifest.adoPublication.attempted, false);
-    assert.equal(manifest.testExecution.attempted, false);
-    assert.equal(manifest.stages.generate.attempts.length, 1);
-    assert.equal(manifest.stages.review.findings.minor, 1);
-    assert.equal(manifest.cliReportedCostUsdTotal, 0.75);
-    assert.equal(manifest.files.length, 7);
-    const tc = readJson(result.artifactDir!, 'test-cases.json');
-    assert.equal(tc.valid, true);
-    assert.equal(tc.testDesign.testCases.length, 5);
-    assert.equal(readJson(result.artifactDir!, 'review.json').independent, true);
+    assert.match(s.planRequests[0].prompt, /<<<SM1_STORY_DOSSIER_BEGIN>>>/, 'the plan session reads the stored story, not Azure DevOps');
+    const record = readRunRecord(result.artifactDir!);
+    assert.equal(record.status, 'completed');
+    assert.deepEqual(Object.keys(record.stages), ['fetch', 'plan', 'library_analysis', 'traceability', 'test_generation']);
+    assert.ok(Object.values(record.stages).every((st: any) => st.status === 'completed' && st.attempts.length === 1));
+    const generated = stageData(result.artifactDir!, 'test_generation');
+    assert.equal(generated.attempts.length, 1);
+    assert.equal(generated.design.testCases.length, 5);
+    assert.equal(generated.review.findings.filter((f: { severity: string }) => f.severity === 'minor').length, 1);
+    assert.equal(generated.coverageRules, CURRENT_COVERAGE_RULES);
+    assert.ok(Object.keys(generated.requirementMap).length > 0, 'the case-to-requirement map is stored with the cases');
+    assert.equal(result.traceability, 'written');
     assert.match(result.report, /### 1001\/TC-005 · Large widget loads in normal time/);
   });
 
@@ -620,21 +633,24 @@ describe('generateForStory pipeline with an injected runtime', () => {
     const result = await go(s.run);
     assert.equal(result.status, 'complete', result.statusReasons.join('; '));
     assert.match(s.requests[2].prompt, /Repair request[\s\S]*4242 was not retrieved/);
-    assert.equal(readJson(result.artifactDir!, 'manifest.json').stages.generate.attempts.length, 2);
+    assert.equal(stageData(result.artifactDir!, 'test_generation').attempts.length, 2);
   });
 
-  it('fails transparently after the repair budget and keeps the invalid output', async () => {
+  it('fails the test generation stage after the repair budget; completed stages stay', async () => {
     const bad = validDesign();
     cases(bad).push({ ...cases(bad)[0], localCaseId: 'TC-006' });
     const s = scripted(analyzeOk(), outcome(bad), outcome(bad));
     const result = await go(s.run);
     assert.equal(result.status, 'invalid');
+    assert.equal(result.stoppedAt, 'test_generation');
     assert.match(result.statusReasons.join(' '), /after 2 attempt/);
-    const tc = readJson(result.artifactDir!, 'test-cases.json');
-    assert.equal(tc.valid, false);
-    assert.equal(tc.testDesign.testCases.length, 6, 'invalid cases are not silently dropped');
-    assert.equal(readJson(result.artifactDir!, 'review.json').status, 'not-run');
-    assert.match(result.report, /INVALID/);
+    assert.equal(result.design, null, 'an invalid design is never offered');
+    const record = readRunRecord(result.artifactDir!);
+    assert.equal(record.status, 'failed');
+    assert.equal(record.stages.test_generation.status, 'failed');
+    assert.equal(record.stages.plan.status, 'completed');
+    assert.equal(record.stages.test_generation.attempts[0].error.code, 'design-invalid');
+    assert.match(result.report, /Run stopped/);
   });
 
   it('does not retry runtime errors in generation', async () => {
@@ -642,7 +658,8 @@ describe('generateForStory pipeline with an injected runtime', () => {
     const result = await go(s.run);
     assert.equal(result.status, 'failed');
     assert.equal(s.requests.length, 2);
-    assert.match(result.report, /budget-exceeded/);
+    assert.equal(result.failure?.kind, 'budget-exceeded');
+    assert.match(result.report, /Run stopped/);
   });
 
   it('refuses to generate from a stale analysis', async () => {
@@ -651,26 +668,34 @@ describe('generateForStory pipeline with an injected runtime', () => {
     const s = scripted(outcome(stale, { ado: true }));
     const result = await go(s.run);
     assert.equal(result.status, 'invalid');
-    assert.match(result.statusReasons.join(' '), /stale analysis: analysis is for revision 6 but the retrieved story is revision 7/);
+    assert.match(result.statusReasons.join(' '), /The analysis is for revision 6 but the fetched story is revision 7/);
     assert.equal(s.requests.length, 1, 'no generation session was started');
   });
 
-  it('does not generate when the analysis failed', async () => {
+  it('does not plan or generate when the fetch failed', async () => {
     const s = scripted(outcome(null, { ok: false, kind: 'connector-unavailable', ado: true }));
     const result = await go(s.run);
     assert.equal(result.status, 'failed');
+    assert.equal(result.stoppedAt, 'fetch');
     assert.equal(s.requests.length, 1);
-    assert.match(result.report, /Test design not run/);
+    assert.equal(s.planRequests.length, 0);
+    assert.match(result.report, /Run stopped/);
   });
 
-  it('marks the run incomplete when the review reports major findings or fails', async () => {
+  it('marks a complete run incomplete when the review reports major findings; an invalid or failed review stops the run', async () => {
     const major = await go(scripted(analyzeOk(), outcome(validDesign()), outcome(validReview([majorFinding]))).run);
     assert.equal(major.status, 'incomplete');
+    assert.equal(major.runStatus, 'completed', 'open findings keep the cases reviewable');
     assert.match(major.statusReasons.join(' '), /1 major finding/);
     const failed = await go(scripted(analyzeOk(), outcome(validDesign()), outcome(null, { ok: false, kind: 'timeout' })).run);
-    assert.equal(failed.status, 'incomplete');
-    assert.match(failed.statusReasons.join(' '), /independent review failed: timeout/);
-    assert.ok(failed.design, 'validated cases are still returned and shown');
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.runStatus, 'failed');
+    assert.equal(failed.stoppedAt, 'test_generation');
+    assert.equal(failed.design, null, 'cases without a valid independent review are never offered');
+    assert.match(failed.statusReasons.join(' '), /independent review session failed/);
+    const bad = await go(scripted(analyzeOk(), outcome(validDesign()), outcome({ schemaVersion: '1.0', rootId: 1001 })).run);
+    assert.equal(bad.status, 'invalid');
+    assert.equal(bad.runStatus, 'failed');
   });
 
   it('sm1 prints the full analysis report; generate prints a brief one', async () => {
@@ -678,6 +703,6 @@ describe('generateForStory pipeline with an injected runtime', () => {
     assert.match(full.report, /## Connected ticket inventory/);
     const brief = await go(scripted(analyzeOk(), outcome(validDesign()), outcome(validReview())).run);
     assert.doesNotMatch(brief.report, /## Connected ticket inventory/);
-    assert.match(brief.report, /Full analysis: analysis.md/);
+    assert.match(brief.report, /# Analysis: #1001/);
   });
 });

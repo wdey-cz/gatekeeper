@@ -151,6 +151,21 @@ describe('resolveClaudeExecutable', () => {
     assert.equal(resolveClaudeExecutable(undefined, { PATH: dir }, 'win32'), path.join(bin, 'claude.exe'));
   });
 
+  it('falls back to the native installer location in the user profile, after PATH and never before an override', () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'sm1-home-'));
+    const local = path.join(home, '.local', 'bin');
+    mkdirSync(local, { recursive: true });
+    writeFileSync(path.join(local, 'claude.exe'), '');
+    const empty = mkdtempSync(path.join(os.tmpdir(), 'sm1-exe-'));
+    assert.equal(resolveClaudeExecutable(undefined, { PATH: empty, USERPROFILE: home }, 'win32'), path.join(local, 'claude.exe'));
+    const onPath = mkdtempSync(path.join(os.tmpdir(), 'sm1-exe-'));
+    writeFileSync(path.join(onPath, 'claude.exe'), '');
+    assert.equal(resolveClaudeExecutable(undefined, { PATH: onPath, USERPROFILE: home }, 'win32'), path.join(onPath, 'claude.exe'), 'PATH comes first');
+    const override = path.join(onPath, 'claude.exe');
+    assert.equal(resolveClaudeExecutable(override, { PATH: empty, USERPROFILE: home }, 'win32'), override, 'an explicit setting wins');
+    assert.throws(() => resolveClaudeExecutable(undefined, { PATH: empty, USERPROFILE: 'relative\\home' }, 'win32'), ExecutableNotFoundError, 'only an absolute profile path');
+  });
+
   it('refuses a shell shim override and missing executables', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'sm1-exe-'));
     const shim = path.join(dir, 'claude.cmd');

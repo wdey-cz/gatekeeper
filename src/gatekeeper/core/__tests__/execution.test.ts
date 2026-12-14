@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { loadConfig, type Sm1Config } from '../config';
-import { entryHash } from '../execution/derive';
+import { entryHash, suppliedDataSynthetic } from '../execution/derive';
+import { defaultProjectContext } from '../../projects/registry';
 import { automationInventory } from '../execution/knowledge';
 import { ExecutionError, ExecutionPlanService } from '../execution/service';
 import type { ExecutionView } from '../execution/service';
@@ -45,9 +46,10 @@ async function approveInWorkspace(ws: WorkspaceService, id: string): Promise<voi
   await ws.approveCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: w.revision, localCaseId: id, expectedCaseRevision: c.revision, expectedContentHash: c.contentHash });
 }
 
-async function plan(env: Env, out: Json = plannerOutput()): Promise<{ view: ExecutionView; claude: Fn; key: { storyId: number; runId: string; executionId: string } }> {
-  const claude = scripted(outcome(out));
-  const r = await env.svc(claude).generate({ storyId: STORY, runId: RUN_A, environment: 'devtest', actor: ACTOR });
+/** `environment` defaults to Devtest. The synthetic-confirmation mechanism is exercised in QAstage, where the owner declaration for supplied data does not apply. */
+async function plan(env: Env, out: Json = plannerOutput(), environment = 'devtest'): Promise<{ view: ExecutionView; claude: Fn; key: { storyId: number; runId: string; executionId: string } }> {
+  const claude = scripted(outcome({ ...out, environment }));
+  const r = await env.svc(claude).generate({ storyId: STORY, runId: RUN_A, environment, actor: ACTOR });
   const key = { storyId: STORY, runId: RUN_A, executionId: r.executionId };
   return { view: env.svc().read(key), claude, key };
 }
@@ -63,7 +65,7 @@ describe('execution planning', () => {
     const env = await setup();
     const wsBefore = readFileSync(path.join(env.config.artifactRoot, String(STORY), 'workspaces', RUN_A, 'workspace.json'), 'utf8');
     const runDir = path.join(env.config.artifactRoot, String(STORY), RUN_A);
-    const originals = Object.fromEntries(['manifest.json', 'test-cases.json', 'discovery.json'].map((f) => [f, readFileSync(path.join(runDir, f), 'utf8')]));
+    const originals = Object.fromEntries(['run.json', 'stages/test_generation/output.json', 'stages/fetch/output.json'].map((f) => [f, readFileSync(path.join(runDir, f), 'utf8')]));
     const { view, claude, key } = await plan(env);
 
     // Isolated session: no tools, no MCP servers, no browser or ADO tools; nothing executes.
@@ -209,7 +211,7 @@ describe('execution approvals', () => {
 
   it('requires explicit approval of write and cleanup actions with their exact side effects (authorized reviewers only)', async () => {
     const env = await setup();
-    const planned = await plan(env);
+    const planned = await plan(env, plannerOutput(), 'qastage');
     const key = planned.key;
     assert.equal(ev(planned.view, 'TC-002').status, 'Blocked', 'unconfirmed, possibly identifying data blocks the case first');
     const d = structuredClone(planned.view.drafts['TC-002']);
@@ -300,7 +302,7 @@ describe('execution approvals', () => {
 
   it('counts cases by feasibility, writes, approval and blocking', async () => {
     const env = await setup();
-    const { view } = await plan(env);
+    const { view } = await plan(env, plannerOutput(), 'qastage');
     const c = view.evaluation.counts;
     assert.equal(c.total, 5);
     assert.equal(c.automatable, 5);
@@ -367,7 +369,7 @@ describe('execution data protection gate', () => {
 
   it('requires confirmed synthetic data, confirmed by a person, for identifiable test data', async () => {
     const env = await setup();
-    const { view, key } = await plan(env);
+    const { view, key } = await plan(env, plannerOutput(), 'qastage');
     const e = entry(view, 'TC-002');
     assert.equal(e.dataProtection.status, 'Blocked', 'possible identifiability without confirmation blocks the case');
     const draft = structuredClone(view.drafts['TC-002']);
@@ -382,23 +384,29 @@ describe('execution data protection gate', () => {
     assert.equal(ev(v, 'TC-002').status, 'Pending');
   });
 
-  it('keeps blocking plan text with personal data or record identifiers (SM1_ALLOW_TICKET_VALUES unchanged)', async () => {
+  it('keeps blocking plan text with personal data, and keeps identifiers of any length unchanged (owner decision 2026-12-12)', async () => {
     const env = await setup();
     const cases = plannerCases();
     cases[0] = pcase('TC-001', { actions: [act(), readAction({ description: 'Open Search and inspect the results for a <member name>' })] });
+    cases[1] = pcase('TC-002', { actions: [act({ description: 'Open appointment 1234567890 for patient MRN 450123' }), readAction({ description: 'Check work item 77777777 is listed' })] });
     cases[2] = pcase('TC-003', { actions: [act({ description: 'Open the location for record 77777777' }), readAction({ description: 'Ask qa.person@example.org to look at the table' })] });
     const { view } = await plan(env, plannerOutput(cases));
+    assert.equal(env.config.generation.allowTicketValues, false);
     assert.equal(entry(view, 'TC-001').dataProtection.status, 'Cleared', 'Compass Search over synthetic records is allowed');
+    assert.deepEqual(view.plan.issues.filter((i) => i.localCaseId === 'TC-002'), [], 'six-or-more-digit identifiers are not issues');
+    const texts = entry(view, 'TC-002').actions.map((a) => a.description).join(' ');
+    assert.match(texts, /appointment 1234567890 for patient MRN 450123/, 'the plan keeps the identifiers exactly');
+    assert.match(texts, /work item 77777777/);
     const issues = view.plan.issues.filter((i) => i.localCaseId === 'TC-003').map((i) => i.message).join(' ');
-    assert.match(issues, /e-mail address/);
-    assert.match(issues, /record identifier\(s\) 77777777/);
+    assert.match(issues, /e-mail address/, 'personal data is still refused');
+    assert.doesNotMatch(issues, /record identifier/);
     assert.equal(ev(view, 'TC-003').status, 'Blocked');
-    // SM1_ALLOW_TICKET_VALUES keeps its meaning: identifiers are allowed only when it is true; personal data never.
-    const allowed = await setup({ SM1_ALLOW_TICKET_VALUES: 'true' });
-    const p2 = await plan(allowed, plannerOutput(cases));
-    const issues2 = p2.view.plan.issues.filter((i) => i.localCaseId === 'TC-003').map((i) => i.message).join(' ');
-    assert.doesNotMatch(issues2, /record identifier/);
-    assert.match(issues2, /e-mail address/);
+    for (const d of ['SSN 123-45-6789', 'call 555-123-4567', 'password: Hunter2Hunter2']) {
+      const bad = plannerCases();
+      bad[2] = pcase('TC-003', { actions: [act({ description: `Open the record and ${d}` }), readAction()] });
+      const p = await plan(await setup(), plannerOutput(bad));
+      assert.ok(p.view.plan.issues.some((i) => i.localCaseId === 'TC-003' && /sensitive data/.test(i.message)), d);
+    }
   });
 });
 
@@ -547,7 +555,7 @@ describe('reviewer-confirmed test data', () => {
 
   it('confirms one item for every case that lists it in one plan revision, re-derives data protection and approves nothing', async () => {
     const env = await setup();
-    const { view, key } = await plan(env, plannerOutput(sharedItem()));
+    const { view, key } = await plan(env, plannerOutput(sharedItem()), 'qastage');
     for (const id of ['TC-001', 'TC-004']) assert.equal(entry(view, id).dataProtection.status, 'Blocked', id);
 
     // A selected case first: TC-004 only, then approve it.
@@ -586,7 +594,7 @@ describe('reviewer-confirmed test data', () => {
 
   it('only an authorized reviewer confirms test data, in bulk or in an edit; other edits are unchanged', async () => {
     const env = await setup();
-    const { view, key } = await plan(env, plannerOutput(sharedItem()));
+    const { view, key } = await plan(env, plannerOutput(sharedItem()), 'qastage');
     const other = { ...base(view, key), actor: 'someone.else' };
     await assert.rejects(env.svc().confirmData({ ...other, name: 'Review URL', statement: STATEMENT }), unauthorized);
     const draft = structuredClone(view.drafts['TC-004']);
@@ -614,11 +622,61 @@ describe('reviewer-confirmed test data', () => {
 
   it('explains a dataConfirmations array and statements placed at the top level of the entry', async () => {
     const env = await setup();
-    const { view, key } = await plan(env, plannerOutput(sharedItem()));
+    const { view, key } = await plan(env, plannerOutput(sharedItem()), 'qastage');
     const e = entry(view, 'TC-004');
     const asArray = { ...structuredClone(view.drafts['TC-004']), dataConfirmations: [] } as unknown as Json;
     await assert.rejects(env.svc().editEntry({ ...base(view, key), localCaseId: 'TC-004', expectedEntryRevision: e.revision, draft: asArray }), /"dataConfirmations" must be an object that maps each test data name/);
     const topLevel = { ...structuredClone(view.drafts['TC-004']), 'Review URL': STATEMENT } as unknown as Json;
     await assert.rejects(env.svc().editEntry({ ...base(view, key), localCaseId: 'TC-004', expectedEntryRevision: e.revision, draft: topLevel }), /inside "dataConfirmations", not at the top level of the entry \("Review URL"\)/);
+  });
+});
+
+// ------------------------------------------------------------------ owner declaration (2026-12-13): supplied or proposed data in SM1 Devtest is synthetic
+
+describe('Devtest: all supplied or proposed test data is synthetic (owner declaration), QAstage is not covered', () => {
+  const CRED = { name: 'Reviewer password', purpose: 'Sign in as the reviewer', source: 'to-be-provided', identifiability: 'likely', value: null };
+
+  it('records the declaration for SM1 Devtest only', () => {
+    const dp = defaultProjectContext().policy.dataPolicy;
+    assert.deepEqual([...(dp.suppliedDataSyntheticEnvironments ?? [])], ['devtest']);
+    assert.match(dp.suppliedDataConfirmation ?? '', /All data supplied or proposed for testing in the Devtest environment is synthetic/);
+    assert.equal(suppliedDataSynthetic(defaultProjectContext(), 'devtest'), true);
+    for (const other of ['qastage', 'production', 'other']) assert.equal(suppliedDataSynthetic(defaultProjectContext(), other), false, other);
+  });
+
+  it('supplied or proposed data in Devtest needs no per-item confirmation; the same plan in QAstage still does', async () => {
+    const dev = await plan(await setup());
+    const e = entry(dev.view, 'TC-002');
+    assert.equal(e.requiredData[0].source, 'synthetic-unconfirmed', 'nothing was confirmed by anyone');
+    assert.equal(e.requiredData[0].confirmation, null);
+    assert.equal(e.dataProtection.status, 'Cleared');
+    assert.deepEqual(e.dataProtection.requiredControls, []);
+    assert.match(e.dataProtection.reasons.join(' '), /synthetic by the owner declaration/);
+    assert.ok(!ev(dev.view, 'TC-002').blockers.some((b) => /Data protection/.test(b)));
+    const qa = await plan(await setup(), plannerOutput(), 'qastage');
+    assert.equal(entry(qa.view, 'TC-002').dataProtection.status, 'Blocked');
+    assert.match(entry(qa.view, 'TC-002').dataProtection.requiredControls.join(' '), /confirmed synthetic test data/);
+  });
+
+  it('credentials and employee data still block in Devtest', async () => {
+    const cases = plannerCases();
+    cases[0] = pcase('TC-001', { requiredData: [CRED] });
+    cases[1] = pcase('TC-002', { requiredData: [{ ...CRED, name: 'Reviewer e-mail', purpose: "the employee's personal e-mail on the chart", identifiability: 'possible' }] });
+    const { view } = await plan(await setup(), plannerOutput(cases));
+    assert.equal(entry(view, 'TC-001').dataProtection.status, 'Blocked');
+    assert.match(entry(view, 'TC-001').dataProtection.reasons.join(' '), /authentication material/);
+    assert.equal(entry(view, 'TC-002').dataProtection.status, 'Blocked');
+    assert.match(entry(view, 'TC-002').dataProtection.reasons.join(' '), /employee information/);
+  });
+
+  it('unknown actions still need a human assessment and write actions still need their own approval in Devtest', async () => {
+    const { view } = await plan(await setup());
+    assert.equal(ev(view, 'TC-003').status, 'Blocked');
+    assert.ok(entry(view, 'TC-003').actions.some((a) => a.needsAssessment));
+    assert.equal(view.evaluation.counts.unknownWrites, 1);
+    const writes = entry(view, 'TC-002').actions.filter((a) => a.requiresExplicitApproval);
+    assert.ok(writes.length > 0, 'TC-002 has a write action');
+    assert.ok(writes.every((a) => a.approval.status !== 'Approved' && a.deniedByDefault === false));
+    assert.equal(view.evaluation.counts.approved, 0, 'nothing is approved by the declaration');
   });
 });

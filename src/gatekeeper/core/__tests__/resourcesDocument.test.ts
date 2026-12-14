@@ -27,11 +27,13 @@ import { DOCUMENT_PLANNING_RULE, DOCUMENT_RESOURCE_RULES, readRunSnapshot, resou
 import { docx, para, pdf, xlsx, zip } from './fixtures/documents';
 import { validDesign, validReview } from './fixtures/design';
 import { executionDesign, plannerOutput } from './fixtures/execution';
-import { outcome, scripted } from './fixtures/fakeClaude';
-import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { outcome, scripted as scriptedBase } from './fixtures/fakeClaude';
+import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json, adaptScript, runManifest, ROOT_OF, stageData } from './fixtures/publishFakes';
 import { validAnalysis } from './fixtures/synthetic';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
+/** Scripts are written in the order analysis (with Azure DevOps tools), design, review; the pipeline's fetch and plan sessions share the first outcome (see adaptLegacyScript). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 const AUTHOR = 'qa.author';
 const OTHER = 'someone.else';
 const NOW = '2026-12-09T10:00:00.000Z';
@@ -279,9 +281,9 @@ describe('R.8B-B3 local upload preview and save', () => {
     assert.match(p.problems[0].message, /heuristic/);
     await assert.rejects(uploadForSave('setup.txt', secret, 'a'.repeat(64), opts(env)), (x: unknown) => code('data')(x) && !(x as Error).message.includes('Hunter2'));
     const ids = Buffer.from('Open visit 1234567 in the viewer.');
-    assert.equal((await previewUpload('ids.txt', ids, opts(env))).storable, false, 'record identifiers are refused unless ticket values are approved');
-    const allowed = docEnv({ allowTicketValues: true });
-    assert.equal((await previewUpload('ids.txt', ids, opts(allowed))).storable, true);
+    const kept = await previewUpload('ids.txt', ids, opts(env));
+    assert.equal(kept.storable, true, 'numeric identifiers are allowed (owner decision 2026-12-12)');
+    assert.match(kept.text ?? '', /visit 1234567/, 'kept unchanged');
     assert.equal((await previewUpload('jane.doe@example.com.txt', NOTE, opts(env))).storable, false, 'the name is checked too');
   });
 });
@@ -470,19 +472,19 @@ describe('R.8B-B3 document resources in analysis, generation, repair, review and
     assert.equal(block(repair.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'repair sees the same evidence');
     assert.equal(block(review.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'the independent review sees the same evidence');
     assert.ok(block(ana.prompt, 'SUPPLEMENTARY_RESOURCES')!.includes(used.resourceId), 'analysis receives it too');
-    assert.deepEqual(requests.map((q) => q.toolProfile), ['ado-read', 'none', 'none', 'none'], 'no tool changes and no document provider in any session');
+    assert.deepEqual(requests.map((q) => q.toolProfile), ['none', 'none', 'none', 'none'], 'no tool changes and no document provider in any session');
     const dir = r.artifactDir!;
-    const dossier = JSON.parse(readFileSync(path.join(dir, 'discovery.json'), 'utf8'));
+    const dossier = (stageData(dir, 'fetch').dossier as Json);
     assert.ok(!JSON.stringify(dossier).includes('lists widgets by category'), 'never merged into discovery or existing coverage');
-    const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot!;
+    const m = runManifest(ROOT_OF(dir), STORY, path.basename(dir));
+    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot!;
     const frozen = snap.resources.find((x) => x.resourceId === used.resourceId)!;
     assert.equal(frozen.source.kind, 'external-document');
     const revisionFile = JSON.parse(readFileSync(path.join(env.svc.dir(STORY), 'revisions', `${used.resourceId}.r0001.json`), 'utf8'));
     assert.equal(frozen.text, renderDocumentText(revisionFile.content));
     // Replacing the document later never changes the run.
     await env.svc.edit(STORY, { actor: AUTHOR, expectedRevision: rev(env), resourceId: used.resourceId, expectedResourceRevision: 1, title: used.title, stages: used.stages, document: await uploaded(env, 'guide.md', Buffer.from('Replaced synthetic text.')) });
-    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot, snap);
+    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot, snap);
   });
 
   it('planning receives the frozen document context with its rules; documents never become approved actions', async () => {

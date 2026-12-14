@@ -1,4 +1,4 @@
-import type { AppTarget } from './config';
+import type { AppTarget, SignInCredentials } from './config';
 import type { McpHttpClient } from './mcpClient';
 import { classify, firstTextboxRef, foundMatch, IDP_PATTERNS, originOf, parseTabs, safeLocation, type IdpFeature, type Location } from './observe';
 
@@ -7,6 +7,15 @@ import { classify, firstTextboxRef, foundMatch, IDP_PATTERNS, originOf, parseTab
  * reads tab URLs and titles here; nothing is sent to Claude. It may enter the configured SSO email once
  * and never a password; the person completes the rest (password, MFA, device check) in the visible Edge
  * window. It never selects or switches accounts.
+ *
+ * Execution uses automated sign-in only: callers pass `autoSignIn` and `allowManual: false`, and a person is never waited for. Without `autoSignIn`
+ * (the 4A browser check) the manual checkpoint below still applies.
+ *
+ * Automated sign-in (AGENTS.md, "Automated sign-in policy"): only when the caller passes the dedicated test account (`autoSignIn`, which
+ * configuration builds only for a synthetic Devtest environment). Then, and only on a page of an approved identity-provider host, this
+ * checkpoint types the login ID and the password with its own client; nothing is sent to Claude and no value is ever returned, logged or notified.
+ * One attempt per call: a rejected password, MFA, an account picker, an unapproved host or any unexpected page stops it and the case is Blocked
+ * (outcome `sign-in-required`); there is no retry and no manual fallback while it is on. MFA is never answered or bypassed.
  */
 
 export interface AuthObservation {
@@ -20,6 +29,10 @@ export interface AuthObservation {
   locations: Location[];
   features: Record<IdpFeature, boolean>;
   ssoEmailEntered: boolean;
+  /** `off`: not enabled for this call. `not-needed`: enabled, no sign-in was required. `succeeded` / `blocked`: it ran. */
+  autoSignIn: 'off' | 'not-needed' | 'succeeded' | 'blocked';
+  /** A fixed label (mfa, account-picker, unapproved-host, rejected, input-failed, no-field, app-login, timeout), never page text. */
+  autoSignInReason: string | null;
   durationMs: number;
   landingTitle: string | null;
   landingPath: string | null;
@@ -37,7 +50,14 @@ export interface AuthWaitOptions {
   emailState?: { entered: boolean };
   notify: { error: (m: string) => void; info: (title: string, detail: string) => void; action: (m: string) => void };
   signal?: AbortSignal;
+  /** The dedicated test account; absent or null means automated sign-in is off. */
+  autoSignIn?: SignInCredentials | null;
+  /** Identity-provider hosts the credentials may be typed on (the approved environment record), never derived from the page. */
+  identityProviderHosts?: readonly string[];
 }
+
+type Seen = Partial<Record<IdpFeature, string | null>>; // feature seen on this page -> the first textbox reference of the match, if any
+interface AutoState { emailTyped: boolean; passwordTyped: boolean; polls: number; afterPassword: number; stayKeySent: boolean; appLoginPolls: number }
 
 export async function currentTab(c: McpHttpClient): Promise<{ url: string | null; title: string | null; tabs: number }> {
   const r = await c.callTool('browser_tabs', { action: 'list' });
@@ -46,13 +66,21 @@ export async function currentTab(c: McpHttpClient): Promise<{ url: string | null
   return { url: cur?.url ?? null, title: cur?.title ?? null, tabs: tabs.length };
 }
 
+/** Polls an application login page may take to redirect to the identity provider before it is treated as a sign-in this checkpoint cannot perform. */
+const APP_LOGIN_GRACE_POLLS = 3;
+
 /** Waits for the authenticated application, optionally with a visible manual sign-in checkpoint. */
 export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: AuthWaitOptions): Promise<AuthObservation> {
   const t0 = o.now();
   const obs: AuthObservation = {
     app: app.key, outcome: 'error', signInRequired: false, manualStep: false, origins: [], identityProviderOrigins: [], locations: [],
     features: { emailField: false, passwordField: false, accountPicker: false, mfa: false, staySignedIn: false, error: false },
-    ssoEmailEntered: false, durationMs: 0, landingTitle: null, landingPath: null,
+    ssoEmailEntered: false, autoSignIn: o.autoSignIn ? 'not-needed' : 'off', autoSignInReason: null, durationMs: 0, landingTitle: null, landingPath: null,
+  };
+  const auto: AutoState = { emailTyped: false, passwordTyped: false, polls: 0, afterPassword: 0, stayKeySent: false, appLoginPolls: 0 };
+  const block = (reason: string): void => {
+    obs.autoSignIn = 'blocked'; obs.autoSignInReason = reason; obs.manualStep = false; obs.outcome = 'sign-in-required';
+    o.notify.error(`Automated sign-in stopped (${reason}); the case is Blocked. Nothing was retried and no value is shown.`);
   };
   let stable = 0;
   let announced = false;
@@ -67,19 +95,21 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
     const loc = classify(st.url, st.title, app, o.appHosts);
     if (obs.locations[obs.locations.length - 1] !== loc) obs.locations.push(loc);
     if (loc === 'app') {
-      if (++stable >= 2) { obs.outcome = 'authenticated'; obs.landingTitle = st.title; obs.landingPath = safeLocation(st.url); break; }
+      if (++stable >= 2) { obs.outcome = 'authenticated'; if (o.autoSignIn && auto.passwordTyped) obs.autoSignIn = 'succeeded'; obs.landingTitle = st.title; obs.landingPath = safeLocation(st.url); break; }
     } else stable = 0;
     if (loc === 'identity-provider' || loc === 'app-login') {
       obs.signInRequired = true;
       if (loc === 'identity-provider' && origin && !obs.identityProviderOrigins.includes(origin)) obs.identityProviderOrigins.push(origin);
       // Feature detection on sign-in pages only, locally; the matched text is never stored or shown.
+      const seen: Seen = {};
       for (const f of Object.keys(IDP_PATTERNS) as IdpFeature[]) {
         try {
           const r = await c.callTool('browser_find', { regex: IDP_PATTERNS[f], maxResults: 2 });
           if (foundMatch(r.text)) {
             obs.features[f] = true;
+            seen[f] = firstTextboxRef(r.text);
             const alreadyEntered = o.emailState?.entered ?? obs.ssoEmailEntered;
-            if (f === 'emailField' && o.prefillSsoEmail && o.ssoEmail && !alreadyEntered && o.allowManual) {
+            if (f === 'emailField' && !o.autoSignIn && o.prefillSsoEmail && o.ssoEmail && !alreadyEntered && o.allowManual) {
               const ref = firstTextboxRef(r.text);
               if (ref) {
                 const typed = await c.callTool('browser_type', { element: 'sign-in email field', target: ref, text: o.ssoEmail });
@@ -93,13 +123,22 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
           }
         } catch { /* detection is best effort */ }
       }
-      if (!o.allowManual) { obs.outcome = 'sign-in-required'; break; }
-      if (!announced) {
+      if (o.autoSignIn) {
+        // Hands-free: only the trusted checkpoint acts, only on an approved identity-provider host; no manual step is announced and a person is never waited for.
+        if (loc === 'identity-provider') {
+          const reason = await autoStep(c, o, o.autoSignIn, auto, origin, seen, obs);
+          if (reason) { block(reason); break; }
+        } else if (++auto.appLoginPolls > APP_LOGIN_GRACE_POLLS) {
+          // The application's own login page: a redirect to the identity provider is given a few polls; after that nothing here can sign in, so the case is Blocked.
+          block('app-login'); break;
+        }
+      } else if (!o.allowManual) { obs.outcome = 'sign-in-required'; break;
+      } else if (!announced) {
         announced = true;
         obs.manualStep = true;
         o.notify.action(`Complete the ${app.label} sign-in in the browser window (${origin ?? 'sign-in page'}). Use the configured SSO account; do not switch accounts. Waiting up to ${Math.round(o.waitMs / 60_000)} min.`);
       }
-      for (const f of ['accountPicker', 'mfa', 'staySignedIn', 'error'] as IdpFeature[]) {
+      if (!o.autoSignIn) for (const f of ['accountPicker', 'mfa', 'staySignedIn', 'error'] as IdpFeature[]) {
         if (obs.features[f] && !announcedFeatures.has(f)) {
           announcedFeatures.add(f);
           o.notify.info(`Sign-in page shows: ${{ accountPicker: 'account selection', mfa: 'a multi-factor or approval step', staySignedIn: 'a "stay signed in" prompt', error: 'an error message' }[f as 'accountPicker' | 'mfa' | 'staySignedIn' | 'error']}`, 'complete it in the browser');
@@ -107,9 +146,55 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
       }
     }
     if (loc === 'browser-error' && o.now() - t0 > 5000) { obs.outcome = 'unreachable'; break; }
-    if (o.now() - t0 > o.waitMs) { obs.outcome = 'timeout'; break; }
+    if (o.now() - t0 > o.waitMs) { obs.outcome = 'timeout'; if (o.autoSignIn && obs.signInRequired) { obs.autoSignIn = 'blocked'; obs.autoSignInReason = 'timeout'; } break; }
     await o.sleep(2500);
   }
   obs.durationMs = o.now() - t0;
   return obs;
+}
+
+/** Typing needs a reference to the real field; the value goes only into this one MCP call and is never read back, logged or notified. */
+async function typeInto(c: McpHttpClient, element: string, ref: string, text: string): Promise<boolean> {
+  try { return !(await c.callTool('browser_type', { element, target: ref, text, submit: true })).isError; } catch { return false; }
+}
+
+/**
+ * One automated sign-in step on an identity-provider page. Returns a fixed reason label when the attempt must stop (the caller blocks the case),
+ * or null to keep waiting. At most one e-mail entry and one password entry per call; nothing is ever repeated.
+ */
+async function autoStep(c: McpHttpClient, o: AuthWaitOptions, creds: SignInCredentials, st: AutoState, origin: string | null, seen: Seen, obs: AuthObservation): Promise<string | null> {
+  let host = '';
+  try { host = new URL(origin ?? '').hostname.toLowerCase(); } catch { /* no host */ }
+  if (!host || !(o.identityProviderHosts ?? []).some((h) => h.toLowerCase() === host)) return 'unapproved-host';
+  if ('mfa' in seen) return 'mfa';
+  if ('accountPicker' in seen) return 'account-picker';
+  if (st.passwordTyped) {
+    st.afterPassword += 1;
+    if ('error' in seen) return 'rejected';
+    if ('staySignedIn' in seen && !st.stayKeySent) {
+      // The default choice of the "stay signed in" prompt; sent once.
+      st.stayKeySent = true;
+      try { await c.callTool('browser_press_key', { key: 'Enter' }); } catch { /* the wait continues */ }
+      return null;
+    }
+    // The page still asks for the sign-in after the password was sent: it was not accepted. No second attempt.
+    if (st.afterPassword >= 4 && ('passwordField' in seen || 'emailField' in seen)) return 'rejected';
+    return null;
+  }
+  const passwordRef = seen.passwordField;
+  if (typeof passwordRef === 'string') {
+    if (!(await typeInto(c, 'sign-in password field', passwordRef, creds.reveal()))) return 'input-failed';
+    st.passwordTyped = true;
+    return null;
+  }
+  const emailRef = seen.emailField;
+  if (typeof emailRef === 'string' && !st.emailTyped) {
+    if (!(await typeInto(c, 'sign-in account field', emailRef, creds.loginId))) return 'input-failed';
+    st.emailTyped = true;
+    obs.ssoEmailEntered = true;
+    return null;
+  }
+  // Nothing to type yet (the next page is loading). A page with no usable field for too long is not a sign-in this checkpoint understands.
+  st.polls += 1;
+  return st.polls >= 8 ? 'no-field' : null;
 }

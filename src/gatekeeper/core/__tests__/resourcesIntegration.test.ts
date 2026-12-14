@@ -27,12 +27,14 @@ import {
 import { docx, para, pdf, seedWiki, SYNTHETIC_WIKI, xlsx } from './fixtures/documents';
 import { validDesign, validReview } from './fixtures/design';
 import { executionDesign, plannerOutput } from './fixtures/execution';
-import { outcome, scripted } from './fixtures/fakeClaude';
-import { ACTOR, newRepo, PublishFake, RUN_A, sha, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { outcome, scripted as scriptedBase } from './fixtures/fakeClaude';
+import { ACTOR, newRepo, PublishFake, RUN_A, sha, STORY, writeRun, type Json, adaptScript, runManifest, ROOT_OF } from './fixtures/publishFakes';
 import { CASE, seedSuite, SUITE } from './fixtures/suites';
 import { validAnalysis } from './fixtures/synthetic';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
+/** Scripts are written in the order analysis (with Azure DevOps tools), design, review; the pipeline's fetch and plan sessions share the first outcome (see adaptLegacyScript). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 const AUTHOR = 'qa.author';
 const NOW = '2026-12-09T10:00:00.000Z';
 const real = loadConfig(TEST_TARGET_ENV, process.cwd());
@@ -148,7 +150,7 @@ describe('R.8C cross-resource integration qualification', () => {
     assert.equal(env.fake.requests.length, before, 'no provider is contacted during a run');
     assert.equal(s.requests.length, 4, 'analysis, generation, one bounded repair, independent review');
     const [ana, gen, repair, review] = s.requests;
-    assert.deepEqual(s.requests.map((q) => q.toolProfile), ['ado-read', 'none', 'none', 'none'], 'resources never change tools');
+    assert.deepEqual(s.requests.map((q) => q.toolProfile), ['none', 'none', 'none', 'none'], 'resources never change tools');
     const a = block(ana.prompt, 'SUPPLEMENTARY_RESOURCES')!;
     const g = block(gen.prompt, 'SUPPLEMENTARY_RESOURCES')!;
     assert.deepEqual(a.resources.map((x: Json) => x.resourceId), m.analysis, 'analysis: only its applicable resources, in resource-ID order');
@@ -171,8 +173,8 @@ describe('R.8C cross-resource integration qualification', () => {
 
     // The run's frozen snapshot is deterministic and is never replaced by the current collection.
     const runId = path.basename(r.artifactDir!);
-    const manifest = JSON.parse(readFileSync(path.join(r.artifactDir!, 'manifest.json'), 'utf8'));
-    const snap = readRunSnapshot(env.config.artifactRoot, STORY, runId, manifest).snapshot!;
+    const manifest = runManifest(ROOT_OF(r.artifactDir!), STORY, path.basename(r.artifactDir!));
+    const snap = readRunSnapshot(env.config.artifactRoot, STORY, runId).snapshot!;
     assert.deepEqual(snap.resources.map((e) => e.resourceId), [...new Set([...m.analysis, ...m.design])].sort((x, y) => x.localeCompare(y)));
     assert.equal(manifest.supplementaryResources.digest, snap.digest);
     const again = buildRunSnapshot(env.svc, env.config.project, STORY, runId, snap.createdAt, snap.stagesRun)!;
@@ -180,7 +182,7 @@ describe('R.8C cross-resource integration qualification', () => {
     const r1 = readFileSync(path.join(env.svc.dir(STORY), 'revisions', `${m.ids.manual}.r0001.json`), 'utf8');
     await env.svc.edit(STORY, { actor: AUTHOR, expectedRevision: rev(env), resourceId: m.ids.manual, expectedResourceRevision: 1, title: 'Synthetic manual note', stages: ['analysis', ...DESIGN], text: 'Synthetic note, changed after the run began.' });
     await env.svc.retire(STORY, { actor: ACTOR, expectedRevision: rev(env), resourceId: m.ids.pdf, reason: 'Superseded synthetic procedure.' });
-    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, runId, manifest).snapshot, snap, 'a later change never alters the run');
+    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, runId).snapshot, snap, 'a later change never alters the run');
     assert.equal(readFileSync(path.join(env.svc.dir(STORY), 'revisions', `${m.ids.manual}.r0001.json`), 'utf8'), r1, 'an accepted revision is immutable');
     assert.equal(entryOf(env, m.ids.manual).effective, false, 'the changed resource needs a new acceptance');
     assert.notEqual(buildRunSnapshot(env.svc, env.config.project, STORY, '20261209T100000Z-cccccc', snap.createdAt, snap.stagesRun)!.digest, snap.digest, 'a new run would freeze the current collection');
@@ -223,15 +225,8 @@ describe('R.8C cross-resource integration qualification', () => {
   it('execution planning freezes inherited and additional mixed resources, binds approvals to them and never turns them into actions', async () => {
     const env = setup();
     const m = await mixedCollection(env);
-    writeRun(env.config, RUN_A, { design: executionDesign() });
-    const dir = path.join(env.config.artifactRoot, String(STORY), RUN_A);
     const frozen = buildRunSnapshot(env.svc, env.config.project, STORY, RUN_A, '2026-01-01T00:00:00.000Z', ['analysis', 'generation', 'review'])!;
-    const text = `${JSON.stringify(frozen, null, 2)}\n`;
-    writeFileSync(path.join(dir, SNAPSHOT_FILE), text);
-    const manifest: Json = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    manifest.files.push({ name: SNAPSHOT_FILE, sha256: sha(text) });
-    manifest.supplementaryResources = manifestResources(frozen);
-    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
+    writeRun(env.config, RUN_A, { design: executionDesign(), snapshot: frozen as unknown as Json });
     await env.ws.init(STORY, RUN_A, ACTOR);
     for (const id of ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']) {
       let w = env.ws.require(STORY, RUN_A);

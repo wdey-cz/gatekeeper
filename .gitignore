@@ -6,6 +6,10 @@ test-results/
 .env.*
 !.env.example
 *.log
-# SM1 runtime artifacts (requirements content; never commit)
+# Browser (Playwright) artifacts and any older SM1 artifacts (requirements content; never commit)
 artifacts/
 .claude/settings.local.json
+
+# GateKeeper run and story data (requirements content; never commit) and the project knowledge store (local only)
+pipeline_artifacts/
+project_knowledge/

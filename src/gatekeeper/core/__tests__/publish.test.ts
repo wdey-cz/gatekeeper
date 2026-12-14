@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -24,7 +24,7 @@ import { RegistryStore } from '../publish/registry';
 import { designReadiness } from '../publish/readiness';
 import { listRuns, loadRun, readRunView, RunLoadError } from '../publish/runs';
 import { hashOf, StaleRevisionError } from '../publish/store';
-import { WorkspaceError, WorkspaceService } from '../publish/workspace';
+import { caseBlockingFindings, isPublicationOnlyFinding, WorkspaceError, WorkspaceService } from '../publish/workspace';
 import { buildClaudeArgs, buildClaudeEnv, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { validateAnalysis } from '../validation/analysis';
 import { majorFinding, testCase, validDesign, validReview } from './fixtures/design';
@@ -83,35 +83,33 @@ const workItemWrites = (fake: PublishFake): RecordedRequest[] => fake.writes().f
 // ------------------------------------------------------------------ runs and workspace
 
 describe('runs', () => {
-  it('lists runs, loads generation runs and refuses analysis-only or tampered runs', () => {
+  it('lists completed runs, loads them and refuses incomplete, failed or tampered runs', () => {
     const { config } = newRepo();
     const dir = writeRun(config, RUN_A, { status: 'incomplete' });
     writeRun(config, RUN_B, { stage: 'analyze' });
     const runs = listRuns(config.artifactRoot, STORY);
-    assert.deepEqual(runs.map((r) => r.runId), [RUN_A, RUN_B]);
-    assert.equal(loadRun(config.artifactRoot, STORY, RUN_A).status, 'incomplete', 'incomplete runs can still be reviewed');
-    assert.throws(() => loadRun(config.artifactRoot, STORY, RUN_B), /analysis-only/);
-    writeFileSync(path.join(dir, 'test-cases.json'), readFileSync(path.join(dir, 'test-cases.json'), 'utf8').replace('Synthetic case 1', 'Tampered'));
-    assert.throws(() => loadRun(config.artifactRoot, STORY, RUN_A), (e: unknown) => e instanceof RunLoadError && /manifest hashes/.test((e as Error).message));
+    assert.deepEqual(runs.map((r) => r.runId), [RUN_A], 'a run that has not completed every stage is not listed for Review');
+    assert.deepEqual(listRuns(config.artifactRoot, STORY, { includeIncomplete: true }).map((r) => r.runId), [RUN_A, RUN_B]);
+    assert.equal(loadRun(config.artifactRoot, STORY, RUN_A).status, 'incomplete', 'a complete pipeline with open findings can still be reviewed');
+    assert.throws(() => loadRun(config.artifactRoot, STORY, RUN_B), /is not complete/);
+    const out = path.join(dir, 'stages', 'test_generation', 'output.json');
+    writeFileSync(out, readFileSync(out, 'utf8').replace('Synthetic case 1', 'Tampered'));
+    assert.throws(() => loadRun(config.artifactRoot, STORY, RUN_A), (e: unknown) => e instanceof RunLoadError && /refusing to use run/.test((e as Error).message));
   });
 
-  it('reports the CLI cost estimate for analysis-only runs as well as generation runs (R.7B.2)', () => {
+  it('a run whose independent review failed is a failed run: not listed, not loadable', () => {
+    const { config } = newRepo();
+    writeRun(config, RUN_A, { review: null });
+    assert.deepEqual(listRuns(config.artifactRoot, STORY), []);
+    const all = listRuns(config.artifactRoot, STORY, { includeIncomplete: true });
+    assert.equal(all[0].runStatus, 'failed');
+    assert.throws(() => loadRun(config.artifactRoot, STORY, RUN_A), /is not complete/);
+  });
+
+  it('reports no cost estimate for a pipeline run: unreported values are null, never zero', () => {
     const { config } = newRepo();
     writeRun(config, RUN_A);
-    writeRun(config, RUN_B, { stage: 'analyze' });
-    const patch = (runId: string, change: (m: Json) => void): void => {
-      const file = path.join(config.artifactRoot, String(STORY), runId, 'manifest.json');
-      const manifest = JSON.parse(readFileSync(file, 'utf8')) as Json;
-      change(manifest);
-      writeFileSync(file, JSON.stringify(manifest));
-    };
-    patch(RUN_A, (m) => { m.cliReportedCostUsdTotal = 1.5; m.runtime = { cliReportedCostUsd: 9 }; });
-    patch(RUN_B, (m) => { m.runtime = { cliReportedCostUsd: 0.25 }; });
-    const [gen, analysis] = listRuns(config.artifactRoot, STORY);
-    assert.equal(gen.costUsd, 1.5, 'a generation run keeps its multi-session total');
-    assert.equal(analysis.costUsd, 0.25, 'an analysis-only run reports its session estimate');
-    patch(RUN_B, (m) => { m.runtime = { cliReportedCostUsd: null }; });
-    assert.equal(listRuns(config.artifactRoot, STORY)[1].costUsd, null, 'no estimate stays null, never 0');
+    assert.equal(listRuns(config.artifactRoot, STORY)[0].costUsd, null);
   });
 
   it('never selects a newer run automatically', async () => {
@@ -130,12 +128,12 @@ describe('review workspace', () => {
   it('creates a separate working copy and never modifies the original artifacts', async () => {
     const h = harness();
     const dir = writeRun(h.config, RUN_A);
-    const before = readFileSync(path.join(dir, 'test-cases.json'));
+    const before = readFileSync(path.join(dir, 'stages', 'test_generation', 'output.json'));
     const ws = await h.workspaces.init(STORY, RUN_A, ACTOR);
     assert.ok(ws.cases.every((c) => c.state === 'NeedsReview' && c.approval === null));
     const c = ws.cases[0];
     await h.workspaces.editCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws.revision, localCaseId: c.localCaseId, expectedCaseRevision: c.revision, content: { ...c.case, title: 'Edited title for the widget text case' } });
-    assert.deepEqual(readFileSync(path.join(dir, 'test-cases.json')), before);
+    assert.deepEqual(readFileSync(path.join(dir, 'stages', 'test_generation', 'output.json')), before);
     assert.ok(existsSync(path.join(h.config.artifactRoot, String(STORY), 'workspaces', RUN_A, 'workspace.json')));
     const audit = h.workspaces.audit(STORY, RUN_A);
     assert.equal(audit.chainValid, true);
@@ -200,23 +198,38 @@ describe('review workspace', () => {
     await h.workspaces.markReady(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws.revision, localCaseId: 'TC-004', expectedCaseRevision: tc4.revision });
   });
 
-  it('an incomplete review is a global finding that only an authorized reviewer can accept', async () => {
-    const open = harness({ env: { SM1_AUTHORIZED_REVIEWERS: '' } });
-    writeRun(open.config, RUN_A, { review: null, status: 'incomplete' });
-    const ws0 = await open.workspaces.init(STORY, RUN_A, ACTOR);
-    assert.ok(ws0.findings.some((f) => f.findingId === 'WS-NO-REVIEW' && f.global));
-    await assert.rejects(open.workspaces.resolveFinding(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws0.revision, findingId: 'WS-NO-REVIEW', kind: 'accepted', rationale: 'Reviewed every case by hand.' }), /SM1_AUTHORIZED_REVIEWERS/);
-
+  it('a duplicate finding does not block approval, but still blocks the publication plan (publication-only treatment, Review stage R7)', async () => {
     const h = harness();
-    writeRun(h.config, RUN_A, { review: null, status: 'incomplete' });
+    const duplicate = { ...majorFinding, findingId: 'RV-07', kind: 'duplicate', testCaseIds: ['TC-001'], description: 'The comparison with existing cases was not finished.' };
+    writeRun(h.config, RUN_A, { review: validReview([duplicate, majorFinding]) });
     await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await selectTarget(h.adoTargets, RUN_A);
+    // Approval is not blocked by it ...
     await approve(h, RUN_A, ['TC-001']);
-    let plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
-    assert.ok(codes(plan).includes('global-finding'));
+    assert.equal(caseOf(h, RUN_A, 'TC-001').state, 'Approved');
+    assert.equal(h.workspaces.evaluate(h.workspaces.require(STORY, RUN_A)).readiness['TC-001'].ready, true);
+    // ... but the finding is still unresolved data, and still blocking where publication asks.
     const ws = h.workspaces.require(STORY, RUN_A);
-    await h.workspaces.resolveFinding(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws.revision, findingId: 'WS-NO-REVIEW', kind: 'accepted', rationale: 'Reviewed every case by hand.' });
-    plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
-    assert.ok(!codes(plan).includes('global-finding'));
+    assert.deepEqual(caseBlockingFindings(ws, 'TC-001').map((f) => f.findingId), ['RV-07'], 'the shared blocking list is unchanged');
+    assert.equal(isPublicationOnlyFinding(ws.findings.find((f) => f.findingId === 'RV-07')!), true);
+    assert.equal(isPublicationOnlyFinding(ws.findings.find((f) => f.findingId === 'RV-02')!), false, 'only duplicate findings are publication-only');
+    const plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { newSuiteName: 'Story specific suite' }, actor: ACTOR });
+    assert.ok(codes(plan).includes('case-finding'), JSON.stringify(plan.blockers));
+    assert.match(plan.blockers.find((b) => b.code === 'case-finding')!.message, /RV-07/);
+    // A major finding of any other kind still blocks approval.
+    const tc4 = ws.cases.find((c) => c.localCaseId === 'TC-004')!;
+    await assert.rejects(h.workspaces.markReady(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws.revision, localCaseId: 'TC-004', expectedCaseRevision: tc4.revision }), /unresolved major finding RV-02/);
+    // Resolving it through the existing mechanism lets the plan through.
+    await h.workspaces.resolveFinding(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws.revision, findingId: 'RV-07', kind: 'dismissed', rationale: 'Checked against the existing suite by hand.' });
+    const again = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { newSuiteName: 'Story specific suite' }, actor: ACTOR });
+    assert.ok(!codes(again).includes('case-finding'));
+  });
+
+  it('a run whose independent review failed or was invalid has no workspace: strict completion needs the design and the review', async () => {
+    const h = harness();
+    writeRun(h.config, RUN_A, { review: null });
+    await assert.rejects(h.workspaces.init(STORY, RUN_A, ACTOR), (e: unknown) => e instanceof Error && /is not complete/.test(e.message));
+    assert.equal(existsSync(path.join(h.config.artifactRoot, String(STORY), 'workspaces', RUN_A)), false);
   });
 
   it('adds manual cases as Draft and excludes cases with a reason', async () => {
@@ -790,7 +803,7 @@ describe('design readiness presentation (R.7B.4)', () => {
     (design.testCases as Json[])[3].blockers = ['The referenced data is not known to exist.'];
     (design.coverage as Json[]).find((c) => c.targetId === 'REQ-002')!.status = 'blocked';
     writeRun(h.config, RUN_A, { design });
-    const before = readFileSync(path.join(h.config.artifactRoot, String(STORY), RUN_A, 'manifest.json'), 'utf8');
+    const before = readFileSync(path.join(h.config.artifactRoot, String(STORY), RUN_A, 'run.json'), 'utf8');
     const r = readiness(h);
     assert.equal(r.pipeline.status, 'complete');
     assert.equal(r.pipeline.complete, true);
@@ -799,7 +812,7 @@ describe('design readiness presentation (R.7B.4)', () => {
     assert.ok(r.attention.some((a) => /1 blocked case: TC-004/.test(a)));
     assert.match(r.headline, /^Pipeline complete; design not reviewed yet \(no review workspace\), with \d+ items needing attention\. Not ready for publication\.$/);
     assert.equal(r.approval.state, 'no-workspace');
-    assert.equal(readFileSync(path.join(h.config.artifactRoot, String(STORY), RUN_A, 'manifest.json'), 'utf8'), before, 'nothing is written');
+    assert.equal(readFileSync(path.join(h.config.artifactRoot, String(STORY), RUN_A, 'run.json'), 'utf8'), before, 'nothing is written');
   });
 
   it('shows unresolved review findings of a complete run', async () => {
@@ -850,9 +863,9 @@ describe('design readiness presentation (R.7B.4)', () => {
     const h = harness();
     const design = validDesign();
     (design.coverage as Json[]).find((c) => c.targetId === 'REQ-003')!.status = 'partial';
-    writeRun(h.config, RUN_A, { design });
+    writeRun(h.config, RUN_A, { design, coverageRules: 1 });
     const r = readiness(h);
-    assert.equal(r.structure.coverageRules, 1, 'a run without the marker was generated under rules 1');
+    assert.equal(r.structure.coverageRules, 1, 'a run recorded under rules 1 is judged under rules 1');
     assert.equal(r.structure.valid, true);
     assert.deepEqual(r.coverage.concerns.map((c) => c.targetId), ['REQ-003']);
     assert.ok(r.attention.some((a) => /would not satisfy the current coverage rules \(version 2\); the design stays valid under rules version 1/.test(a)));
@@ -1215,5 +1228,73 @@ describe('sm1:publish and sm1:workspace CLI', () => {
     assert.equal(await runWorkspaceCli(['ready', String(STORY), '--run', RUN_A, '--case', 'TC-001', '--expected-case-revision', '1', '--expected-revision', '99'], io().io, deps), 7);
     assert.equal(await runWorkspaceCli(['ready', String(STORY), '--run', RUN_A, '--case', 'TC-001', '--expected-case-revision', '1', '--expected-revision', '1'], io().io, deps), 0);
     assert.equal(await runWorkspaceCli(['bogus', String(STORY), '--run', RUN_A], io().io, deps), 64);
+  });
+});
+
+describe('review/approved.json mirrors the latest decision of every case', () => {
+  const read = (h: H) => JSON.parse(readFileSync(path.join(h.config.artifactRoot, String(STORY), RUN_A, 'review', 'approved.json'), 'utf8')) as { schemaVersion: string; project?: string; workspaceRevision: number; cases: Array<{ localCaseId: string; status: string }> };
+  const statuses = (h: H) => Object.fromEntries(read(h).cases.map((c) => [c.localCaseId, c.status]));
+  const rev = (h: H) => h.workspaces.require(STORY, RUN_A).revision;
+
+  it('lists every case on creation, follows approve, revoke, exclude, restore, edit and manual add, and keeps only the latest state', async () => {
+    const h = harness();
+    writeRun(h.config, RUN_A, { review: validReview([]) });
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    const all = h.workspaces.require(STORY, RUN_A).cases.map((c) => c.localCaseId);
+    assert.deepEqual(read(h).cases.map((c) => c.localCaseId), all, 'every case is included');
+    assert.ok(read(h).cases.every((c) => c.status === 'pending'), 'nothing is approved on creation');
+    assert.equal(read(h).workspaceRevision, rev(h));
+    await approve(h, RUN_A, ['TC-001']);
+    assert.equal(statuses(h)['TC-001'], 'approved');
+    assert.equal(read(h).workspaceRevision, rev(h));
+    await h.workspaces.revokeApproval(STORY, RUN_A, { actor: ACTOR, expectedRevision: rev(h), localCaseId: 'TC-001', reason: 'Changed my mind.' });
+    assert.equal(statuses(h)['TC-001'], 'pending');
+    await h.workspaces.excludeCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: rev(h), localCaseId: 'TC-002', reason: 'Out of scope for this release.' });
+    assert.equal(statuses(h)['TC-002'], 'rejected');
+    await h.workspaces.restoreCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: rev(h), localCaseId: 'TC-002' });
+    assert.equal(statuses(h)['TC-002'], 'pending');
+    // Editing an approved case withdraws its approval, and the mirror follows.
+    await approve(h, RUN_A, ['TC-001']);
+    const ws = h.workspaces.require(STORY, RUN_A);
+    const c = ws.cases.find((x) => x.localCaseId === 'TC-001')!;
+    await h.workspaces.editCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: ws.revision, localCaseId: 'TC-001', expectedCaseRevision: c.revision, content: { ...c.case, title: `${c.case.title} (edited)` } });
+    assert.equal(statuses(h)['TC-001'], 'pending');
+    const added = await h.workspaces.addManualCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: rev(h), content: { ...c.case, title: 'A manual case', steps: [{ action: 'Open the manual widget page', expectedResult: 'The manual widget page is shown.' }] } });
+    assert.equal(statuses(h)[added.case.localCaseId], 'pending', 'a manual case is included');
+    assert.equal(read(h).cases.length, all.length + 1);
+    assert.equal(read(h).schemaVersion, '1.0');
+    assert.ok(!('history' in read(h)), 'only the latest state is stored');
+    // The workspace and its audit chain stay the authority.
+    assert.equal(h.workspaces.audit(STORY, RUN_A).chainValid, true);
+  });
+
+  it('a failed write never fails the decision, and a later sync repairs the file from the workspace', async () => {
+    const h = harness();
+    writeRun(h.config, RUN_A, { review: validReview([]) });
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    const dir = path.join(h.config.artifactRoot, String(STORY), RUN_A, 'review');
+    rmSync(dir, { recursive: true, force: true });
+    writeFileSync(dir, 'in the way'); // the review folder cannot be created
+    await approve(h, RUN_A, ['TC-001']);
+    assert.equal(h.workspaces.require(STORY, RUN_A).cases.find((c) => c.localCaseId === 'TC-001')!.state, 'Approved', 'the decision is saved');
+    rmSync(dir, { force: true });
+    await h.workspaces.syncDecisions(STORY, RUN_A, []);
+    assert.equal(statuses(h)['TC-001'], 'approved');
+    const before = readFileSync(path.join(dir, 'approved.json'), 'utf8');
+    await h.workspaces.syncDecisions(STORY, RUN_A, []);
+    assert.equal(readFileSync(path.join(dir, 'approved.json'), 'utf8'), before, 'an up-to-date file is not rewritten');
+  });
+
+  it('backfills an existing workspace from its approval records, and a run without a workspace is all pending and never overwritten', async () => {
+    const h = harness();
+    writeRun(h.config, RUN_A, { review: validReview([]) });
+    await h.workspaces.syncDecisions(STORY, RUN_A, ['TC-002', 'TC-001']);
+    assert.deepEqual(read(h).cases, [{ localCaseId: 'TC-001', status: 'pending' }, { localCaseId: 'TC-002', status: 'pending' }].map((c) => ({ ...c })));
+    assert.equal(read(h).workspaceRevision, 0);
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await approve(h, RUN_A, ['TC-001']);
+    rmSync(path.join(h.config.artifactRoot, String(STORY), RUN_A, 'review', 'approved.json'));
+    await h.workspaces.syncDecisions(STORY, RUN_A, []);
+    assert.equal(statuses(h)['TC-001'], 'approved', 'derived from the existing approval record');
   });
 });

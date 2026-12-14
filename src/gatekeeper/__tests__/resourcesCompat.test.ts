@@ -17,8 +17,8 @@ import { ResourceService } from '../core/resources/service';
 import { buildRunSnapshot, manifestResources, SNAPSHOT_FILE } from '../core/resources/snapshot';
 import { validDesign, validReview } from '../core/__tests__/fixtures/design';
 import { executionDesign, plannerOutput } from '../core/__tests__/fixtures/execution';
-import { outcome, scripted } from '../core/__tests__/fixtures/fakeClaude';
-import { ACTOR, newRepo, RUN_A, sha, STORY, writeRun } from '../core/__tests__/fixtures/publishFakes';
+import { outcome, scripted as scriptedBase } from '../core/__tests__/fixtures/fakeClaude';
+import { ACTOR, newRepo, RUN_A, sha, STORY, writeRun, adaptScript } from '../core/__tests__/fixtures/publishFakes';
 import { validAnalysis } from '../core/__tests__/fixtures/synthetic';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
 import { CASE, seedSuite, SUITE } from '../core/__tests__/fixtures/suites';
@@ -30,6 +30,8 @@ import { FAKE_PAT } from '../../utils/ado/__tests__/fakeAdo';
 import { previewUpload, uploadForSave } from '../core/resources/externalDocument';
 import { docx, para } from '../core/__tests__/fixtures/documents';
 
+/** Scripts are written in the order analysis (with Azure DevOps tools), design, review; the pipeline's fetch and plan sessions share the first outcome (see adaptLegacyScript). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 type Json = Record<string, any>;
 const real = loadConfig(TEST_TARGET_ENV, process.cwd());
 
@@ -106,23 +108,16 @@ describe('R.8B-B1 doctor --artifacts: supplementary resources', () => {
     const ok = env.inspect();
     assert.deepEqual(statusOf(ok.findings, 'resource-snapshot', 'resource snapshot'), ['PASS']);
     assert.match(of(ok.findings, 'resource-snapshot', 'resource snapshot')[0].explanation, /1 frozen resource for analysis, generation, review/);
-    const snap = path.join(env.config.artifactRoot, String(STORY), runId, SNAPSHOT_FILE);
+    const snap = path.join(env.config.artifactRoot, String(STORY), runId, 'stages', 'fetch', 'output.json');
     writeFileSync(snap, readFileSync(snap, 'utf8').replace('Synthetic design note.', 'Other text.'));
     const bad = env.inspect();
-    assert.ok(bad.findings.some((f) => f.artifactType === 'resource-snapshot' && f.status === 'FAIL' && f.check === 'manifest hash'), 'a changed snapshot fails its manifest hash');
+    assert.ok(bad.findings.some((f) => f.runId === runId && f.status === 'FAIL'), 'a changed snapshot (part of the fetch stage output) fails its stage hash');
 
     // Plan resource context: a fixture run with a frozen snapshot and one plan.
     const p = setup();
     await effective(p, 'Synthetic note', 'Synthetic design note.');
-    writeRun(p.config, RUN_A, { design: executionDesign() });
-    const dir = path.join(p.config.artifactRoot, String(STORY), RUN_A);
     const frozen = buildRunSnapshot(p.svc, p.config.project, STORY, RUN_A, '2026-01-01T00:00:00.000Z', ['analysis', 'generation', 'review'])!;
-    const text = `${JSON.stringify(frozen, null, 2)}\n`;
-    writeFileSync(path.join(dir, SNAPSHOT_FILE), text);
-    const m: Json = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    m.files.push({ name: SNAPSHOT_FILE, sha256: sha(text) });
-    m.supplementaryResources = manifestResources(frozen);
-    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(m));
+    writeRun(p.config, RUN_A, { design: executionDesign(), snapshot: frozen as unknown as Json });
     await p.ws.init(STORY, RUN_A, ACTOR);
     for (const id of ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']) {
       let w = p.ws.require(STORY, RUN_A);

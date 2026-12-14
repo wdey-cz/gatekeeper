@@ -10,7 +10,7 @@ import { runClaude, type ClaudeRunOutcome, type RuntimeFailure } from './runtime
 import { resolveClaudeExecutable } from './runtime/executable';
 import { analysisJsonSchema } from './schemas/analysis';
 import { ResourceService } from './resources/service';
-import { buildRunSnapshot, manifestResources, RESOURCE_SYSTEM_LINE, resourcePromptBlock, SNAPSHOT_FILE, stageEntries } from './resources/snapshot';
+import { buildLibrarySnapshot, buildRunSnapshot, evidenceEntries, type LibraryResolution, manifestResources, RESOURCE_SYSTEM_LINE, resourcePromptBlock, SNAPSHOT_FILE } from './resources/snapshot';
 import type { ManifestResources, ResourceSnapshot, ResourceStage, SnapshotEntry } from './resources/schema';
 import type { Dossier } from './schemas/dossier';
 import { validateAnalysis, type AnalysisValidation, type ValidationIssue } from './validation/analysis';
@@ -42,6 +42,16 @@ export interface AnalyzeDeps {
    * behavior for a given plan stays exercised by tests.
    */
   plan?: { planId: number; planName: string };
+  /**
+   * GateKeeper V2 (Stage 3): library and run-only resources already resolved by the Workspace for this run. When present the
+   * run freezes exactly these (never the per-story collection, so the two sources do not mix). Absent: unchanged behaviour.
+   */
+  libraryResources?: LibraryResolution;
+  /**
+   * Called when the run enters a step that is not a Claude session and so has no session descriptor (today only the
+   * deterministic requirement-to-case mapping at the end of generation). Display only: it never changes what the run does.
+   */
+  onStage?: (label: string) => void;
 }
 
 export interface AnalyzeStage {
@@ -160,7 +170,8 @@ export function writeAnalyzeArtifacts(artifacts: ArtifactRun, stage: AnalyzeStag
  * R.8B-B1: resolves and freezes the story's accepted, selected resources for the stages a run executes,
  * once, at its start. Null when none apply (the run is then exactly as before).
  */
-export function freezeRunResources(config: GatekeeperConfig, storyId: number, runId: string, startedAt: Date, stages: readonly ResourceStage[]): ResourceSnapshot | null {
+export function freezeRunResources(config: GatekeeperConfig, storyId: number, runId: string, startedAt: Date, stages: readonly ResourceStage[], library?: LibraryResolution): ResourceSnapshot | null {
+  if (library) return buildLibrarySnapshot(config.project, storyId, runId, startedAt.toISOString(), stages, library);
   return buildRunSnapshot(new ResourceService(config), config.project, storyId, runId, startedAt.toISOString(), stages);
 }
 
@@ -174,8 +185,8 @@ export async function analyzeStory(input: StoryInput, config: GatekeeperConfig, 
   const startedAt = now();
   const runId = newRunId(startedAt);
   const executable = deps.executable ?? resolveClaudeExecutable(config.claudePath);
-  const snapshot = freezeRunResources(config, input.storyId, runId, startedAt, ['analysis']);
-  const stage = await runAnalyzeStage(input, config, deps, runId, startedAt, executable, stageEntries(snapshot, 'analysis'));
+  const snapshot = freezeRunResources(config, input.storyId, runId, startedAt, ['analysis'], deps.libraryResources);
+  const stage = await runAnalyzeStage(input, config, deps, runId, startedAt, executable, evidenceEntries(snapshot, 'analysis'));
   const { status, outcome, dossier, validation, summary } = stage;
 
   let artifactDir: string | null = null;

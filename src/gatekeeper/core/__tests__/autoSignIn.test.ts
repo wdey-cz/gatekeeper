@@ -1,0 +1,346 @@
+// Automated sign-in (AGENTS.md, "Automated sign-in policy"). Fake MCP client and fake sign-in pages only: no browser,
+// no Claude, no identity provider. The password below is synthetic.
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { inspect } from 'node:util';
+import { describe, it } from 'node:test';
+import { waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
+import { BrowserConfigError, loadEnvironmentBrowserConfig, requireAutoSignIn, SignInCredentials, type AppTarget } from '../browser/config';
+import type { McpCallResult, McpHttpClient } from '../browser/mcpClient';
+import { disablePasswordSaving, playwrightMcpArgs } from '../browser/mcpServer';
+import { AuthCheck } from '../execution/results';
+import { IDP_PATTERNS, type IdpFeature } from '../browser/observe';
+import { buildChildEnv } from '../runtime/childEnv';
+import { buildClaudeEnv } from '../runtime/claude';
+import { TEST_ENVIRONMENTS } from './fixtures/environments';
+
+const PASSWORD = 'Zq7!synthetic-pass-9';
+const LOGIN = 'qa.automation@example.org';
+const APP_URL = 'https://devtest.example.com/orion/queue';
+const IDP_URL = 'https://login.idp.example/authorize?client_id=1&state=secret-state';
+const APP: AppTarget = { key: 'orion', label: 'Orion', url: APP_URL, origin: 'https://devtest.example.com', host: 'devtest.example.com', pathPrefix: '/orion' };
+
+type Page = { url: string; title: string; features: Partial<Record<IdpFeature, string | true>> };
+const EMAIL_PAGE: Page = { url: IDP_URL, title: 'Sign in', features: { emailField: 'e10' } };
+const PASSWORD_PAGE: Page = { url: IDP_URL, title: 'Sign in', features: { passwordField: 'e11' } };
+const APP_PAGE: Page = { url: APP_URL, title: 'Orion', features: {} };
+
+/** A scripted fake browser: the pages it shows, in order; a typed value or key advances to the next page. */
+class FakeBrowser {
+  calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  index = 0;
+  constructor(private pages: Page[], private advanceOn: Array<'type' | 'key' | 'poll'>) {}
+  get page(): Page { return this.pages[Math.min(this.index, this.pages.length - 1)]; }
+  private advance(kind: 'type' | 'key' | 'poll'): void { if (this.advanceOn[this.index] === kind && this.index < this.pages.length - 1) this.index += 1; }
+  async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
+    this.calls.push({ name, args });
+    const ok = (text: string, isError = false): McpCallResult => ({ isError, content: [{ type: 'text', text }], text });
+    if (name === 'browser_tabs') { const t = `### Result\n- 0: (current) [${this.page.title}](${this.page.url})`; this.advance('poll'); return ok(t); }
+    if (name === 'browser_find') {
+      const f = (Object.keys(IDP_PATTERNS) as IdpFeature[]).find((k) => IDP_PATTERNS[k] === args.regex);
+      const v = f ? this.page.features[f] : undefined;
+      if (v === undefined) return ok('No matches');
+      return ok(typeof v === 'string' ? `Found 1 match\n- textbox "Field" [ref=${v}]` : 'Found 1 match\n- text "x"');
+    }
+    if (name === 'browser_type') { this.advance('type'); return ok('typed'); }
+    if (name === 'browser_press_key') { this.advance('key'); return ok('pressed'); }
+    return ok('');
+  }
+  typed(): Array<Record<string, unknown>> { return this.calls.filter((c) => c.name === 'browser_type').map((c) => c.args); }
+}
+
+function options(over: Partial<AuthWaitOptions> = {}): { o: AuthWaitOptions; messages: string[] } {
+  const messages: string[] = [];
+  let clock = 0;
+  const o: AuthWaitOptions = {
+    appHosts: ['devtest.example.com'], allowManual: true, waitMs: 60_000, ssoEmail: LOGIN, prefillSsoEmail: true,
+    now: () => clock, sleep: async (ms) => { clock += ms; },
+    notify: { error: (m) => messages.push(m), info: (t, d) => messages.push(`${t} ${d}`), action: (m) => messages.push(m) },
+    autoSignIn: new SignInCredentials(LOGIN, PASSWORD), identityProviderHosts: ['login.idp.example'], ...over,
+  };
+  return { o, messages };
+}
+const run = (b: FakeBrowser, o: AuthWaitOptions): Promise<AuthObservation> => waitForApplication(b as unknown as McpHttpClient, APP, o);
+const everything = (b: FakeBrowser, obs: AuthObservation, messages: string[]): string => JSON.stringify({ calls: b.calls.filter((c) => c.name !== 'browser_type'), obs, messages });
+
+describe('automated sign-in: the checkpoint', () => {
+  it('types the login ID, then the password, once each, and reports success', async () => {
+    const b = new FakeBrowser([EMAIL_PAGE, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['type', 'type', 'poll', 'poll']);
+    const { o, messages } = options();
+    const obs = await run(b, o);
+    assert.equal(obs.outcome, 'authenticated');
+    assert.equal(obs.autoSignIn, 'succeeded');
+    assert.equal(obs.manualStep, false);
+    assert.deepEqual(b.typed().map((a) => a.text), [LOGIN, PASSWORD]);
+    assert.ok(b.typed().every((a) => a.submit === true));
+    assert.ok(!messages.some((m) => /Complete the .* sign-in in the browser/.test(m)), 'no manual step is announced');
+  });
+
+  it('the password appears only in its single browser_type call: never in notifications, the observation or other calls', async () => {
+    const b = new FakeBrowser([EMAIL_PAGE, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['type', 'type', 'poll', 'poll']);
+    const { o, messages } = options();
+    const obs = await run(b, o);
+    assert.equal(b.calls.filter((c) => JSON.stringify(c.args).includes(PASSWORD)).length, 1);
+    assert.ok(!everything(b, obs, messages).includes(PASSWORD));
+  });
+
+  it('a password-only page needs one entry and no e-mail typing', async () => {
+    const b = new FakeBrowser([PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['type', 'poll', 'poll']);
+    const obs = await run(b, options().o);
+    assert.equal(obs.autoSignIn, 'succeeded');
+    assert.deepEqual(b.typed().map((a) => a.text), [PASSWORD]);
+  });
+
+  it('a "stay signed in" prompt gets one Enter key and sign-in continues', async () => {
+    const stay: Page = { url: IDP_URL, title: 'Sign in', features: { staySignedIn: true } };
+    const b = new FakeBrowser([PASSWORD_PAGE, stay, APP_PAGE, APP_PAGE], ['type', 'key', 'poll', 'poll']);
+    const obs = await run(b, options().o);
+    assert.equal(obs.autoSignIn, 'succeeded');
+    assert.equal(b.calls.filter((c) => c.name === 'browser_press_key').length, 1);
+  });
+
+  for (const [label, page, reason] of [
+    ['MFA', { url: IDP_URL, title: 'Sign in', features: { mfa: true, emailField: 'e10' } }, 'mfa'],
+    ['an account picker', { url: IDP_URL, title: 'Sign in', features: { accountPicker: true } }, 'account-picker'],
+  ] as Array<[string, Page, string]>) {
+    it(`${label} blocks the case: nothing is typed and nothing is retried`, async () => {
+      const b = new FakeBrowser([page], ['poll']);
+      const { o, messages } = options();
+      const obs = await run(b, o);
+      assert.equal(obs.outcome, 'sign-in-required');
+      assert.equal(obs.autoSignIn, 'blocked');
+      assert.equal(obs.autoSignInReason, reason);
+      assert.equal(b.typed().length, 0);
+      assert.ok(messages.some((m) => m.includes(reason)));
+    });
+  }
+
+  it('an identity-provider host that is not on the approved list blocks before anything is typed', async () => {
+    const b = new FakeBrowser([EMAIL_PAGE], ['type']);
+    const obs = await run(b, options({ identityProviderHosts: ['other.idp.example'] }).o);
+    assert.equal(obs.autoSignIn, 'blocked');
+    assert.equal(obs.autoSignInReason, 'unapproved-host');
+    assert.equal(b.typed().length, 0);
+    const none = await run(new FakeBrowser([EMAIL_PAGE], ['type']), options({ identityProviderHosts: [] }).o);
+    assert.equal(none.autoSignInReason, 'unapproved-host');
+  });
+
+  it('a rejected password blocks and is never sent twice', async () => {
+    const rejected: Page = { url: IDP_URL, title: 'Sign in', features: { passwordField: 'e11', error: true } };
+    const b = new FakeBrowser([PASSWORD_PAGE, rejected, rejected], ['type', 'poll', 'poll']);
+    const obs = await run(b, options().o);
+    assert.equal(obs.outcome, 'sign-in-required');
+    assert.equal(obs.autoSignInReason, 'rejected');
+    assert.equal(b.typed().filter((a) => a.text === PASSWORD).length, 1);
+  });
+
+  it('a password page that never moves on is treated as rejected (one attempt only)', async () => {
+    const b = new FakeBrowser([PASSWORD_PAGE], ['poll']);
+    const obs = await run(b, options().o);
+    assert.equal(obs.autoSignInReason, 'rejected');
+    assert.equal(b.typed().filter((a) => a.text === PASSWORD).length, 1);
+  });
+
+  it('a sign-in page without a usable field blocks as no-field', async () => {
+    const b = new FakeBrowser([{ url: IDP_URL, title: 'Sign in', features: {} }], ['poll']);
+    const obs = await run(b, options().o);
+    assert.equal(obs.autoSignInReason, 'no-field');
+    assert.equal(b.typed().length, 0);
+  });
+
+  it('a failed typing call blocks as input-failed', async () => {
+    const b = new FakeBrowser([PASSWORD_PAGE], ['type']);
+    const real = b.callTool.bind(b);
+    b.callTool = async (name, args) => (name === 'browser_type' ? { isError: true, content: [], text: 'x' } : real(name, args));
+    const obs = await run(b, options().o);
+    assert.equal(obs.autoSignInReason, 'input-failed');
+  });
+
+  it('a timeout while signing in is Blocked, not a manual wait', async () => {
+    const b = new FakeBrowser([{ url: IDP_URL, title: 'Sign in', features: { staySignedIn: true } }], ['poll']);
+    const { o } = options({ waitMs: 5_000 });
+    const obs = await run(b, o);
+    assert.equal(obs.autoSignIn, 'blocked');
+    assert.ok(['timeout', 'rejected', 'no-field'].includes(obs.autoSignInReason ?? ''));
+  });
+
+  it('is off without credentials: the manual checkpoint is announced and nothing but the SSO e-mail is typed', async () => {
+    const b = new FakeBrowser([EMAIL_PAGE, APP_PAGE, APP_PAGE], ['poll', 'poll', 'poll']);
+    const { o, messages } = options({ autoSignIn: null });
+    const obs = await run(b, o);
+    assert.equal(obs.autoSignIn, 'off');
+    assert.equal(obs.manualStep, true);
+    assert.ok(messages.some((m) => /Complete the Orion sign-in/.test(m)));
+    assert.ok(b.typed().every((a) => a.text === LOGIN));
+    assert.ok(!JSON.stringify(b.calls).includes(PASSWORD));
+  });
+
+  it('reports not-needed when the session is already signed in', async () => {
+    const b = new FakeBrowser([APP_PAGE, APP_PAGE], ['poll', 'poll']);
+    const obs = await run(b, options().o);
+    assert.equal(obs.autoSignIn, 'not-needed');
+    assert.equal(obs.outcome, 'authenticated');
+    assert.equal(b.typed().length, 0);
+  });
+});
+
+describe('automated sign-in: configuration', () => {
+  const base = { DEVTEST_ORION: 'https://devtest.example.com/orion/queue', DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main', SSO_EMAIL: LOGIN };
+  const load = (extra: Record<string, string>) => loadEnvironmentBrowserConfig('devtest', { ...base, ...extra }, process.cwd(), TEST_ENVIRONMENTS);
+
+  it('needs the explicit switch, the login ID and the password', () => {
+    assert.equal(load({ SSO_PASSWORD: PASSWORD }).autoSignIn, null);
+    assert.equal(load({ SSO_AUTO_SIGNIN: 'true' }).autoSignIn, null);
+    assert.equal(load({ SSO_AUTO_SIGNIN: 'false', SSO_PASSWORD: PASSWORD }).autoSignIn, null);
+    assert.equal(loadEnvironmentBrowserConfig('devtest', { ...base, SSO_EMAIL: '', SSO_AUTO_SIGNIN: 'true', SSO_PASSWORD: PASSWORD }, process.cwd(), TEST_ENVIRONMENTS).autoSignIn, null);
+    const on = load({ SSO_AUTO_SIGNIN: 'true', SSO_PASSWORD: PASSWORD }).autoSignIn;
+    assert.ok(on instanceof SignInCredentials);
+    assert.equal(on.loginId, LOGIN);
+  });
+
+  it('QAstage never enables it (only the synthetic-declared environment may)', () => {
+    const q = loadEnvironmentBrowserConfig('qastage', { QASTAGE_ORION: 'https://qastage.example.com/orion/queue', QASTAGE_COMPASS: 'https://qastage.example.com/compass/ui/main', SSO_EMAIL: LOGIN, SSO_AUTO_SIGNIN: 'true', SSO_PASSWORD: PASSWORD }, process.cwd(), TEST_ENVIRONMENTS);
+    assert.equal(q.autoSignIn, null);
+  });
+
+  it('refuses an unusable password without echoing it', () => {
+    for (const bad of ['a'.repeat(300), 'line\nbreak-pass']) {
+      assert.throws(() => load({ SSO_AUTO_SIGNIN: 'true', SSO_PASSWORD: bad }), (e: unknown) => e instanceof BrowserConfigError && !e.message.includes(bad));
+    }
+  });
+
+  it('the credential object never reveals the password through JSON, string, inspect or the whole configuration', () => {
+    const cfg = load({ SSO_AUTO_SIGNIN: 'true', SSO_PASSWORD: PASSWORD });
+    const c = cfg.autoSignIn as SignInCredentials;
+    for (const text of [JSON.stringify(c), String(c), `${c}`, inspect(c, { showHidden: true, depth: 5 }), JSON.stringify(cfg), inspect(cfg, { showHidden: true, depth: 8 })]) assert.ok(!text.includes(PASSWORD));
+    assert.equal(c.reveal(), PASSWORD);
+    assert.ok(Object.isFrozen(c));
+  });
+});
+
+describe('automated sign-in: child environments', () => {
+  it('SSO_PASSWORD, SSO_EMAIL and the switch are never forwarded to a Claude or Playwright child', () => {
+    const inherited = { PATH: 'p', SSO_PASSWORD: PASSWORD, SSO_EMAIL: LOGIN, SSO_AUTO_SIGNIN: 'true', GATEKEEPER_SSO_PASSWORD: PASSWORD };
+    for (const profile of ['none', 'diagnostics', 'playwright-mcp'] as const) {
+      const env = buildChildEnv(profile, inherited);
+      assert.ok(!JSON.stringify(env).includes(PASSWORD), profile);
+      assert.equal(env.SSO_PASSWORD, undefined);
+      assert.equal(env.SSO_AUTO_SIGNIN, undefined);
+    }
+    const claude = buildClaudeEnv({ toolProfile: 'none', baseEnv: inherited, maxMcpOutputTokens: 1000 });
+    assert.ok(!JSON.stringify(claude).includes(PASSWORD));
+  });
+});
+
+describe('automated sign-in: Edge must not save the password', () => {
+  const fresh = (): string => mkdtempSync(path.join(os.tmpdir(), 'gk-prefs-'));
+  const prefsOf = (dir: string): Record<string, any> => JSON.parse(readFileSync(path.join(dir, 'Default', 'Preferences'), 'utf8'));
+
+  it('creates the preferences of a new profile with only the two password settings', () => {
+    const dir = fresh();
+    assert.equal(disablePasswordSaving(dir), 'set');
+    assert.deepEqual(prefsOf(dir), { credentials_enable_service: false, profile: { password_manager_enabled: false } });
+    assert.equal(disablePasswordSaving(dir), 'already-set');
+  });
+
+  it('changes nothing else in an existing profile and leaves the rest of the profile alone', () => {
+    const dir = fresh();
+    mkdirSync(path.join(dir, 'Default'));
+    const original = { profile: { name: 'Person 1', exit_type: 'Normal' }, browser: { has_seen_welcome_page: true }, credentials_enable_service: true, intl: { accept_languages: 'en-US' } };
+    writeFileSync(path.join(dir, 'Default', 'Preferences'), '\uFEFF' + JSON.stringify(original));
+    writeFileSync(path.join(dir, 'Default', 'Cookies'), 'session-bytes');
+    assert.equal(disablePasswordSaving(dir), 'set');
+    assert.deepEqual(prefsOf(dir), { ...original, credentials_enable_service: false, profile: { ...original.profile, password_manager_enabled: false } });
+    assert.equal(readFileSync(path.join(dir, 'Default', 'Cookies'), 'utf8'), 'session-bytes');
+    assert.deepEqual(readdirSync(path.join(dir, 'Default')).sort(), ['Cookies', 'Preferences']);
+  });
+
+  it('never overwrites a preferences file it cannot read', () => {
+    for (const content of ['{ not json', '[]', '{"profile":"text"}']) {
+      const dir = fresh();
+      mkdirSync(path.join(dir, 'Default'));
+      writeFileSync(path.join(dir, 'Default', 'Preferences'), content);
+      assert.equal(disablePasswordSaving(dir), 'unreadable');
+      assert.equal(readFileSync(path.join(dir, 'Default', 'Preferences'), 'utf8'), content);
+    }
+  });
+});
+
+describe('automated sign-in: credentials stay out of logs, artifacts, audit and API responses', () => {
+  const srcRoot = path.resolve(__dirname, '..');
+  const sources = (dir: string): string[] => readdirSync(dir).flatMap((n) => {
+    const f = path.join(dir, n);
+    return statSync(f).isDirectory() ? (n === '__tests__' ? [] : sources(f)) : f.endsWith('.ts') ? [f] : [];
+  });
+
+  it('reveal() is called only by the sign-in checkpoint and the engine (scrub literal)', () => {
+    const users = sources(srcRoot).filter((f) => /\.reveal\(\)/.test(readFileSync(f, 'utf8'))).map((f) => path.relative(srcRoot, f).split(path.sep).join('/')).sort();
+    assert.deepEqual(users, ['browser/auth.ts', 'execute/executionStoryRun.ts', 'execute/service.ts', 'execution/engine.ts']);
+  });
+
+  it('the stored authentication record has room only for an enum and a short fixed label', () => {
+    const base = { app: 'orion', outcome: 'authenticated', signInRequired: true, manualStep: false, ssoEmailEntered: true, durationMs: 1, note: 'n' };
+    assert.ok(AuthCheck.safeParse({ ...base, autoSignIn: 'succeeded', autoSignInReason: null }).success);
+    assert.ok(!AuthCheck.safeParse({ ...base, autoSignIn: PASSWORD }).success);
+    assert.ok(!AuthCheck.safeParse({ ...base, autoSignIn: 'blocked', autoSignInReason: PASSWORD.repeat(5) }).success);
+    assert.ok(!AuthCheck.safeParse({ ...base, autoSignIn: 'blocked', autoSignInReason: 'mfa', password: PASSWORD }).success, 'strict: no extra field');
+  });
+
+  it('the Playwright MCP server is started without session logging, tracing or recording, and without DEBUG variables', () => {
+    const args = playwrightMcpArgs({ version: '0.0.86', browser: 'msedge', profileDir: 'p', outputDir: 'o', headless: false, navigationTimeoutMs: 1, actionTimeoutMs: 1 }, 1).join(' ');
+    for (const flag of ['--save-session', '--save-trace', '--save-video', '--init-script', '--secrets']) assert.ok(!args.includes(flag), flag);
+    const env = buildChildEnv('playwright-mcp', { PATH: 'p', DEBUG: 'pw:mcp:server', DEBUG_FILE: 'x.log', PWDEBUG: '1', SSO_PASSWORD: PASSWORD });
+    assert.deepEqual(Object.keys(env), ['PATH']);
+  });
+});
+
+describe('automated sign-in is the only authentication mode for execution', () => {
+  const base = { DEVTEST_ORION: 'https://devtest.example.com/orion/queue', DEVTEST_COMPASS: 'https://devtest.example.com/compass/ui/main' };
+  const load = (extra: Record<string, string>) => loadEnvironmentBrowserConfig('devtest', { ...base, ...extra }, process.cwd(), TEST_ENVIRONMENTS);
+
+  it('requireAutoSignIn returns the credentials when configured and otherwise names every missing setting, never a value', () => {
+    assert.ok(requireAutoSignIn(load({ SSO_EMAIL: LOGIN, SSO_PASSWORD: PASSWORD, SSO_AUTO_SIGNIN: 'true' })) instanceof SignInCredentials);
+    const off = load({});
+    assert.deepEqual(off.autoSignInProblems, ['SSO_AUTO_SIGNIN must be true', 'SSO_EMAIL (the login ID) is not set', 'SSO_PASSWORD is not set']);
+    assert.throws(() => requireAutoSignIn(off), (e: unknown) => e instanceof BrowserConfigError && /SSO_AUTO_SIGNIN must be true; SSO_EMAIL.*; SSO_PASSWORD is not set/.test(e.message) && /no manual sign-in is offered/.test(e.message));
+    const partial = load({ SSO_EMAIL: LOGIN, SSO_PASSWORD: PASSWORD });
+    assert.deepEqual(partial.autoSignInProblems, ['SSO_AUTO_SIGNIN must be true']);
+    assert.throws(() => requireAutoSignIn(partial), (e: unknown) => e instanceof BrowserConfigError && !e.message.includes(PASSWORD) && !e.message.includes(LOGIN));
+    assert.deepEqual(load({ SSO_EMAIL: LOGIN, SSO_PASSWORD: PASSWORD, SSO_AUTO_SIGNIN: 'true' }).autoSignInProblems, []);
+  });
+
+  it('QAstage can never satisfy it', () => {
+    const q = loadEnvironmentBrowserConfig('qastage', { QASTAGE_ORION: 'https://qastage.example.com/orion/queue', QASTAGE_COMPASS: 'https://qastage.example.com/compass/ui/main', SSO_EMAIL: LOGIN, SSO_PASSWORD: PASSWORD, SSO_AUTO_SIGNIN: 'true' }, process.cwd(), TEST_ENVIRONMENTS);
+    assert.ok(q.autoSignInProblems.some((p) => /not declared synthetic/.test(p)));
+    assert.throws(() => requireAutoSignIn(q), BrowserConfigError);
+  });
+
+  it('with allowManual false a sign-in page is never waited on and no manual step is announced', async () => {
+    const b = new FakeBrowser([EMAIL_PAGE], ['poll']);
+    const { o, messages } = options({ autoSignIn: null, allowManual: false });
+    const obs = await run(b, o);
+    assert.equal(obs.outcome, 'sign-in-required');
+    assert.equal(obs.manualStep, false);
+    assert.equal(b.typed().length, 0);
+    assert.ok(!messages.some((m) => /Complete the .* sign-in/.test(m)));
+  });
+
+  it("the application's own login page is given a short redirect grace and then Blocked as app-login, without typing or waiting for a person", async () => {
+    const loginPage: Page = { url: 'https://devtest.example.com/orion/login', title: 'Sign in', features: {} };
+    const b = new FakeBrowser([loginPage], ['poll']);
+    const { o, messages } = options({ allowManual: false });
+    const obs = await run(b, o);
+    assert.equal(obs.autoSignIn, 'blocked');
+    assert.equal(obs.autoSignInReason, 'app-login');
+    assert.equal(obs.outcome, 'sign-in-required');
+    assert.equal(b.typed().length, 0);
+    assert.ok(o.now() < 30_000, 'it did not wait for the sign-in timeout');
+    assert.ok(messages.some((m) => m.includes('app-login')));
+    // a redirect to the identity provider within the grace still signs in
+    const redirect = new FakeBrowser([loginPage, EMAIL_PAGE, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['poll', 'type', 'type', 'poll', 'poll']);
+    const ok = await run(redirect, options({ allowManual: false }).o);
+    assert.equal(ok.autoSignIn, 'succeeded');
+  });
+});

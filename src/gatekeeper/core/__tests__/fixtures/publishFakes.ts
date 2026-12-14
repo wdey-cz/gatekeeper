@@ -2,12 +2,13 @@
 // an in-memory ADO REST fake with work items, and a fake guarded MCP writer. No live ADO, no Claude.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AdoClient } from '../../../../utils/ado/adoClient';
 import { FakeAdo, json, type RecordedRequest } from '../../../../utils/ado/__tests__/fakeAdo';
 import { AdoTargetService } from '../../publish/adoTarget';
+import { readRunView } from '../../publish/runs';
 import type { RegistryStore } from '../../publish/registry';
 import type { WorkspaceService } from '../../publish/workspace';
 import { harvestDossier } from '../../ado/harvest';
@@ -16,6 +17,14 @@ import { buildStepsXml, INVERSE_REL } from '../../publish/adoFormat';
 import type { McpOperation, McpSessionResult, McpWriter } from '../../publish/mcpWriter';
 import { LINK_TOOL, WRITE_TOOL } from '../../publish/plan';
 import { validateAnalysis } from '../../validation/analysis';
+import { buildCoverageMatrix } from '../../generate/coverage';
+import { buildTraceability, buildTraceabilityTargets, readCoverageFile } from '../../output/traceability';
+import { stageAccounting, runAccounting } from '../../pipeline/accounting';
+import { PIPELINE_STAGES, RUN_SCHEMA_VERSION, RunRecordSchema, STAGE_OUTPUT_SCHEMA_VERSION, upstreamOf, type StageId } from '../../pipeline/stages';
+import { writeJsonAtomic } from '../../publish/store';
+import { Review } from '../../schemas/review';
+import { TestDesign } from '../../schemas/testDesign';
+import { CURRENT_COVERAGE_RULES } from '../../validation/testDesign';
 import { validDesign, validReview } from './design';
 import { syntheticToolCalls, validAnalysis } from './synthetic';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './target';
@@ -36,7 +45,16 @@ export function newRepo(env: Record<string, string> = {}): { root: string; confi
   return { root, config };
 }
 
-export function writeRun(config: Sm1Config, runId: string, opts: { design?: Json; review?: Json | null; status?: string; stage?: string; mutateDossier?: (d: Json) => void } = {}): string {
+/**
+ * Writes a synthetic run in the layout of the pipeline run store (run.json, stages/<stage>/output.json), synchronously and by hand,
+ * with every hash and upstream reference the store checks. Options:
+ *   design / review   the stored test design and independent review (default: the standard synthetic ones)
+ *   status            'incomplete' adds a status reason (the run is still completed and reviewable)
+ *   stage 'analyze'   an analysis-only run: only fetch and plan completed, so the run is not complete
+ *   review null       the independent review failed: test_generation failed, so the run is failed and not reviewable
+ *   statusReasons / adoProject / snapshot   explicit values for the run record
+ */
+export function writeRun(config: Sm1Config, runId: string, opts: { design?: Json; review?: Json | null; status?: string; stage?: string; mutateDossier?: (d: Json) => void; statusReasons?: string[]; adoProject?: string | null; snapshot?: Json | null; coverageRules?: 1 | 2 } = {}): string {
   const limits = loadConfig(TEST_TARGET_ENV, process.cwd()).limits;
   const dossier = harvestDossier(syntheticToolCalls(), { rootId: STORY, limits, target: TEST_TARGET, plan: TEST_PLAN, retrievedAt: '2026-01-01T00:00:00.000Z' });
   opts.mutateDossier?.(dossier as unknown as Json);
@@ -44,21 +62,60 @@ export function writeRun(config: Sm1Config, runId: string, opts: { design?: Json
   assert.ok(analysis);
   const dir = path.join(config.artifactRoot, String(STORY), runId);
   mkdirSync(dir, { recursive: true });
-  const files: Record<string, unknown> = {
-    'discovery.json': dossier,
-    'analysis.json': { analysis },
-    'test-cases.json': { valid: true, status: 'valid', rootRevision: 7, testDesign: opts.design ?? validDesign() },
-    'coverage.json': { note: 'synthetic' },
+  const at = '2026-01-01T00:00:00.000Z';
+  const done: StageId[] = opts.stage === 'analyze' ? ['fetch', 'plan'] : opts.review === null ? ['fetch', 'plan', 'library_analysis', 'traceability'] : [...PIPELINE_STAGES];
+  const data: Record<StageId, unknown> = {
+    fetch: { dossier, retrievalNotes: [], resources: { snapshot: opts.snapshot ?? null } },
+    plan: { analysis, warnings: [], round: 0, answers: [], questionsDiscarded: 0 },
+    library_analysis: { questions: [], knowledge: [], excluded: [] },
+    traceability: buildTraceabilityTargets(dossier, analysis, CURRENT_COVERAGE_RULES),
+    test_generation: {},
   };
-  if (opts.review !== null) files['review.json'] = { valid: true, status: 'complete', review: opts.review ?? validReview() };
-  const manifest: Json = { stage: opts.stage ?? 'generate', command: 'generate', status: opts.status ?? 'complete', statusReasons: [], files: [] };
-  for (const [name, body] of Object.entries(files)) {
-    const text = JSON.stringify(body, null, 2);
-    writeFileSync(path.join(dir, name), text);
-    manifest.files.push({ name, sha256: sha(text) });
+  if (done.includes('test_generation')) {
+    const parsedDesign = TestDesign.parse(opts.design ?? validDesign());
+    const parsedReview = Review.parse(opts.review ?? validReview());
+    const coverage = buildCoverageMatrix(dossier, analysis, parsedDesign, parsedReview);
+    const statusReasons = opts.statusReasons ?? (opts.status === 'incomplete' ? ['synthetic open issue'] : []);
+    data.test_generation = {
+      design: parsedDesign, designWarnings: [], attempts: [{ attempt: 1, repair: false, valid: true, errors: 0, warnings: 0 }], review: parsedReview, reviewWarnings: [],
+      coverage: JSON.parse(JSON.stringify(coverage)), requirementMap: buildTraceability({ project: config.project.id, storyId: STORY, runId, recordedAt: at, analysis, design: parsedDesign, review: parsedReview, manifest: { stages: { generate: { coverageRules: CURRENT_COVERAGE_RULES } } }, coverage: readCoverageFile(JSON.parse(JSON.stringify(coverage))), inputs: {} }),
+      coverageRules: opts.coverageRules ?? CURRENT_COVERAGE_RULES, rootRevision: 7, statusReasons, sourcePack: { schemaVersion: '1.0', sha256: sha('pack'), chars: 4, limitations: [] },
+    };
   }
-  manifest.stages = { review: { status: opts.review === null ? 'failed' : 'complete' } };
-  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
+  const stages: Record<string, unknown> = {};
+  const hashes: Record<string, string> = {};
+  for (const stage of PIPELINE_STAGES) {
+    const attempt = { attemptId: 'attempt-001', status: 'succeeded' as 'succeeded' | 'failed' | 'running', reason: 'initial' as const, startedAt: at, endedAt: at, durationMs: 1000, tokens: null, llmCalls: null, input: null, error: null as unknown, logs: null, output: null as string | null };
+    let output: unknown = null;
+    let status = 'pending';
+    let attempts: unknown[] = [];
+    if (done.includes(stage)) {
+      const upstream = Object.fromEntries(upstreamOf(stage).map((u) => [u, hashes[u]]));
+      const envelope = { schemaVersion: STAGE_OUTPUT_SCHEMA_VERSION, kind: 'pipeline-stage-output', stage, runId, storyId: STORY, attemptId: 'attempt-001', producedAt: at, upstream, data: JSON.parse(JSON.stringify(data[stage])) };
+      const digest = writeJsonAtomic(path.join(dir, 'stages', stage, 'output.json'), envelope);
+      hashes[stage] = digest;
+      attempt.output = `stages/${stage}/output.json`;
+      attempts = [attempt];
+      output = { path: `stages/${stage}/output.json`, sha256: digest, attemptId: 'attempt-001', producedAt: at };
+      status = 'completed';
+    } else if (opts.review === null && stage === 'test_generation') {
+      attempt.status = 'failed'; attempt.error = { path: 'stages/test_generation/attempts/attempt-001/error.json', code: 'review-invalid', message: 'The independent review output failed validation.' };
+      writeJsonAtomic(path.join(dir, 'stages', stage, 'attempts', 'attempt-001', 'error.json'), { attemptId: 'attempt-001', stage, at, code: 'review-invalid', message: 'The independent review output failed validation.' });
+      attempts = [attempt];
+      status = 'failed';
+    }
+    stages[stage] = { status, startedAt: attempts.length ? at : null, completedAt: status === 'completed' ? at : null, ...stageAccounting(attempts as never), output, attempts };
+  }
+  const all = PIPELINE_STAGES.map((st) => (stages[st] as { status: string }).status);
+  const runStatus = all.every((x) => x === 'completed') ? 'completed' : all.includes('failed') ? 'failed' : 'running';
+  const total = runAccounting(stages as never);
+  const record = RunRecordSchema.parse({
+    schemaVersion: RUN_SCHEMA_VERSION, kind: 'pipeline-run', runId, gatekeeperProject: config.project.id, adoProject: opts.adoProject ?? null, request: null, storyId: STORY, createdAt: at, updatedAt: at,
+    status: runStatus, currentStage: PIPELINE_STAGES.find((st) => (stages[st] as { status: string }).status !== 'completed') ?? null,
+    timing: { startedAt: at, completedAt: runStatus === 'completed' ? at : null, elapsedMs: runStatus === 'completed' ? 0 : null, executionMs: total.executionMs },
+    tokens: total.tokens, llmCalls: total.llmCalls, stages,
+  });
+  writeJsonAtomic(path.join(dir, 'run.json'), record);
   return dir;
 }
 
@@ -186,4 +243,50 @@ export class FakeWriter implements McpWriter {
     });
     return { sessionDir, ok: true, failure: null, outcomes, unexpectedCalls: [], guardDenials: [] };
   }
+}
+
+// ------------------------------------------------------------------ the Generate pipeline's sessions in tests
+
+/**
+ * Adapts a runtime script written for the first pipeline (session 1 analysis with Azure DevOps tools, then design, then review) to
+ * the five-stage pipeline's sessions: fetch (Azure DevOps tools), plan (tool-less), design, review. The first outcome of the script
+ * serves as the fetch session (its tool calls build the story record) and, without its tool calls, as the plan session (its structured
+ * output is the analysis). Every other session reaches the script unchanged. `planRequests` collects the plan session's requests.
+ */
+export function adaptLegacyScript<R extends { toolCalls: unknown[]; init: unknown; ok: boolean }>(
+  run: (req: any) => Promise<R>,
+): { run: (req: any) => Promise<R>; planRequests: any[]; fetchRequests: any[] } {
+  const planRequests: any[] = [];
+  const fetchRequests: any[] = [];
+  let first: R | null = null;
+  const wrapped = async (req: any): Promise<R> => {
+    const stage = req.session?.stage;
+    if (stage === 'RequirementDiscovery') { fetchRequests.push(req); first = await run(req); return first; }
+    // The plan session is the tool-less requirement analysis (the analysis-only command's session has Azure DevOps tools and passes through).
+    if (stage === 'RequirementAnalysis' && req.toolProfile === 'none') {
+      planRequests.push(req);
+      if (!first) throw new Error('the plan session ran before the fetch session');
+      return { ...first, toolCalls: [], init: { ...(first.init as object), tools: ['StructuredOutput'] } } as R;
+    }
+    return run(req);
+  };
+  return { run: wrapped, planRequests, fetchRequests };
+}
+
+/** The validated data of one stage of a stored run (read straight from the stage output, without verification). */
+export function stageData(runDir: string, stage: string): Json {
+  return JSON.parse(readFileSync(path.join(runDir, 'stages', stage, 'output.json'), 'utf8')).data;
+}
+export const readRunRecord = (runDir: string): Json => JSON.parse(readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+/** The facts a run's "manifest" carries for its readers (derived from run.json and the stage outputs; not a stored file). */
+/** The artifact root of a run directory (<root>/<story>/<run>). */
+export const ROOT_OF = (runDir: string): string => path.dirname(path.dirname(runDir));
+export const runManifest = (artifactRoot: string, storyId: number, runId: string): Json => readRunView(artifactRoot, storyId, runId).manifest as Json;
+/** `adaptLegacyScript` for a scripted fake (`fixtures/fakeClaude`): the same `requests`, plus the plan session's requests. */
+export function adaptScript<S extends { run: (req: any) => Promise<any>; requests: any[] }>(s: S): S & { planRequests: any[]; fetchRequests: any[] } {
+  const a = adaptLegacyScript(s.run);
+  const out = { ...s, run: a.run, planRequests: a.planRequests, fetchRequests: a.fetchRequests } as S & { planRequests: any[]; fetchRequests: any[] };
+  // `requests` keeps its old meaning: the analysis (plan) session, then generation, repairs and review. The fetch session is in `fetchRequests`.
+  Object.defineProperty(out, 'requests', { get: () => [...a.planRequests, ...s.requests.filter((r) => r.session?.stage !== 'RequirementDiscovery')], enumerable: true });
+  return out;
 }

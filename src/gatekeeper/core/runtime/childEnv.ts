@@ -15,7 +15,7 @@
  * playwright-mcp is the local Playwright MCP server and the browser it launches (Milestone R.4: moved
  * here from browser/mcpServer.ts with its own, unchanged allowlist).
  */
-export type ChildEnvProfile = 'ado-read' | 'none' | 'ado-publish' | 'browser' | 'diagnostics' | 'playwright-mcp';
+export type ChildEnvProfile = 'ado-read' | 'none' | 'ado-publish' | 'browser' | 'diagnostics' | 'playwright-mcp' | 'playwright-test';
 
 /**
  * Inherited variables every Claude CLI process needs, chosen by inspecting what the CLI, its hook
@@ -59,6 +59,13 @@ export const PLAYWRIGHT_MCP_VARIABLES: readonly string[] = [
   'PLAYWRIGHT_BROWSERS_PATH', 'NPM_CONFIG_CACHE', 'XDG_RUNTIME_DIR', 'DISPLAY',
 ];
 
+/**
+ * Inherited variables of the Playwright test runner (Execute workflow, Stage E5) and the Edge it launches: the same names as the Playwright MCP
+ * server, listed separately so the two can change independently. It is not a Claude process and has no Claude, proxy or certificate variables.
+ * It never inherits a credential, and it receives test data and application addresses only through `buildPlaywrightTestEnv`.
+ */
+export const PLAYWRIGHT_TEST_VARIABLES: readonly string[] = [...PLAYWRIGHT_MCP_VARIABLES];
+
 /** Variables only the trusted orchestrator sets (never inherited): connector loading and output limits. */
 export const ORCHESTRATOR_VARIABLES: readonly string[] = ['MCP_CONNECTION_NONBLOCKING', 'MAX_MCP_OUTPUT_TOKENS', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS'];
 
@@ -70,6 +77,7 @@ export const PROFILE_HANDOFF_VARIABLES: Readonly<Record<ChildEnvProfile, readonl
   browser: ['SM1_BROWSER_GUARD_POLICY', 'SM1_BROWSER_GUARD_SHA256'],
   diagnostics: [],
   'playwright-mcp': [],
+  'playwright-test': [],
 };
 
 /** Inherited allowlist per profile. All profiles talk to the Claude service and need the same base. */
@@ -80,6 +88,7 @@ export const CHILD_ENV_ALLOWLIST: Readonly<Record<ChildEnvProfile, readonly stri
   browser: BASE_CHILD_VARIABLES,
   diagnostics: BASE_CHILD_VARIABLES,
   'playwright-mcp': PLAYWRIGHT_MCP_VARIABLES,
+  'playwright-test': PLAYWRIGHT_TEST_VARIABLES,
 };
 
 /**
@@ -112,7 +121,7 @@ export function buildChildEnv(profile: ChildEnvProfile, inherited: NodeJS.Proces
     if (allowed.has(upper) && !isForbiddenChildName(upper) && !Object.keys(env).some((x) => x.toUpperCase() === upper)) env[k] = v;
   }
   for (const [k, v] of Object.entries(set)) {
-    if (profile === 'playwright-mcp' || !ORCHESTRATOR_VARIABLES.includes(k.toUpperCase())) throw new ChildEnvError(`Refusing to set ${k} for a Claude session: not an orchestrator variable.`);
+    if (profile === 'playwright-mcp' || profile === 'playwright-test' || !ORCHESTRATOR_VARIABLES.includes(k.toUpperCase())) throw new ChildEnvError(`Refusing to set ${k} for a Claude session: not an orchestrator variable.`);
     env[k] = v;
   }
   const permitted = PROFILE_HANDOFF_VARIABLES[profile];
@@ -121,6 +130,33 @@ export function buildChildEnv(profile: ChildEnvProfile, inherited: NodeJS.Proces
     if (!permitted.includes(k)) throw new ChildEnvError(`Refusing to pass ${k} to a Claude session with the ${profile} profile: it is not this profile's guard handoff variable.`);
     env[k] = v;
   }
+  return env;
+}
+
+/** Test data (`GK_TESTDATA_<NAME>`) and application address (`GK_URL_<APP>`) variable names, and the fixed control names, of a Playwright test run. */
+const TEST_DATA_NAME = /^GK_TESTDATA_[A-Z0-9_]{1,60}$/;
+const TEST_URL_NAME = /^GK_URL_[A-Z0-9_]{1,60}$/;
+export const PLAYWRIGHT_TEST_CONTROL_VARIABLES: readonly string[] = ['GK_PROFILE_DIR', 'GK_ALLOWED_HOSTS', 'GK_BLOCKED_TESTS', 'GK_REPORT_FILE', 'GK_CDP_ENDPOINT'];
+
+/**
+ * The environment of the Playwright test runner: the allowlisted inherited names, then exactly three kinds of variable the trusted run service
+ * sets: test data values, application addresses and the fixed control variables. Test data names may end in a credential word (a login password
+ * is legitimate synthetic test data a person supplied), so for those names, and only for names that match the exact `GK_TESTDATA_` pattern, the
+ * credential-name rule does not apply. Every other name is refused, and a message names the variable, never a value.
+ */
+export function buildPlaywrightTestEnv(inherited: NodeJS.ProcessEnv, set: { data?: Record<string, string>; urls?: Record<string, string>; control?: Record<string, string> }): NodeJS.ProcessEnv {
+  const env = buildChildEnv('playwright-test', inherited);
+  const put = (group: Record<string, string> | undefined, ok: (name: string) => boolean, kind: string): void => {
+    for (const [k, v] of Object.entries(group ?? {})) {
+      if (!ok(k)) throw new ChildEnvError(`Refusing to pass ${k} to the Playwright test runner: it is not a ${kind} variable.`);
+      env[k] = v;
+    }
+  };
+  put(set.data, (n) => TEST_DATA_NAME.test(n), 'test data');
+  put(set.urls, (n) => TEST_URL_NAME.test(n), 'application address');
+  put(set.control, (n) => PLAYWRIGHT_TEST_CONTROL_VARIABLES.includes(n), 'control');
+  // The debugging address of the run's own browser is the only browser handle a test gets: loopback only, never a credential.
+  if (env.GK_CDP_ENDPOINT !== undefined && !/^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(env.GK_CDP_ENDPOINT)) throw new ChildEnvError('Refusing to pass GK_CDP_ENDPOINT to the Playwright test runner: it must be a local loopback address.');
   return env;
 }
 

@@ -1,20 +1,43 @@
 import { existsSync, readdirSync } from 'node:fs';
-import { Analysis } from '../schemas/analysis';
-import { Dossier } from '../schemas/dossier';
-import { Review } from '../schemas/review';
-import { TestDesign } from '../schemas/testDesign';
-import { assertRunId, assertStoryId, fileSha256, readJsonFile, readJsonIfExists, RUN_ID, StoreError, within } from './store';
+import { openRunStore, PipelineStoreError, type PipelineRunStore } from '../pipeline/runStore';
+import { PIPELINE_STAGES, type RunRecord, type StageId } from '../pipeline/stages';
+import { FetchData, LibraryAnalysisData, PlanData, TestGenerationData } from '../pipeline/stageData';
+import type { ResourceSnapshot } from '../resources/schema';
+import { manifestResources } from '../resources/snapshot';
+import type { Analysis } from '../schemas/analysis';
+import type { Dossier } from '../schemas/dossier';
+import type { Review } from '../schemas/review';
+import type { TestDesign } from '../schemas/testDesign';
+import { assertRunId, assertStoryId, RUN_ID, StoreError, within } from './store';
+
+/**
+ * Readers of Generate runs, over the run store (`pipeline_artifacts/<project>/<story>/<run>/run.json` and its stage outputs).
+ *
+ * Only a run whose five stages all completed is a generation run that Review and Publication can use (`loadRun`, `listRuns`).
+ * Runs that failed or wait for answers are listed only on request (`includeIncomplete`) and are never loadable. Every stage output is
+ * read through the store, which checks its hash and that it was built from the current upstream outputs; anything that does not
+ * verify is withheld, never shown and never repaired.
+ *
+ * `manifest` is kept for the consumers that read a few facts from it (project, ADO project, finish time, coverage rules, resources).
+ * It is derived in memory from run.json and the stage outputs; nothing is stored as a manifest.
+ */
 
 export interface RunSummary {
   storyId: number;
   runId: string;
   command: string | null;
+  /** Review-facing status: complete, incomplete (a person must look closely), or the run's own state (failed, needs_input, running, pending). */
   status: string | null;
+  /** The run store's state: pending, running, completed, failed or needs_input. */
+  runStatus: string;
+  /** The stage that is running, failed or waiting for answers (null when the run is complete). */
+  currentStage: string | null;
   statusReasons: string[];
   startedAt: string | null;
   finishedAt: string | null;
-  /** Cost estimate reported by the Claude CLI for all sessions of the run (not a bill). */
+  /** The Claude CLI no longer reports a cost estimate per run in the run store; tokens and calls are in run.json. */
   costUsd: number | null;
+  /** Time the pipeline worked on the run (all attempts, failed ones included). */
   durationMs: number | null;
   rootRevision: number | null;
   hasDesign: boolean;
@@ -35,10 +58,10 @@ export interface LoadedRun {
   dossier: Dossier;
   analysis: Analysis;
   design: TestDesign;
-  /** Validated independent review, or null when the review stage failed or was invalid. */
+  /** The validated independent review (a complete run always has one). */
   review: Review | null;
   reviewStatus: string;
-  /** SHA-256 of each original artifact as recorded in the manifest and as found on disk. */
+  /** SHA-256 of each stage output as recorded in run.json and as found on disk. */
   integrity: Array<{ name: string; recorded: string | null; actual: string; ok: boolean }>;
 }
 
@@ -53,96 +76,127 @@ export function listStories(root: string): number[] {
     .sort((a, b) => a - b);
 }
 
-export function listRuns(root: string, storyId: number): RunSummary[] {
-  assertStoryId(storyId);
-  const storyDir = within(root, String(storyId));
-  if (!existsSync(storyDir)) return [];
-  return readdirSync(storyDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && RUN_ID.test(d.name))
-    .map((d) => summarize(root, storyId, d.name))
-    .sort((a, b) => a.runId.localeCompare(b.runId));
+const loadError = (error: unknown): RunLoadError => new RunLoadError(error instanceof PipelineStoreError ? error.message : `The run cannot be read: ${(error as Error).message}`);
+
+interface StageRead<T> { data: T | null; problem: string | null }
+
+function readStage<T>(store: PipelineRunStore, record: RunRecord, stage: StageId, schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false } }): StageRead<T> {
+  const status = record.stages[stage].status;
+  if (status !== 'completed') return { data: null, problem: null };
+  try {
+    const r = schema.safeParse(store.readStageOutput(record.storyId, record.runId, stage).data);
+    return r.success ? { data: r.data, problem: null } : { data: null, problem: `The ${stage} output does not match its schema.` };
+  } catch (error) { return { data: null, problem: error instanceof PipelineStoreError ? error.message : `The ${stage} output cannot be read.` }; }
 }
 
-function summarize(root: string, storyId: number, runId: string): RunSummary {
-  const dir = within(root, String(storyId), runId);
-  const manifest = readJsonIfExists<Record<string, any>>(within(dir, 'manifest.json')) ?? {};
-  const tc = readJsonIfExists<Record<string, any>>(within(dir, 'test-cases.json'));
-  const review = manifest.stages?.review;
+const reviewStatusOf = (d: TestGenerationData | null): string | null => (d ? 'complete' : null);
+const findingsOf = (d: TestGenerationData | null): RunSummary['findings'] => (d ? {
+  major: d.review.findings.filter((f) => f.severity === 'major').length,
+  minor: d.review.findings.filter((f) => f.severity === 'minor').length,
+  info: d.review.findings.filter((f) => f.severity === 'info').length,
+} : null);
+
+/** The facts consumers read from a run's "manifest", derived from run.json and the stage outputs. Not a stored file. */
+export function derivedManifest(record: RunRecord, fetched: FetchData | null, generated: TestGenerationData | null, statusReasons: string[]): Record<string, unknown> {
+  const snapshot: ResourceSnapshot | null = fetched?.resources.snapshot ?? null;
   return {
-    storyId,
-    runId,
-    command: manifest.command ?? null,
-    status: manifest.status ?? null,
-    statusReasons: Array.isArray(manifest.statusReasons) ? manifest.statusReasons : [],
-    startedAt: manifest.startedAt ?? null,
-    finishedAt: manifest.finishedAt ?? null,
-    // Generation runs record the total across sessions; analysis-only runs record their one session's
-    // estimate in runtime.cliReportedCostUsd (R.7B.2: without this fallback they showed no cost).
-    costUsd: typeof manifest.cliReportedCostUsdTotal === 'number' ? manifest.cliReportedCostUsdTotal
-      : typeof manifest.runtime?.cliReportedCostUsd === 'number' ? manifest.runtime.cliReportedCostUsd : null,
-    durationMs: manifest.startedAt && manifest.finishedAt ? Math.max(0, Date.parse(manifest.finishedAt) - Date.parse(manifest.startedAt)) : null,
-    rootRevision: tc?.rootRevision ?? manifest.freshness?.dossierRootRevision ?? null,
-    hasDesign: tc !== null,
-    designValid: tc?.valid === true,
-    testCases: Array.isArray(tc?.testDesign?.testCases) ? tc!.testDesign.testCases.length : 0,
-    reviewStatus: review?.status ?? null,
-    findings: review?.findings ?? null,
+    schemaVersion: '2.0',
+    gatekeeperProject: record.gatekeeperProject,
+    command: 'generate',
+    stage: 'generate',
+    status: statusOf(record, statusReasons),
+    statusReasons,
+    storyId: record.storyId,
+    runId: record.runId,
+    ...(record.adoProject !== null ? { inputProject: record.adoProject } : {}),
+    startedAt: record.timing.startedAt,
+    finishedAt: record.timing.completedAt,
+    freshness: { dossierRootRevision: fetched?.dossier.rootRevision ?? null },
+    stages: {
+      analyze: { status: record.stages.plan.status === 'completed' ? 'complete' : 'not-run' },
+      generate: generated ? { status: 'complete', coverageRules: generated.coverageRules, sourcePack: generated.sourcePack, attempts: generated.attempts, testCases: generated.design.testCases.length } : { status: 'not-run' },
+      review: generated ? { status: 'complete', findings: findingsOf(generated) } : { status: 'not-run' },
+    },
+    ...(snapshot ? { supplementaryResources: manifestResources(snapshot) } : {}),
+    pipeline: { tokens: record.tokens, llmCalls: record.llmCalls, executionMs: record.timing.executionMs },
+  };
+}
+
+function statusOf(record: RunRecord, reasons: string[]): string {
+  if (record.status === 'completed') return reasons.length ? 'incomplete' : 'complete';
+  return record.status;
+}
+
+function summarize(root: string, storyId: number, runId: string): RunSummary | null {
+  let store: PipelineRunStore;
+  let record: RunRecord;
+  try { ({ store, record } = openRunStore(root, storyId, runId)); } catch { return null; }
+  const generated = readStage(store, record, 'test_generation', TestGenerationData);
+  const fetched = readStage(store, record, 'fetch', FetchData);
+  const reasons = generated.data?.statusReasons ?? [];
+  const problem = generated.problem ?? fetched.problem;
+  const status = problem ? 'invalid' : statusOf(record, reasons);
+  return {
+    storyId, runId, command: 'generate', status, runStatus: record.status, currentStage: record.currentStage,
+    statusReasons: problem ? [problem] : reasons,
+    startedAt: record.timing.startedAt, finishedAt: record.timing.completedAt, costUsd: null,
+    durationMs: record.timing.executionMs,
+    rootRevision: generated.data?.rootRevision ?? fetched.data?.dossier.rootRevision ?? null,
+    hasDesign: generated.data !== null, designValid: generated.data !== null,
+    testCases: generated.data?.design.testCases.length ?? 0,
+    reviewStatus: reviewStatusOf(generated.data), findings: findingsOf(generated.data),
     hasWorkspace: existsSync(within(root, String(storyId), 'workspaces', runId, 'workspace.json')),
   };
 }
 
 /**
- * Loads one generation run for review and publication. Requires a valid test design (Milestone 2
- * runs that ended INCOMPLETE because of review findings are accepted). Original files are only read.
+ * The runs of one story, oldest first. By default only completed runs (the ones Review can use); `includeIncomplete` also lists runs
+ * that failed, wait for answers or are still running, with their real state, for the Generate screen and History.
+ */
+export function listRuns(root: string, storyId: number, options: { includeIncomplete?: boolean } = {}): RunSummary[] {
+  assertStoryId(storyId);
+  const storyDir = within(root, String(storyId));
+  if (!existsSync(storyDir)) return [];
+  return readdirSync(storyDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && RUN_ID.test(d.name) && existsSync(within(storyDir, d.name, 'run.json')))
+    .map((d) => summarize(root, storyId, d.name))
+    .filter((s): s is RunSummary => s !== null && (options.includeIncomplete === true || s.runStatus === 'completed'))
+    .sort((a, b) => a.runId.localeCompare(b.runId));
+}
+
+/**
+ * Loads one completed generation run for review and publication. Every stage output is verified (hash, run, story, stage and the
+ * upstream outputs it was built from); a run that is not complete, or whose outputs do not verify, is refused. Files are only read.
  */
 export function loadRun(root: string, storyId: number, runId: string): LoadedRun {
   assertStoryId(storyId);
   assertRunId(runId);
-  const dir = within(root, String(storyId), runId);
-  if (!existsSync(dir)) throw new RunLoadError(`Run ${runId} does not exist for story ${storyId}.`);
-  const file = (name: string): string => within(dir, name);
-  for (const name of ['manifest.json', 'discovery.json', 'analysis.json', 'test-cases.json']) {
-    if (!existsSync(file(name))) throw new RunLoadError(`Run ${runId} has no ${name}; it is not a generation run (run sm1:generate first).`);
+  let opened: { store: PipelineRunStore; record: RunRecord };
+  try { opened = openRunStore(root, storyId, runId); } catch (error) { throw loadError(error); }
+  const { store, record } = opened;
+  if (record.status !== 'completed') {
+    throw new RunLoadError(`Run ${runId} is not complete (it is ${record.status.replace('_', ' ')}${record.currentStage ? `, at ${record.currentStage}` : ''}), so its test cases cannot be reviewed or published yet.`);
   }
-  const manifest = readJsonFile<Record<string, any>>(file('manifest.json'));
-  if (manifest.stage !== 'generate') throw new RunLoadError(`Run ${runId} is an analysis-only run; it has no test design.`);
-
-  const recorded = new Map<string, string>((Array.isArray(manifest.files) ? manifest.files : []).map((f: { name: string; sha256: string }) => [f.name, f.sha256]));
-  const integrity = ['discovery.json', 'analysis.json', 'test-cases.json', 'review.json', 'coverage.json']
-    .filter((name) => existsSync(file(name)))
-    .map((name) => {
-      const actual = fileSha256(file(name));
-      const rec = recorded.get(name) ?? null;
-      return { name, recorded: rec, actual, ok: rec === actual };
-    });
-  const tampered = integrity.filter((i) => !i.ok);
-  if (tampered.length > 0) {
-    throw new RunLoadError(`Original artifacts of run ${runId} do not match their manifest hashes (${tampered.map((t) => t.name).join(', ')}); refusing to use them.`);
-  }
-
-  const dossier = Dossier.parse(readJsonFile(file('discovery.json')));
-  const analysisFile = readJsonFile<Record<string, unknown>>(file('analysis.json'));
-  const analysis = Analysis.parse(analysisFile.analysis);
-  const tc = readJsonFile<Record<string, any>>(file('test-cases.json'));
-  if (tc.valid !== true) throw new RunLoadError(`The test design of run ${runId} failed validation (status ${tc.status}); it cannot be reviewed for publication.`);
-  const design = TestDesign.parse(tc.testDesign);
-  if (design.rootId !== storyId) throw new RunLoadError(`Run ${runId} is for story ${design.rootId}, not ${storyId}.`);
-
-  const reviewFile = readJsonIfExists<Record<string, any>>(file('review.json'));
-  const reviewParsed = reviewFile?.valid === true ? Review.safeParse(reviewFile.review) : null;
+  const stage = <T>(name: StageId, schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false } }): T => {
+    const r = readStage(store, record, name, schema);
+    if (!r.data) throw new RunLoadError(`${r.problem ?? `Stage ${name} has no output`}; refusing to use run ${runId}.`);
+    return r.data;
+  };
+  const fetched = stage('fetch', FetchData);
+  const plan = stage('plan', PlanData);
+  stage('library_analysis', LibraryAnalysisData);
+  const generated = stage('test_generation', TestGenerationData);
+  if (generated.design.rootId !== storyId) throw new RunLoadError(`Run ${runId} is for story ${generated.design.rootId}, not ${storyId}.`);
+  const integrity = PIPELINE_STAGES.map((s) => {
+    const out = record.stages[s].output;
+    return { name: s, recorded: out?.sha256 ?? null, actual: out?.sha256 ?? '', ok: out !== null };
+  });
+  const reasons = generated.statusReasons;
   return {
-    storyId,
-    runId,
-    dir,
-    manifest,
-    status: String(manifest.status ?? 'unknown'),
-    statusReasons: Array.isArray(manifest.statusReasons) ? manifest.statusReasons : [],
-    dossier,
-    analysis,
-    design,
-    review: reviewParsed?.success ? reviewParsed.data : null,
-    reviewStatus: String(reviewFile?.status ?? 'not-run'),
-    integrity,
+    storyId, runId, dir: store.runDirPath(storyId, runId),
+    manifest: derivedManifest(record, fetched, generated, reasons),
+    status: statusOf(record, reasons), statusReasons: reasons,
+    dossier: fetched.dossier as Dossier, analysis: plan.analysis, design: generated.design, review: generated.review, reviewStatus: 'complete', integrity,
   };
 }
 
@@ -159,47 +213,43 @@ export interface RunView {
   review: Review | null;
   reviewStatus: string | null;
   coverage: unknown;
+  /** One entry per stage that has an output: whether it verified. */
   integrity: Array<{ name: string; ok: boolean }>;
-  /** Files that failed hash verification; their content is withheld. */
+  /** Stage outputs that failed verification; their content is withheld. */
   tampered: string[];
   problems: string[];
+  /** The run store's record of the run (state, stages, attempts, tokens, time). */
+  record: RunRecord;
 }
 
 /**
- * Read-only view of any run (analysis-only, incomplete or complete). Every file is checked against the
- * manifest hash; a mismatching file is withheld, never shown. Original artifacts are never modified.
+ * Read-only view of any run (complete, failed or waiting for answers). Every stage output is verified through the store; one that
+ * does not verify is withheld, never shown. Nothing is modified.
  */
 export function readRunView(root: string, storyId: number, runId: string): RunView {
   assertStoryId(storyId);
   assertRunId(runId);
-  const dir = within(root, String(storyId), runId);
-  if (!existsSync(dir)) throw new RunLoadError(`Run ${runId} does not exist for story ${storyId}.`);
-  const file = (name: string): string => within(dir, name);
-  const manifest = readJsonIfExists<Record<string, any>>(file('manifest.json')) ?? {};
-  const recorded = new Map<string, string>((Array.isArray(manifest.files) ? manifest.files : []).map((f: { name: string; sha256: string }) => [f.name, f.sha256]));
-  const names = ['discovery.json', 'analysis.json', 'test-cases.json', 'review.json', 'coverage.json'].filter((n) => existsSync(file(n)));
-  const integrity = names.map((name) => ({ name, ok: recorded.get(name) === fileSha256(file(name)) }));
-  const tampered = integrity.filter((i) => !i.ok).map((i) => i.name);
-  const problems: string[] = tampered.length ? [`Withheld because they do not match the manifest hashes: ${tampered.join(', ')}`] : [];
-  const load = <T>(name: string): T | null => (names.includes(name) && !tampered.includes(name) ? readJsonFile<T>(file(name)) : null);
-  const parse = <T>(schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false } }, value: unknown, what: string): T | null => {
-    if (value === null || value === undefined) return null;
-    const r = schema.safeParse(value);
-    if (r.success) return r.data;
-    problems.push(`${what} does not match its schema.`);
-    return null;
+  let opened: { store: PipelineRunStore; record: RunRecord };
+  try { opened = openRunStore(root, storyId, runId); } catch (error) { throw loadError(error); }
+  const { store, record } = opened;
+  const problems: string[] = [];
+  const tampered: string[] = [];
+  const integrity: Array<{ name: string; ok: boolean }> = [];
+  const read = <T>(stage: StageId, schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false } }): T | null => {
+    const r = readStage(store, record, stage, schema);
+    if (record.stages[stage].output) integrity.push({ name: stage, ok: r.problem === null });
+    if (r.problem) { tampered.push(stage); problems.push(`Withheld because it does not verify: ${stage} (${r.problem})`); }
+    return r.data;
   };
-  const dossier = parse(Dossier, load('discovery.json'), 'discovery.json');
-  const a = load<Record<string, any>>('analysis.json');
-  const analysis = parse(Analysis, a?.analysis ?? null, 'analysis.json');
-  const tc = load<Record<string, any>>('test-cases.json');
-  const design = parse(TestDesign, tc?.testDesign ?? null, 'test-cases.json');
-  const rv = load<Record<string, any>>('review.json');
-  const review = rv?.valid === true ? parse(Review, rv.review, 'review.json') : null;
+  const fetched = read('fetch', FetchData);
+  const plan = read('plan', PlanData);
+  read('library_analysis', LibraryAnalysisData);
+  const generated = read('test_generation', TestGenerationData);
+  const summary = summarize(root, storyId, runId) as RunSummary;
   return {
-    summary: summarize(root, storyId, runId), manifest, dossier, analysis, analysisValid: a?.valid === true && analysis !== null,
-    analysisIssues: Array.isArray(a?.issues) ? a.issues : [], design, designValid: tc?.valid === true && design !== null,
-    designIssues: Array.isArray(tc?.issues) ? tc.issues : Array.isArray(tc?.attempts?.at?.(-1)?.issues) ? tc.attempts.at(-1).issues : [],
-    review, reviewStatus: rv?.status ?? null, coverage: load('coverage.json'), integrity, tampered, problems,
+    summary, manifest: derivedManifest(record, fetched, generated, generated?.statusReasons ?? []),
+    dossier: (fetched?.dossier as Dossier | undefined) ?? null, analysis: plan?.analysis ?? null, analysisValid: plan !== null, analysisIssues: plan?.warnings ?? [],
+    design: generated?.design ?? null, designValid: generated !== null, designIssues: generated?.designWarnings ?? [],
+    review: generated?.review ?? null, reviewStatus: reviewStatusOf(generated), coverage: generated?.coverage ?? null, integrity, tampered, problems, record,
   };
 }

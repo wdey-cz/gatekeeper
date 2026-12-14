@@ -41,6 +41,8 @@ function checkPolicy(p: TrustedProjectPolicy): void {
     if (Object.keys(env.appHosts).some((a) => !p.applications.includes(a))) fail(`environment ${key} names an application outside the policy.`);
   }
   if (p.dataPolicy.syntheticEnvironments.some((e) => !(e in p.environments))) fail('a synthetic environment is not a policy environment.');
+  if ((p.dataPolicy.suppliedDataSyntheticEnvironments ?? []).some((e) => !p.dataPolicy.syntheticEnvironments.includes(e))) fail('a supplied-data synthetic environment is not a synthetic environment.');
+  if ((p.dataPolicy.suppliedDataSyntheticEnvironments ?? []).length > 0 && !p.dataPolicy.suppliedDataConfirmation) fail('the supplied-data synthetic declaration has no owner statement.');
   for (const c of p.environmentChoices) {
     if (c.selectable && !(c.key in p.environments)) fail(`environment choice ${c.key} is selectable but not a policy environment.`);
     if (!c.selectable && c.key in p.environments) fail(`environment choice ${c.key} is a policy environment but not selectable.`);

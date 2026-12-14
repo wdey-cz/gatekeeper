@@ -164,7 +164,7 @@ export async function collectChecks(deps: DoctorDeps): Promise<Check[]> {
   let claudeExe: string | null = null;
   try {
     claudeExe = (deps.resolveClaude ?? resolveClaudeExecutable)(override, env);
-    add('Claude', 'Claude CLI executable', 'OK', `${claudeExe}${override ? ` (${via('SM1_CLAUDE_PATH')})` : ' (resolved from PATH)'}`);
+    add('Claude', 'Claude CLI executable', 'OK', `${claudeExe}${override ? ` (${via('SM1_CLAUDE_PATH')})` : ' (resolved from PATH or the native installer folder ~/.local/bin)'}`);
   } catch (e) {
     add('Claude', 'Claude CLI executable', 'ERROR', (e as Error).message);
   }
@@ -306,7 +306,7 @@ function projectSection(p: ProjectContext, repoRoot: string, all: Record<string,
   const settings = [...new Set(p.applications.flatMap((a) => Object.values(a.urlSettings)))];
   const missing = settings.filter((k) => !all[k]?.trim());
   add('Project', 'Application URL settings', missing.length ? 'WARNING' : 'OK', missing.length ? `${settings.length - missing.length} of ${settings.length} set; not set: ${missing.join(', ')} (values not shown)` : `${settings.join(', ')} set (values not shown)`);
-  add('Project', 'Artifact namespace', 'OK', p.legacyNamespace ? `${p.policy.legacy?.artifactRoot} (historical SM1 namespace; GATEKEEPER_ARTIFACT_ROOT / SM1_ARTIFACT_ROOT may relocate it)` : `artifacts/projects/${p.id} (isolated; no override)`);
+  add('Project', 'Artifact namespace', 'OK', p.legacyNamespace ? `${p.policy.legacy?.artifactRoot} (SM1 root; GATEKEEPER_ARTIFACT_ROOT / SM1_ARTIFACT_ROOT may relocate it)` : `pipeline_artifacts/${p.id} (isolated; no override)`);
   add('Project', 'Browser profile resolution', 'OK', p.legacyNamespace ? `%LOCALAPPDATA%/${p.policy.legacy?.profileRoot.join('/')}/<env>-${p.browserChannel} (historical SM1 root; GATEKEEPER_BROWSER_PROFILE_DIR / SM1_BROWSER_PROFILE_DIR may relocate it)` : `%LOCALAPPDATA%/gatekeeper/projects/${p.id}/playwright-profiles/<env>-${p.browserChannel} (isolated; overrides refused)`);
   add('Project', 'Project browser channel', 'OK', `${p.browserChannel} (${browserName(p.browserChannel)}); permitted by policy: ${p.policy.browser.channels.join(', ')}`);
   add('Project', 'Capabilities', 'OK', p.capabilities.join(', '));

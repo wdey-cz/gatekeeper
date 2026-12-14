@@ -55,7 +55,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_TIMEOUT_MS', 'SM1_TIMEOUT_MS', 'general', F, '900000', 'Time limit of one Claude session'),
   a('GATEKEEPER_MAX_BUDGET_USD', 'SM1_MAX_BUDGET_USD', 'general', F, '5', 'Budget cap of one analysis session'),
   a('GATEKEEPER_MAX_MCP_OUTPUT_TOKENS', 'SM1_MAX_MCP_OUTPUT_TOKENS', 'general', F, '100000', 'Largest MCP tool response passed to a session'),
-  a('GATEKEEPER_ARTIFACT_ROOT', 'SM1_ARTIFACT_ROOT', 'general', F, 'artifacts/sm1', 'Artifact folder; must be inside the repository', { security: true }),
+  a('GATEKEEPER_ARTIFACT_ROOT', 'SM1_ARTIFACT_ROOT', 'general', F, 'pipeline_artifacts/sm1', 'Artifact folder; must be inside the repository', { security: true }),
   a('GATEKEEPER_CLAUDE_PATH', 'SM1_CLAUDE_PATH', 'general', ['framework', 'browser'], 'claude on PATH', 'Claude CLI executable', { security: true }),
   a('GATEKEEPER_AUTHORIZED_REVIEWERS', 'SM1_AUTHORIZED_REVIEWERS', 'general', F, 'empty (strict approvals refused)', 'OS user names allowed to approve', { security: true }),
   // analysis
@@ -73,7 +73,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_MAX_OUTPUT_TOKENS', 'SM1_MAX_OUTPUT_TOKENS', 'generation', F, '64000', 'Output token limit of generation sessions'),
   a('GATEKEEPER_MAX_SOURCE_FIELD_CHARS', 'SM1_MAX_SOURCE_FIELD_CHARS', 'generation', F, '20000', 'Characters kept per source field'),
   a('GATEKEEPER_MAX_SOURCE_PACK_CHARS', 'SM1_MAX_SOURCE_PACK_CHARS', 'generation', F, '400000', 'Characters of the whole source pack'),
-  a('GATEKEEPER_ALLOW_TICKET_VALUES', 'SM1_ALLOW_TICKET_VALUES', 'generation', F, 'false', 'Whether ticket record identifiers may be copied into cases', { security: true }),
+  a('GATEKEEPER_ALLOW_TICKET_VALUES', 'SM1_ALLOW_TICKET_VALUES', 'generation', F, 'false', 'Whether execution sessions may receive test data values taken from ADO tickets (data source 3); identifiers are never refused for their length', { security: true }),
   // publication
   a('GATEKEEPER_PUBLISH_MODEL', 'SM1_PUBLISH_MODEL', 'publication', F, 'sonnet', 'Model of the guarded publication session'),
   a('GATEKEEPER_PUBLISH_MAX_BUDGET_USD', 'SM1_PUBLISH_MAX_BUDGET_USD', 'publication', F, '2', 'Budget cap of the publication session'),
@@ -95,6 +95,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_PLAYWRIGHT_MCP_VERSION', 'SM1_PLAYWRIGHT_MCP_VERSION', 'browser', B, '0.0.86', 'Pinned @playwright/mcp version (never "latest")'),
   // workspace
   a('GATEKEEPER_UI_PORT', 'SM1_UI_PORT', 'workspace', ['workspace'], '5174', 'Local Workspace port (next ports tried when busy)'),
+  a('GATEKEEPER_UI', 'SM1_UI', 'workspace', ['workspace'], 'v1', 'Workspace frontend served by the same server: v1 (default) or v2 (resource management)'),
 ]);
 
 /**

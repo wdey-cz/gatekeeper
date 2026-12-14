@@ -18,7 +18,7 @@ import { BROWSER_ENV_KEYS, BrowserConfigError, browserEnvSources, loadEnvironmen
 import { loadBrowserCheckConfig } from '../../projects/sm1/browser-check/config';
 import { browserClaudeBaseEnv } from '../core/browser/agent';
 import { buildClaudeEnv } from '../core/runtime/claude';
-import { resolveUiPort, startWorkspace } from '../core/server/main';
+import { resolveUiPort, resolveUiVariant, startWorkspace, UI_FOLDERS } from '../core/server/main';
 import { loadTestManagementConfig, readEnvSources } from '../../utils/ado/testManagementConfig';
 import { publicationMarker } from '../core/publish/adoFormat';
 import { EXECUTION_ENGINE } from '../core/execution/schema';
@@ -60,7 +60,7 @@ describe('alias registry', () => {
     for (const n of framework) assert.ok(registered.has(n), `framework setting ${n} is registered`);
     const browser = new Set(aliasesIn('browser').map((s) => s.legacy[0]));
     for (const n of BROWSER_ENV_KEYS.filter((k) => k.startsWith('SM1_'))) assert.ok(browser.has(n), `browser setting ${n} is registered`);
-    assert.deepEqual(aliasesIn('workspace').map((s) => s.canonical), ['GATEKEEPER_UI_PORT']);
+    assert.deepEqual(aliasesIn('workspace').map((s) => s.canonical), ['GATEKEEPER_UI_PORT', 'GATEKEEPER_UI']);
     for (const internal of ['SM1_GUARD_AUTH_FILE', 'SM1_GUARD_AUTH_SHA256', 'SM1_BROWSER_GUARD_POLICY', 'SM1_BROWSER_GUARD_SHA256', 'SM1_E2E_PORT', 'SM1_E2E_WRITES']) {
       assert.ok(!CONFIGURATION_ALIASES.some((s) => s.legacy.includes(internal) || s.canonical === internal.replace('SM1_', 'GATEKEEPER_')), `${internal} is not aliased`);
       assert.ok(UNALIASED_VARIABLES[internal], `${internal} is classified`);
@@ -157,6 +157,27 @@ describe('alias resolution', () => {
   });
 });
 
+describe('GATEKEEPER_UI frontend selection', () => {
+  it('unset, empty and v1 serve ui/; v2 serves ui-v2/; the legacy name and the repository .env work', () => {
+    const root = repo([]);
+    assert.equal(resolveUiVariant(root, {}), 'v1');
+    assert.equal(resolveUiVariant(root, { GATEKEEPER_UI: '' }), 'v1');
+    assert.equal(resolveUiVariant(root, { GATEKEEPER_UI: 'v1' }), 'v1');
+    assert.equal(resolveUiVariant(root, { GATEKEEPER_UI: 'v2' }), 'v2');
+    assert.equal(resolveUiVariant(root, { SM1_UI: 'v2' }), 'v2');
+    assert.equal(resolveUiVariant(repo(['GATEKEEPER_UI=v2']), {}), 'v2');
+    assert.deepEqual(UI_FOLDERS, { v1: 'ui', v2: 'ui-v2' });
+  });
+
+  it('an invalid value fails clearly, naming the setting; conflicting names are refused', () => {
+    const root = repo([]);
+    assert.throws(() => resolveUiVariant(root, { GATEKEEPER_UI: 'v3' }), /GATEKEEPER_UI must be v1 or v2/);
+    assert.throws(() => resolveUiVariant(root, { GATEKEEPER_UI: '../ui' }), /must be v1 or v2/);
+    assert.throws(() => resolveUiVariant(root, { SM1_UI: 'V2' }), /SM1_UI must be v1 or v2/);
+    assert.throws(() => resolveUiVariant(root, { GATEKEEPER_UI: 'v1', SM1_UI: 'v2' }), ConfigurationConflictError);
+  });
+});
+
 describe('configuration sources', () => {
   it('same name in both sources: the process environment wins, including an empty value', () => {
     const root = repo(['SM1_UI_PORT=5174']);
@@ -220,7 +241,7 @@ describe('configuration sources', () => {
     ].join('\n'));
     const r = spawnSync(process.execPath, [script], { cwd: caller, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot }, encoding: 'utf8', timeout: 60_000, windowsHide: true });
     assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(JSON.parse(r.stdout), { model: 'sonnet', max: 7, org: 'ExampleOrg', root: path.join('artifacts', 'sm1') });
+    assert.deepEqual(JSON.parse(r.stdout), { model: 'sonnet', max: 7, org: 'ExampleOrg', root: path.join('pipeline_artifacts', 'sm1') });
   });
 });
 
@@ -270,7 +291,7 @@ describe('typed configuration through canonical names', () => {
     assert.deepEqual(c.publish.authorizedReviewers, []);
     assert.equal(c.publish.model, 'sonnet');
     assert.equal(c.publish.defaultLinkRel, 'System.LinkTypes.Related');
-    assert.equal(c.artifactRoot, path.join(root, 'artifacts', 'sm1'));
+    assert.equal(c.artifactRoot, path.join(root, 'pipeline_artifacts', 'sm1'));
     const b = loadEnvironmentBrowserConfig('devtest', browserEnvSources(root, {}), root);
     assert.equal(b.mcpVersion, '0.0.86');
     assert.equal(b.model, 'sonnet');
@@ -287,7 +308,7 @@ describe('typed configuration through canonical names', () => {
       ALLOW_TICKET_VALUES: 'true', PUBLISH_MODEL: 'haiku', PUBLISH_MAX_BUDGET_USD: '1', PUBLISH_MAX_OPS_PER_SESSION: '5', PUBLISH_SAMPLE_CASES: '10', DEFAULT_LINK_TYPE: 'parent',
       EXECUTION_ENV: 'devtest', BROWSER_CHANNEL: 'msedge', BROWSER_HEADLESS: 'true', BROWSER_TIMEOUT_MS: '30000', BROWSER_AUTH_WAIT_MS: '60000', BROWSER_PREFILL_SSO_EMAIL: 'false',
       BROWSER_MODEL: 'haiku', BROWSER_MAX_BUDGET_USD: '1', BROWSER_SESSION_TIMEOUT_MS: '120000', BROWSER_MAX_TOOL_CALLS: '20', BROWSER_PROFILE_DIR: path.join(os.tmpdir(), 'gk-profile-x'),
-      PLAYWRIGHT_MCP_VERSION: '0.0.90', UI_PORT: '5199',
+      PLAYWRIGHT_MCP_VERSION: '0.0.90', UI_PORT: '5199', UI: 'v2',
     };
     assert.equal(Object.keys(values).length, CONFIGURATION_ALIASES.length, 'every setting is exercised');
     const lines = (prefix: string) => Object.entries(values).map(([k, v]) => `${prefix}${k}=${v}`);
@@ -302,6 +323,8 @@ describe('typed configuration through canonical names', () => {
     assert.deepEqual(bcfg(canonicalRoot), bcfg(legacyRoot));
     assert.deepEqual(bcfg(bothRoot), bcfg(legacyRoot));
     assert.equal(resolveUiPort(canonicalRoot, {}), resolveUiPort(legacyRoot, {}));
+    assert.equal(resolveUiVariant(canonicalRoot, {}), 'v2');
+    assert.equal(resolveUiVariant(legacyRoot, {}), 'v2');
     const c = loadConfig(sm1EnvSources(canonicalRoot, {}), canonicalRoot);
     assert.deepEqual(c.publish.authorizedReviewers, ['alice.reviewer', 'bob.reviewer']);
     assert.equal(c.generation.allowTicketValues, true);
@@ -422,11 +445,11 @@ describe('Gatekeeper and legacy commands use the same resolution', () => {
   const gk = async (root: string, argv: string[], env: NodeJS.ProcessEnv = {}) => { const c = io(); const code = await runGatekeeper(argv, { repoRoot: root, cwd: root, env, io: c.io }); return { code, ...c.o }; };
 
   it('canonical-only and legacy-only configurations work through gatekeeper results and execute --list', async () => {
-    for (const [lines, dir] of [[['GATEKEEPER_ARTIFACT_ROOT=artifacts/custom'], 'custom'], [['SM1_ARTIFACT_ROOT=artifacts/custom'], 'custom'], [[], 'sm1']] as const) {
+    for (const [lines, dir] of [[['GATEKEEPER_ARTIFACT_ROOT=artifacts/custom'], 'artifacts[\\\\/]custom'], [['SM1_ARTIFACT_ROOT=artifacts/custom'], 'artifacts[\\\\/]custom'], [[], 'pipeline_artifacts[\\\\/]sm1']] as const) {
       const root = repo([...lines]);
       const r = await gk(root, ['results', '1001']);
       assert.equal(r.code, 0, r.err);
-      assert.match(r.out, new RegExp(`No generation runs exist for story 1001 under artifacts[\\\\/]${dir}\\.`), 'the configured artifact root is the one read');
+      assert.match(r.out, new RegExp(`No generation runs exist for story 1001 under ${dir}\\.`), 'the configured artifact root is the one read');
       const x = await gk(root, ['execute', '1001', '--list']);
       assert.notEqual(x.code, 64, x.err);
       assert.doesNotMatch(x.err, /conflict/i);
@@ -466,6 +489,10 @@ describe('Gatekeeper and legacy commands use the same resolution', () => {
     const root = repo(['SM1_UI_PORT=5174', 'GATEKEEPER_UI_PORT=5298']);
     await assert.rejects(startWorkspace({ repoRoot: root }), ConfigurationConflictError);
   });
+
+  it('an invalid GATEKEEPER_UI stops startup before building or listening', async () => {
+    await assert.rejects(startWorkspace({ repoRoot: repo(['GATEKEEPER_UI=v3']) }), /GATEKEEPER_UI must be v1 or v2/);
+  });
 });
 
 describe('historical compatibility', () => {
@@ -477,8 +504,8 @@ describe('historical compatibility', () => {
       assert.equal(resolveProfileDir(env, browserEnvSources(root, {}), lad), path.join(lad, 'sm1-aification', 'playwright-profiles', `${env}-msedge`));
       assert.equal(resolveProfileDir(env, browserEnvSources(root, { GATEKEEPER_BROWSER_PROFILE_DIR: custom }), lad), resolveProfileDir(env, browserEnvSources(root, { SM1_BROWSER_PROFILE_DIR: custom }), lad));
     }
-    assert.equal(loadConfig(sm1EnvSources(root, { GATEKEEPER_ARTIFACT_ROOT: 'artifacts/sm1' }), root).artifactRoot, loadConfig(sm1EnvSources(root, {}), root).artifactRoot);
-    assert.equal(loadConfig(sm1EnvSources(root, {}), root).artifactRoot, path.join(root, 'artifacts', 'sm1'));
+    assert.equal(loadConfig(sm1EnvSources(root, { GATEKEEPER_ARTIFACT_ROOT: 'pipeline_artifacts/sm1' }), root).artifactRoot, loadConfig(sm1EnvSources(root, {}), root).artifactRoot);
+    assert.equal(loadConfig(sm1EnvSources(root, {}), root).artifactRoot, path.join(root, 'pipeline_artifacts', 'sm1'));
   });
 
   it('persisted identifiers are unchanged', () => {

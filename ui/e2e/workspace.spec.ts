@@ -382,7 +382,7 @@ test('shows requirement traceability, the reasoning of a case and an approved-ca
   const trace = page.getByTestId('traceability');
   await expect(trace).toBeVisible();
   await expect(trace).toContainText('does not show whether any test was run or passed');
-  await expect(trace).toContainText('Nothing was saved');
+  await expect(trace).not.toContainText('Nothing was saved'); // the map is stored with the test cases (B1), so no computed-view notice
   await expect(page.getByTestId('trace-summary')).toContainText('Needs review');
   await expect(page.getByTestId('trace-REQ-003')).toContainText('Needs review');
   await expect(page.getByTestId('trace-REQ-003')).toContainText('inferred');
@@ -1004,7 +1004,7 @@ test('R.8C qualification (Stage 1 layout): every tab and Settings render, resour
   await tab(page, 'generate');
   const g = page.getByTestId('test-resources-generate');
   if (!(await g.evaluate((d) => (d as HTMLDetailsElement).open))) await g.locator('> summary').click();
-  expect(await g.locator('[data-testid^="res-row-"]').count()).toBeGreaterThan(0);
+  await expect(g.locator('[data-testid^="res-row-"]').first()).toBeVisible(); // wait for the list to load before counting
   await expect(g.getByText('Current resources (used by new runs)')).toBeVisible();
   await expect(g.getByTestId('res-snapshot')).toBeVisible();
   await expect(g.getByTestId('res-doc-unavailable-sharepoint')).toContainText('Not available');

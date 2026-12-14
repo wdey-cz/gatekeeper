@@ -15,6 +15,23 @@ import { localCaseReferences } from '../validation/testDesign';
  */
 export const EXPORT_COLUMNS = ['Work Item Type', 'Title', 'Test Step', 'Step Action', 'Step Expected', 'Priority'] as const;
 
+/**
+ * The import profile (Review → Test cases, V2): the layout of Microsoft's "Bulk import or export test cases" CSV (ID, Work Item Type, Title,
+ * Test Step, Step Action, Step Expected, Area Path, Assigned To, State) plus Priority and Description. ID and Assigned To are left blank, State is
+ * Design and Area Path is the Azure DevOps project name. Not verified against a live import (Priority and Description are not in Microsoft's
+ * documented header list); without this profile the output is exactly the original export.
+ */
+export const IMPORT_COLUMNS = ['ID', 'Work Item Type', 'Title', 'Test Step', 'Step Action', 'Step Expected', 'Area Path', 'Assigned To', 'State', 'Priority', 'Description'] as const;
+export interface ExportOptions { importProfile?: { areaPath: string } }
+
+const escapeHtml = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/** Objective, preconditions and test data as simple HTML (the same sections publication writes; no provenance, nothing is published here). */
+export function importDescriptionHtml(c: WorkingCase['case']): string {
+  const list = (items: string[]): string => (items.length ? `<ul>${items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>` : '<p>None.</p>');
+  return `<div><p><b>Objective:</b> ${escapeHtml(c.objective)}</p><p><b>Preconditions:</b></p>${list(c.preconditions)}<p><b>Test data:</b></p>${list(c.testData.map((d) => `${d.name}: ${d.description}${d.value !== null ? ` (value: ${d.value})` : ' (to be prepared)'}`))}</div>`;
+}
+
 export interface ExportSkip { localCaseId: string; reason: string }
 export interface AdoExport {
   /** Cases written to the file, in workspace order. */
@@ -37,7 +54,8 @@ export function csvCell(value: string | number): string {
 /** The same "approved" notion as the review UI: the case carries an approval record. */
 const isApproved = (c: WorkingCase): boolean => c.approval !== null && ['Approved', 'Published', 'PublicationFailed'].includes(c.state);
 
-export function buildAdoExport(cases: readonly WorkingCase[]): AdoExport {
+export function buildAdoExport(cases: readonly WorkingCase[], options: ExportOptions = {}): AdoExport {
+  const profile = options.importProfile ?? null;
   const included: string[] = [];
   const skipped: ExportSkip[] = [];
   const rows: string[][] = [];
@@ -59,6 +77,13 @@ export function buildAdoExport(cases: readonly WorkingCase[]): AdoExport {
       continue;
     }
     included.push(wc.localCaseId);
+    if (profile) {
+      const head = ['', 'Test Case', c.title];
+      const meta = [profile.areaPath, '', 'Design', String(c.priority), importDescriptionHtml(c)];
+      if (c.steps.length === 0) { rows.push([...head, '', '', '', ...meta]); continue; }
+      c.steps.forEach((s, i) => rows.push(i === 0 ? [...head, String(i + 1), s.action, s.expectedResult, ...meta] : ['', '', '', String(i + 1), s.action, s.expectedResult, '', '', '', '', '']));
+      continue;
+    }
     if (c.steps.length === 0) { rows.push(['Test Case', c.title, '', '', '', String(c.priority)]); continue; }
     c.steps.forEach((s, i) => {
       rows.push(i === 0
@@ -67,6 +92,6 @@ export function buildAdoExport(cases: readonly WorkingCase[]): AdoExport {
     });
   }
   // UTF-8 byte-order mark so spreadsheet applications read non-ASCII text correctly; CRLF line endings.
-  const csv = `﻿${[EXPORT_COLUMNS as readonly string[], ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`;
+  const csv = `﻿${[(profile ? IMPORT_COLUMNS : EXPORT_COLUMNS) as readonly string[], ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`;
   return { included, skipped, notApproved, csv };
 }

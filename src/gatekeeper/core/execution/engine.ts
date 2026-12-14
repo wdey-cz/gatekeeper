@@ -1,12 +1,13 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GatekeeperConfig } from '../config';
+import { SOURCE_REPO_ROOT } from '../../identity';
 import { runBrowserSession, type BrowserSessionResult } from '../browser/agent';
 import { waitForApplication, type AuthObservation } from '../browser/auth';
 import { edgeVersion as installedEdgeVersion } from '../browser/edge';
 import { newRunId } from '../runtime/ids';
-import { browserEnvSources, loadEnvironmentBrowserConfig, type AppTarget, type BrowserCheckConfig } from '../browser/config';
+import { browserEnvSources, loadEnvironmentBrowserConfig, requireAutoSignIn, type AppTarget, type BrowserCheckConfig } from '../browser/config';
 import { locateUrl, type EnvironmentPolicy } from '../browser/environments';
 import { applicationKnowledge, browserLabel, browserName } from '../../projects/context';
 import { EXECUTION_TOOL_NAMES, EXECUTION_WITHHELD_NAMES, ExecutionGateway, scrubCredentials, serveGateway, type EvidenceInput, type GatewayAction, type GatewayEvent } from '../browser/gateway';
@@ -23,8 +24,10 @@ import {
 } from './results';
 import { EXECUTION_PLAN_SCHEMA_VERSION, type PlanCaseEntry } from './schema';
 import { ExecutionError, type ExecutionKey, type ExecutionPlanService, type ExecutionView } from './service';
+import { EXECUTION_LOG_FILE, ExecutionLogWriter, readExecutionLog, summarizeLog, type ExecutionLogView } from './executionLog';
 import { policyCurrent, type CaseEvaluation } from './derive';
-import { checkSuppliedNames, maskSupplied, resolveSupplied, SuppliedDataError, suppliedToken, type SuppliedInput, type SuppliedValue } from './supplied';
+import { CONFIRMABLE_SOURCES, neverConfirmable, suppliedDataSynthetic } from './derive';
+import { checkSuppliedNames, maskSupplied, planReviewData, resolveSupplied, SuppliedDataError, suppliedToken, type ReviewDataPlan, type ReviewDataRow, type ReviewItemMeta, type ReviewValues, type SuppliedInput, type SuppliedValue } from './supplied';
 
 /**
  * Milestone 4B.2 execution engine. Runs the approved cases of one execution plan, sequentially, each in
@@ -56,6 +59,14 @@ export interface EngineDeps {
   runSession?: typeof runBrowserSession;
   /** Claude runner override (tests: fake sessions). */
   run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
+  /**
+   * The Review test data of the run (the Review service). Values saved in Review reach the attempt only through the supplied-value mechanism
+   * (masked token, gateway substitution). Without it, no Review value is used.
+   */
+  reviewData?: {
+    executeInputs: (storyId: number, runId: string) => { testData: Array<{ dataId: string; name: string; kind: ReviewItemMeta['kind'] }> };
+    executionValues: (storyId: number, runId: string, dataIds: readonly string[]) => ReviewValues;
+  };
 }
 
 export interface ExecuteInput extends ExecutionKey {
@@ -98,6 +109,12 @@ export class ExecutionEngine {
   results(k: ExecutionKey): ExecutionResults {
     const raw = readJsonIfExists(this.file(k, 'execution-results.json'));
     return raw ? ExecutionResults.parse(raw) : { schemaVersion: EXECUTION_PLAN_SCHEMA_VERSION, executionId: k.executionId, storyId: k.storyId, generationRunId: k.runId, attempts: [] };
+  }
+
+  /** The execution log as a display view, derived on read. Null when the execution has none (historical, or not yet run); a damaged log is reported, never repaired. */
+  executionLog(k: ExecutionKey): { view: ExecutionLogView | null; problem: string | null } {
+    const { doc, problem } = readExecutionLog(this.file(k, EXECUTION_LOG_FILE), { project: this.config.project.id, storyId: k.storyId, runId: k.runId, executionId: k.executionId });
+    return { view: doc ? summarizeLog(doc) : null, problem };
   }
 
   evidenceIndex(k: ExecutionKey): EvidenceIndex {
@@ -160,28 +177,60 @@ export class ExecutionEngine {
   }
 
   /** Validates supplied test data values (authorized reviewer, confirmed items, approved routes). Never repeats a value in an error. */
-  private resolveSuppliedFor(actor: string, input: SuppliedInput[] | undefined, runnable: PlanCaseEntry[], env: BrowserCheckConfig['environmentPolicy'], policy: EnvironmentPolicy, literals: string[]): SuppliedValue[] {
+  private resolveSuppliedFor(actor: string, input: SuppliedInput[] | undefined, runnable: PlanCaseEntry[], env: BrowserCheckConfig['environmentPolicy'], policy: EnvironmentPolicy, literals: string[], declared = false): SuppliedValue[] {
     if (!input?.some((x) => x.value.trim() !== '')) return [];
     this.workspaces.authorize(actor, 'supply test data values for an execution attempt', { strict: true });
-    try { return resolveSupplied(input, runnable, env, policy, literals); } catch (error) {
+    try { return resolveSupplied(input, runnable, env, policy, literals, declared); } catch (error) {
       if (error instanceof SuppliedDataError) throw new ExecutionError('invalid-input', error.message);
       throw error;
     }
   }
 
   /**
-   * The checks execute() makes on supplied values, for callers that start the attempt later (the Workspace
+   * Maps the planned data of these cases to the Review test data and returns what to supply, what to report and which cases cannot run. Values are
+   * decrypted in memory for this call only. Reading Review never writes anything.
+   */
+  private reviewSupply(k: ExecutionKey, runnable: PlanCaseEntry[], explicit: ReadonlySet<string>): ReviewDataPlan {
+    const rd = this.deps.reviewData;
+    if (!rd || runnable.length === 0) return { rows: [], inputs: [], blocked: new Map() };
+    try {
+      const metas = rd.executeInputs(k.storyId, k.runId).testData.map((d) => ({ dataId: d.dataId, name: d.name, kind: d.kind }));
+      return planReviewData(runnable, metas, (ids) => rd.executionValues(k.storyId, k.runId, ids), explicit);
+    } catch (error) {
+      throw new ExecutionError('invalid-state', `The Review test data of this run could not be read: ${scrubCredentials((error as Error).message, []).slice(0, 200)}`);
+    }
+  }
+
+  /** The explicit values of the request plus the Review values for the cases that can use them, and the cases that remain runnable. */
+  private withReview(k: ExecutionKey, runnable: PlanCaseEntry[], input: SuppliedInput[] | undefined): { plan: ReviewDataPlan; usable: PlanCaseEntry[]; supplied: SuppliedInput[] } {
+    const explicit = (input ?? []).filter((x) => x.value.trim() !== '');
+    const plan = this.reviewSupply(k, runnable, new Set(explicit.map((x) => x.name)));
+    const usable = runnable.filter((e) => !plan.blocked.has(e.localCaseId));
+    const fromReview = plan.inputs.filter((x) => x.cases.some((id) => usable.some((e) => e.localCaseId === id))).map(({ cases: _cases, ...x }) => x);
+    return { plan, usable, supplied: [...explicit, ...fromReview] };
+  }
+
+  /** Read-only: how each planned data item of the cases ready to run relates to the Review test data (names and states, never values). Null when Review cannot be read. */
+  reviewDataStatus(k: ExecutionKey, caseIds?: string[]): ReviewDataRow[] | null {
+    try { return this.reviewSupply(k, this.readiness(k, caseIds).runnable, new Set()).rows; } catch { return null; }
+  }
+
+  /**
+   * The checks execute() makes on supplied values (explicit ones and those saved in Review), for callers that start the attempt later (the Workspace
    * validates before it queues the job). Returns the masked records; values are not kept.
    */
   checkSupplied(k: ExecutionKey, actor: string, caseIds: string[] | undefined, input: SuppliedInput[] | undefined): Array<Pick<SuppliedValue, 'name' | 'kind' | 'masked' | 'localCaseIds'>> {
-    if (!input?.some((x) => x.value.trim() !== '')) return [];
+    if (!input?.some((x) => x.value.trim() !== '') && !this.deps.reviewData) return [];
     const ready = this.readiness(k, caseIds);
+    const rv = this.withReview(k, ready.runnable, input);
+    if (rv.supplied.length === 0) return [];
     // Reviewer and names first: they need no browser configuration.
     this.workspaces.authorize(actor, 'supply test data values for an execution attempt', { strict: true });
-    try { checkSuppliedNames(input, ready.runnable); } catch (error) { if (error instanceof SuppliedDataError) throw new ExecutionError('invalid-input', error.message); throw error; }
+    const declared = suppliedDataSynthetic(this.config.project, ready.view.plan.environment);
+    try { checkSuppliedNames(rv.supplied, rv.usable, declared); } catch (error) { if (error instanceof SuppliedDataError) throw new ExecutionError('invalid-input', error.message); throw error; }
     const bcfg = this.browserConfig(ready.view.plan.environment);
     const policy = this.deps.environmentPolicy ?? this.config.project.environmentPolicy;
-    return this.resolveSuppliedFor(actor, input, ready.runnable, bcfg.environmentPolicy, policy, bcfg.ssoEmail ? [bcfg.ssoEmail] : [])
+    return this.resolveSuppliedFor(actor, rv.supplied, rv.usable, bcfg.environmentPolicy, policy, [...(bcfg.ssoEmail ? [bcfg.ssoEmail] : []), ...(bcfg.autoSignIn ? [bcfg.autoSignIn.reveal()] : [])], declared)
       .map((x) => ({ name: x.name, kind: x.kind, masked: x.masked, localCaseIds: x.localCaseIds }));
   }
 
@@ -208,10 +257,19 @@ export class ExecutionEngine {
     const bcfg = this.browserConfig(plan.environment);
     const env = bcfg.environmentPolicy;
     if (bcfg.environment !== plan.environment || env.key !== plan.environment) throw new ExecutionError('invalid-state', `Browser configuration is for ${bcfg.environment}, the plan for ${plan.environment}; environments are never switched silently.`);
-    const literals = bcfg.ssoEmail ? [bcfg.ssoEmail] : [];
-    const supplied = this.resolveSuppliedFor(input.actor, input.supplied, ready.runnable, env, policy, literals);
+    // The sign-in password (when automated sign-in is on) is also a scrub literal, so no response, event or stored text can carry it.
+    const literals = [...(bcfg.ssoEmail ? [bcfg.ssoEmail] : []), ...(bcfg.autoSignIn ? [bcfg.autoSignIn.reveal()] : [])];
+    const declared = suppliedDataSynthetic(project, plan.environment);
+    // Values saved in Review join the explicit ones. A case whose Review value exists but cannot be used is Blocked with the reason, never run without it.
+    const rv = this.withReview(k, ready.runnable, input.supplied);
+    for (const e of ready.runnable) if (rv.plan.blocked.has(e.localCaseId)) ready.skipped.push({ localCaseId: e.localCaseId, outcome: 'Blocked', reason: rv.plan.blocked.get(e.localCaseId)! });
+    ready.runnable = rv.usable;
+    if (!ready.runnable.length) throw new ExecutionError('invalid-state', `No approved case is ready to execute: ${ready.skipped.map((s) => `${s.localCaseId}: ${s.reason}`).join(' | ')}`);
+    const supplied = this.resolveSuppliedFor(input.actor, rv.supplied, ready.runnable, env, policy, literals, declared);
     const scrub = (s: string) => scrubCredentials(maskSupplied(s, supplied), literals);
     const out = (line: string) => this.deps.out?.(scrub(line));
+    // The execution data-scope guardrail: policy text shipped with the code, resolved from the source repository root (never the working folder).
+    const executionDataGuardrail = readFileSync(path.join(SOURCE_REPO_ROOT, 'src', 'gatekeeper', 'core', 'execution', 'EXECUTION_DATA_GUARDRAIL.md'), 'utf8');
 
     // ---------------------------------------------------------------- attempt record
     const t0 = this.now().getTime();
@@ -251,7 +309,7 @@ export class ExecutionEngine {
       };
       doc.attempts.push(attempt);
       writeJsonAtomic(this.file(k, 'execution-results.json'), ExecutionResults.parse(doc));
-      appendAudit(this.file(k, 'audit.jsonl'), { at: attempt.startedAt, actor: input.actor, action: 'execution-started', workspaceRevision: plan.revision, details: { attemptId: attempt.attemptId, cases: selection, environment: plan.environment, retryOf: attempt.retryOf, planSha256, ...(supplied.length ? { suppliedData: supplied.map((x) => ({ name: x.name, kind: x.kind, masked: x.masked, sha256: x.sha256 })) } : {}) } });
+      appendAudit(this.file(k, 'audit.jsonl'), { at: attempt.startedAt, actor: input.actor, action: 'execution-started', workspaceRevision: plan.revision, details: { attemptId: attempt.attemptId, cases: selection, environment: plan.environment, retryOf: attempt.retryOf, planSha256, ...(supplied.length ? { suppliedData: supplied.map((x) => ({ name: x.name, kind: x.kind, masked: x.masked, sha256: x.sha256, ...(x.reviewDataId ? { origin: 'review', reviewDataId: x.reviewDataId } : {}) })) } : {}), ...(rv.plan.rows.length ? { reviewData: rv.plan.rows.map((r) => ({ localCaseId: r.localCaseId, name: r.name, dataId: r.dataId, state: r.state })) } : {}) } });
     });
     const attemptId = attempt.attemptId;
     const evDir = this.file(k, 'evidence', attemptId);
@@ -259,7 +317,15 @@ export class ExecutionEngine {
     mkdirSync(evDir, { recursive: true });
     mkdirSync(logDir, { recursive: true });
 
+    // The execution log (stage L1): written only by GateKeeper, from what the gateway saw. Records an earlier crashed attempt left open are closed first.
+    const execLog = new ExecutionLogWriter(this.file(k, EXECUTION_LOG_FILE), { project: project.id, storyId: k.storyId, runId: k.runId, executionId: k.executionId }, scrub, this.now);
+    execLog.closeOpen();
+
     const event = (e: Record<string, unknown>) => appendFileSync(this.file(k, 'execution-events.jsonl'), `${JSON.stringify({ at: this.now().toISOString(), attemptId, ...e })}\n`, 'utf8');
+    if (rv.plan.rows.length) {
+      event({ type: 'review-data', rows: rv.plan.rows.map((r) => ({ localCaseId: r.localCaseId, name: r.name, dataId: r.dataId, state: r.state, reason: scrub(r.reason) })) });
+      for (const r of rv.plan.rows.filter((x) => x.state !== 'supplied' && x.state !== 'overridden')) out(`Test data ${r.state}: ${r.localCaseId} "${r.name}"${r.dataId ? ` (${r.dataId})` : ''}. ${r.reason}`);
+    }
     const save = async () => {
       attempt.usage.elapsedMs = this.now().getTime() - t0;
       attempt.counts = countOutcomes(attempt.cases);
@@ -328,6 +394,8 @@ export class ExecutionEngine {
     const mcpOut = path.join(os.tmpdir(), `sm1-playwright-${playwrightRunId}`);
     try {
       if (plan.browserChannel === 'msedge' && !edge) { await finishBlocked('Microsoft Edge is not installed; it is mandatory for SM1 execution (no fallback browser).'); return attempt; }
+      // One authentication mode: the trusted checkpoint signs in automatically. Without it nothing starts and no manual sign-in is offered.
+      try { requireAutoSignIn(bcfg); } catch (error) { await finishBlocked((error as Error).message); return attempt; }
       try { unlock = (this.deps.lockProfile ?? lockProfile)(bcfg.profileDir); } catch (error) { await finishBlocked(`Browser profile in use: ${(error as Error).message}`); return attempt; }
       try {
         server = await (this.deps.startServer ?? startBrowserServer)({
@@ -343,22 +411,25 @@ export class ExecutionEngine {
       if (missing.length) { await finishBlocked(`Playwright MCP lacks required tools: ${missing.join(', ')}.`); return attempt; }
 
       const emailState = { entered: false };
+      // Automated sign-in: at most one attempt per case; a second sign-in need in the same case is not retried and the case stays Blocked.
+      const autoUsed = new Set<string>();
       const app = (e: PlanCaseEntry): AppTarget | null => (Object.prototype.hasOwnProperty.call(bcfg.apps, e.application) ? bcfg.apps[e.application] : null);
       const authWait = async (target: AppTarget, why: string): Promise<AuthObservation> => {
         const w0 = this.now().getTime();
         const obs = await waitForApplication(c, target, {
-          appHosts: bcfg.appHosts, allowManual: true, waitMs: bcfg.authWaitMs, ssoEmail: bcfg.ssoEmail, prefillSsoEmail: bcfg.prefillSsoEmail,
+          appHosts: bcfg.appHosts, allowManual: false, waitMs: bcfg.authWaitMs, ssoEmail: bcfg.ssoEmail, prefillSsoEmail: bcfg.prefillSsoEmail, autoSignIn: bcfg.autoSignIn, identityProviderHosts: bcfg.identityProviderHosts,
           now: () => this.now().getTime(), sleep: this.sleep, emailState, signal: input.signal,
           notify: {
             error: (m) => { event({ type: 'auth-error', app: target.key, message: scrub(m) }); out(`Sign-in error: ${m}`); },
             info: (t, d) => { event({ type: 'auth-info', app: target.key, message: scrub(`${t} (${d})`) }); out(`${t} (${d})`); },
-            action: (m) => { attempt.blockers = [...attempt.blockers.filter((b) => !b.startsWith('ACTION:')), `ACTION: ${scrub(m)}`]; event({ type: 'auth-action', app: target.key, message: scrub(m) }); out(`ACTION REQUIRED: ${m}`); void save(); },
+            action: () => undefined, // never called: execution has no manual sign-in step
+
           },
         });
         attempt.usage.authWaitMs += this.now().getTime() - w0;
         attempt.blockers = attempt.blockers.filter((b) => !b.startsWith('ACTION:'));
-        attempt.auth.push({ app: target.key, outcome: obs.outcome, signInRequired: obs.signInRequired, manualStep: obs.manualStep, ssoEmailEntered: obs.ssoEmailEntered, durationMs: obs.durationMs, note: why });
-        event({ type: 'auth', app: target.key, outcome: obs.outcome, signInRequired: obs.signInRequired, reason: why });
+        attempt.auth.push({ app: target.key, outcome: obs.outcome, signInRequired: obs.signInRequired, manualStep: obs.manualStep, ssoEmailEntered: obs.ssoEmailEntered, durationMs: obs.durationMs, note: why, autoSignIn: obs.autoSignIn, autoSignInReason: obs.autoSignInReason });
+        event({ type: 'auth', app: target.key, outcome: obs.outcome, signInRequired: obs.signInRequired, reason: why, autoSignIn: obs.autoSignIn });
         return obs;
       };
 
@@ -372,7 +443,7 @@ export class ExecutionEngine {
         await c.callTool('browser_navigate', { url: target.url });
         const obs = await authWait(target, 'pre-check before the first case');
         authOk.set(key, obs.outcome === 'authenticated');
-        if (obs.signInRequired && obs.outcome === 'authenticated') out(`INFO: ${target.label} needed its own sign-in; it was completed by the person and the session is reused.`);
+        if (obs.signInRequired && obs.outcome === 'authenticated') out(`INFO: ${target.label} needed its own sign-in; it was completed automatically and the session is reused.`);
       }
 
       // Dependency order: plan order, prerequisites first.
@@ -436,8 +507,12 @@ export class ExecutionEngine {
             event({ type: 'gateway', localCaseId: e.localCaseId, ...ge, reason: scrub(ge.reason) });
             if (ge.actionId && attempt.current?.actionId !== ge.actionId) { attempt.current = { localCaseId: e.localCaseId, phase: 'running', actionId: ge.actionId }; void save(); }
           },
-          authCheckpoint: async (why) => { attempt.current = { localCaseId: e.localCaseId, phase: 'waiting for sign-in', actionId: null }; await save(); return (await authWait(target, `${why} (${e.localCaseId})`)).outcome === 'authenticated'; },
+          authCheckpoint: async (why) => { if (bcfg.autoSignIn) { if (autoUsed.has(e.localCaseId)) return false; autoUsed.add(e.localCaseId); } attempt.current = { localCaseId: e.localCaseId, phase: 'signing in', actionId: null }; await save(); return (await authWait(target, `${why} (${e.localCaseId})`)).outcome === 'authenticated'; },
           locateScreenshot: (name) => findFile(mcpOut, name),
+          onAction: {
+            begin: (i) => execLog.begin({ attemptId, localCaseId: e.localCaseId, ...i }),
+            end: (handle, r) => execLog.end(handle, r),
+          },
         }, this.now);
         const gw = await serveGateway(gateway);
         let session: BrowserSessionResult | null = null;
@@ -461,8 +536,9 @@ export class ExecutionEngine {
                 application: target.label, applicationUrl: target.url, browser: browserLabel(plan.browserChannel), maxBrowserCalls: bcfg.maxToolCalls, startPage: safeLocation(here?.url ?? null),
               },
               testCase: { localCaseId: wc.localCaseId, revision: wc.revision, title: wc.case.title, preconditions: wc.case.preconditions, steps: wc.case.steps, requirementRefs: requirementRefs(e) },
-              planEntry: sessionEntry(e, approvedIds, caseSupplied.map((x) => x.name)),
+              planEntry: sessionEntry(e, approvedIds, caseSupplied.map((x) => x.name), declared),
               applicationKnowledge: applicationKnowledge(project),
+              executionDataGuardrail,
             }),
             schema: agentReportJsonSchema(),
             maxToolCalls: bcfg.maxToolCalls,
@@ -478,6 +554,7 @@ export class ExecutionEngine {
           sessionError = scrub((error as Error).message).slice(0, 300);
         } finally {
           await gw.close();
+          execLog.closeOpen({ attemptId, localCaseId: e.localCaseId });
         }
         attempt.usage.sessions += 1;
         attempt.usage.costUsd += session?.costUsd ?? 0;
@@ -488,6 +565,8 @@ export class ExecutionEngine {
         const failure = sessionError ?? session?.failure ?? (report ? null : parsed.success ? `the report names ${parsed.data.localCaseId}, not ${e.localCaseId}` : `invalid report (${parsed.error.issues.slice(0, 3).map((x) => `${x.path.join('.')}: ${x.message}`).join('; ')})`);
         const evidenceIds = new Set(gateway.state.evidenceIds);
         const d = deriveOutcome({ entry: e, report, sessionFailure: failure, evidenceIds, writes: gateway.state.writes, authFailed: gateway.state.authFailed, cancelled: Boolean(input.signal?.aborted) });
+
+        execLog.linkAssertions(attemptId, e.localCaseId, d.assertions);
 
         // Amendment proposals (never performed): recorded for a person to accept or decline.
         const amendments = report?.amendments.length ? await this.plans.proposeAmendments(k, attemptId, e.localCaseId, report.amendments.map((p) => ({ ...p, description: scrub(p.description), inputAndScope: scrub(p.inputAndScope), reason: scrub(p.reason) }))) : [];
@@ -557,12 +636,12 @@ export class ExecutionEngine {
 const SUPPLIED_USAGE = 'An authorized reviewer supplied this value for this attempt. Write the value exactly as given (the <supplied:...> token), for example as the url of browser_navigate or the text of an input, in a call of an action that lists this data in dataRefs. The trusted gateway substitutes the real value; responses show the token instead of the value.';
 
 /** The plan entry as an execution session sees it: approval state per action, no approval bookkeeping. */
-function sessionEntry(e: PlanCaseEntry, approvedIds: string[], suppliedNames: string[] = []) {
+function sessionEntry(e: PlanCaseEntry, approvedIds: string[], suppliedNames: string[] = [], declared = false) {
   return {
     localCaseId: e.localCaseId, application: e.application, functionalArea: e.functionalArea, preconditions: e.preconditions,
     requiredData: e.requiredData.map((d) => (suppliedNames.includes(d.name)
       ? { name: d.name, purpose: d.purpose, source: d.source, value: suppliedToken(d.name), confirmedSynthetic: true, suppliedForThisAttempt: true, usage: SUPPLIED_USAGE }
-      : { name: d.name, purpose: d.purpose, source: d.source, value: d.value, confirmedSynthetic: d.confirmation !== null })),
+      : { name: d.name, purpose: d.purpose, source: d.source, value: d.value, confirmedSynthetic: d.confirmation !== null || (declared && CONFIRMABLE_SOURCES.includes(d.source) && !neverConfirmable(d)) })),
     actions: e.actions.map((a) => ({
       actionId: a.actionId, ordinal: a.ordinal, sourceStep: a.sourceStep, kind: a.kind, description: a.description, target: a.target, locatorStrategy: a.locatorStrategy,
       dataRefs: a.dataRefs, sideEffects: a.sideEffects, dependsOn: a.dependsOn, isCleanup: a.isCleanup, approved: approvedIds.includes(a.actionId),

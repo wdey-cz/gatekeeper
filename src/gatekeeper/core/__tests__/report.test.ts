@@ -48,19 +48,6 @@ function tree(dir: string, skip: (rel: string) => boolean = () => false): Record
   return out;
 }
 
-/** An analysis-only run: discovery and analysis, manifest stage "analyze", no design. */
-function analysisOnly() {
-  const { root, config } = newRepo();
-  const dir = writeRun(config, RUN_A, { stage: 'analyze' });
-  for (const f of ['test-cases.json', 'coverage.json', 'review.json']) rmSync(path.join(dir, f), { force: true });
-  const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-  m.files = m.files.filter((f: Json) => ['discovery.json', 'analysis.json'].includes(f.name));
-  delete m.stages;
-  delete m.command;
-  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(m));
-  return { root, config, dir };
-}
-
 /** A generated design with one or two attempts of known outcomes. */
 async function withAttempts(...sets: Array<{ id: string; outcomes: Array<[string, 'Passed' | 'Failed' | 'Blocked' | 'NotExecuted' | 'NotAutomatable']>; retryOf?: string }>): Promise<RpEnv> {
   const e = await rpSetup();
@@ -72,18 +59,10 @@ async function withAttempts(...sets: Array<{ id: string; outcomes: Array<[string
 // ------------------------------------------------------------------ partial workflows (1–5)
 
 describe('report: partial workflows', () => {
-  it('1. an analysis-only run reports analysis and marks every later stage as not performed', () => {
-    const { config } = analysisOnly();
-    const m = collect(config, { storyId: STORY, runId: RUN_A });
-    assert.equal(m.analysis.state, 'available');
-    for (const s of ['design', 'coverage', 'review'] as const) assert.equal(m[s].state, 'not-performed', s);
-    assert.equal(m.execution.state, 'not-performed');
-    assert.equal(metric(m, 'Generated test cases')!.value, null);
-    assert.equal(metric(m, 'Generated test cases')!.note, 'Not performed');
-    assert.equal(metric(m, 'Passed')!.value, null);
-    const t = text(renderReportHtml(m));
-    assert.match(t, /Not performed\./);
-    assert.match(t, /analysis-only run/);
+  it('1. a run that has not completed every stage (analysis only) has no report: reports need a completed generation run', () => {
+    const { config } = newRepo();
+    writeRun(config, RUN_A, { stage: 'analyze' });
+    assert.throws(() => collect(config, { storyId: STORY, runId: RUN_A }), code('not-found'));
   });
 
   it('2. a generated design without a review workspace is reported as not reviewed', () => {
@@ -238,29 +217,27 @@ describe('report: publications', () => {
 // ------------------------------------------------------------------ record validation (16–20)
 
 describe('report: record validation and selection', () => {
-  it('16. missing optional records (review, evidence index, coverage) are reported as not available', async () => {
+  it('16. a failed review means no report; a missing evidence index is reported as not available', async () => {
     const { config } = newRepo();
     writeRun(config, RUN_A, { review: null });
-    const m = collect(config, { storyId: STORY, runId: RUN_A });
-    assert.equal(m.review.state, 'not-available');
-    assert.equal(m.design.state, 'available');
+    assert.throws(() => collect(config, { storyId: STORY, runId: RUN_A }), code('not-found'), 'a failed independent review means the run is not complete');
     const e = await rpSetup();
     e.writeAttempts([attempt('X001', 'completed', [caseResult('TC-001', 'Passed')])]);
     assert.equal(existsSync(path.join(e.dir, 'evidence-index.json')), false);
     const x = collect(e.config, scopeOf(e, 'X001'));
     assert.equal(x.execution.state === 'available' && x.execution.value.selected!.evidence.length, 0);
-    assert.equal(x.coverage.state, 'invalid', 'the shared fixture coverage record has no matrix shape');
+    assert.equal(x.coverage.state, 'available', 'coverage is recorded with the test generation output');
   });
 
   it('17. invalid required records are withheld or refused, never repaired', async () => {
     const { config } = newRepo();
     const dir = writeRun(config, RUN_A);
-    const tc = path.join(dir, 'test-cases.json');
+    const tc = path.join(dir, 'stages', 'test_generation', 'output.json');
     writeFileSync(tc, readFileSync(tc, 'utf8').replace('Synthetic case', 'Tampered case'));
     const before = readFileSync(tc, 'utf8');
     const m = collect(config, { storyId: STORY, runId: RUN_A });
     assert.equal(m.design.state, 'invalid');
-    assert.ok(m.issues.some((i) => /do not match the manifest hashes: test-cases.json/.test(i)));
+    assert.ok(m.issues.length > 0, 'the tampered stage output is reported');
     assert.equal(readFileSync(tc, 'utf8'), before);
     const e = await reportSetup();
     writeFileSync(path.join(e.dir, 'execution-results.json'), '{"schemaVersion":"1.0"');
@@ -270,7 +247,7 @@ describe('report: record validation and selection', () => {
   it('18. wrong-project artifacts are refused', () => {
     const { config } = newRepo();
     const dir = writeRun(config, RUN_A);
-    const mf = path.join(dir, 'manifest.json');
+    const mf = path.join(dir, 'run.json');
     writeFileSync(mf, JSON.stringify({ ...JSON.parse(readFileSync(mf, 'utf8')), gatekeeperProject: 'sandbox' }));
     assert.throws(() => collect(config, { storyId: STORY, runId: RUN_A }), (e: unknown) => e instanceof ReportError && e.code === 'invalid-state' && /sandbox/.test(e.message));
   });
@@ -305,20 +282,16 @@ describe('report: record validation and selection', () => {
 // ------------------------------------------------------------------ sanitization (21)
 
 describe('report: sanitization', () => {
+  const SECRETISH = ['jane.doe@example.com', 'Bearer abcdefghijklmnopqrstuvwxyz012345', '0123456789abcdef0123456789abcdef01234567', 'C:\\Users\\jdoe\\secrets\\notes.txt', '\\\\fileserver\\share\\plan.docx', '/home/jdoe/notes.txt'];
+  // The dossier root item of the synthetic run gets sensitive-looking text before the run is stored.
+  const mutateRoot = (d: Json): void => {
+    const root = d.items.find((i: Json) => i.id === STORY);
+    root.title = `Widget for ${SECRETISH[0]}`;
+    root.description = { raw: '<div>x</div>', text: `Contact ${SECRETISH[0]} with ${SECRETISH[1]}; token ${SECRETISH[2]}; files ${SECRETISH[3]} ${SECRETISH[4]} ${SECRETISH[5]}; see https://dev.azure.com/ExampleOrg/x` };
+  };
   it('21. emails, tokens, local paths, test data values and reviewer identities never reach the report', async () => {
-    const e = await rpSetup();
-    const secretish = ['jane.doe@example.com', 'Bearer abcdefghijklmnopqrstuvwxyz012345', '0123456789abcdef0123456789abcdef01234567', 'C:\\Users\\jdoe\\secrets\\notes.txt', '\\\\fileserver\\share\\plan.docx', '/home/jdoe/notes.txt'];
-    const dir = path.join(e.config.artifactRoot, String(STORY), RUN_A);
-    // Rewrite the dossier root item with sensitive-looking text and re-pin its manifest hash.
-    const disc = JSON.parse(readFileSync(path.join(dir, 'discovery.json'), 'utf8'));
-    const root = disc.items.find((i: Json) => i.id === STORY);
-    root.title = `Widget for ${secretish[0]}`;
-    root.description = { raw: '<div>x</div>', text: `Contact ${secretish[0]} with ${secretish[1]}; token ${secretish[2]}; files ${secretish[3]} ${secretish[4]} ${secretish[5]}; see https://dev.azure.com/ExampleOrg/x` };
-    const t = JSON.stringify(disc, null, 2);
-    writeFileSync(path.join(dir, 'discovery.json'), t);
-    const mf = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    mf.files = mf.files.map((f: Json) => (f.name === 'discovery.json' ? { ...f, sha256: createHash('sha256').update(t, 'utf8').digest('hex') } : f));
-    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(mf));
+    const e = await rpSetup({}, { mutateDossier: (d) => mutateRoot(d) });
+    const secretish = SECRETISH;
     writeTwoAttempts(e);
 
     const render = fakeRenderer();
