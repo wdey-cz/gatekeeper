@@ -16,6 +16,7 @@ import { listRuns, type LoadedRun } from './runs';
 import { assertPublicationId, hashOf, newPublicationId, readJsonIfExists, sha256, within, writeJsonExclusive } from './store';
 import { blockingGlobalFindings, caseBlockingFindings, WorkspaceError, WorkspaceService, type WorkingCase, type Workspace } from './workspace';
 import { localCaseReferences, localReferencesIn } from '../validation/testDesign';
+import { isSkipUnder, isWarningUnder, NOTHING_TO_PUBLISH, pendingDecisions, type PublicationPolicy } from './policy';
 
 export const PLAN_SCHEMA_VERSION = '1.0';
 export const WRITE_TOOL = `${ADO_TOOL_PREFIX}wit_work_item_write`;
@@ -75,6 +76,18 @@ export const PublicationPlan = z.object({
    * built against. Absent on historical plans, which predate destination selection.
    */
   adoTarget: z.object({ revision: z.number().int().positive(), contentSha256: z.string().regex(/^[0-9a-f]{64}$/), planId: z.number().int().positive(), suiteId: z.number().int().positive(), suitePath: z.string() }).strict().optional(),
+  /**
+   * The publication policy this plan was built under (see policy.ts). Absent means the standard policy, so historical
+   * plans and their hashes are unchanged.
+   */
+  policy: z.literal('simplified').optional(),
+  /** Explicit decisions of the person publishing (simplified policy only). Part of the plan and of its hash. */
+  decisions: z.object({ crossProjectLink: z.object({ required: z.boolean(), confirmed: z.boolean() }).strict().optional() }).strict().optional(),
+  /**
+   * Mandatory fields of the destination project's Test Case type that the new cases need (simplified policy only). `cases`
+   * lists the cases that had no value of their own; `value` is the single value the person supplied for all of them.
+   */
+  mandatoryFields: z.array(z.object({ referenceName: z.string(), name: z.string(), allowedValues: z.array(z.string()), cases: z.array(z.string()), value: z.string().nullable() }).strict()).optional(),
   configurations: z.object({ source: z.string(), ids: z.array(z.number().int()) }),
   conventions: z.object({ sampledCaseIds: z.array(z.number().int()), sampleSources: z.array(z.string()), relationship: z.object({ rel: z.string().nullable(), counts: z.record(z.string(), z.number()), source: z.enum(['observed', 'default']).nullable().optional() }), values: z.record(z.string(), z.array(z.object({ value: z.string(), count: z.number() }))) }),
   cases: z.array(PlanCase),
@@ -191,7 +204,7 @@ export class PublicationPlanner {
   }
 
   /** Builds and stores a publication plan. Reads only; writes nothing to Azure DevOps. */
-  async build(input: { storyId: number; runId?: string; request: DestinationRequest; actor: string }): Promise<PublicationPlan> {
+  async build(input: { storyId: number; runId?: string; request: DestinationRequest; actor: string; policy?: PublicationPolicy; crossProjectLink?: boolean; fieldValues?: Record<string, string>; replaceFieldValues?: boolean }): Promise<PublicationPlan> {
     const { config, tmConfig, client, tm, workspaces, registry } = this.d;
     const runId = selectRun(config.artifactRoot, input.storyId, workspaces, input.runId);
     const ws = workspaces.read(input.storyId, runId);
@@ -199,7 +212,12 @@ export class PublicationPlanner {
     const run = workspaces.loadRun(input.storyId, runId);
     const blockers: Blocker[] = [];
     const warnings: string[] = [];
-    const block = (code: string, message: string, localCaseId: string | null = null): void => { blockers.push({ code, message, localCaseId }); };
+    const policy: PublicationPolicy = input.policy ?? 'standard';
+    const simplified = policy === 'simplified';
+    // Under the simplified policy some conditions are warnings (policy.ts); everything else still blocks.
+    const block = (code: string, message: string, localCaseId: string | null = null): void => {
+      if (isWarningUnder(policy, code)) warnings.push(isSkipUnder(policy, code) ? `${message} This case is left out of the plan.` : message); else blockers.push({ code, message, localCaseId });
+    };
 
     // The run's selected destination: re-read from Azure DevOps (a changed plan name or suite path is refused), and the
     // bound configuration must be exactly that selection.
@@ -212,7 +230,7 @@ export class PublicationPlanner {
     await tm.verifyPlan();
     const hierarchy = await tm.getHierarchy();
     warnings.push(...hierarchy.warnings);
-    const storyLive = await client.getWorkItemWithRelations(input.storyId).catch((error: Error) => { block('story-unreadable', `Story ${input.storyId} could not be read live: ${client.redact(error.message)}`); return null; });
+    const storyLive = await client.getWorkItemWithRelations(input.storyId).catch((error: Error) => { block('story-unreadable', `Story ${input.storyId} could not be read live: ${client.redact(error.message)}${simplified ? ' The story relationship cannot be verified before publishing; the link is attempted and verified afterwards, and is never reported as created unless it is read back.' : ''}`); return null; });
     const liveRevision = storyLive?.rev ?? null;
     const analysedRevision = ws.source.rootRevision;
     const reassessed = ws.storyReassessment?.toRevision ?? null;
@@ -220,7 +238,8 @@ export class PublicationPlanner {
       block('story-changed', `Story ${input.storyId} is at revision ${liveRevision}, but the cases were designed from revision ${analysedRevision}${reassessed ? ` (reassessed for ${reassessed})` : ''}. Review the changes and record a reassessment (sm1:workspace reassess --revision ${liveRevision}), or run a fresh analysis and generation. Nothing is regenerated automatically.`);
     }
     const storyProject = storyLive ? String(storyLive.fields['System.TeamProject'] ?? '') || null : null;
-    if (storyProject && storyProject.toLowerCase() !== tmConfig.project.toLowerCase()) warnings.push(`The story is in project ${storyProject}; the destination plan is in project ${tmConfig.project}. Links will cross projects.`);
+    const crossProject = Boolean(storyProject && storyProject.toLowerCase() !== tmConfig.project.toLowerCase());
+    if (crossProject) warnings.push(`The story is in project ${storyProject}; the destination plan is in project ${tmConfig.project}. Links will cross projects.${simplified && !input.crossProjectLink ? ' This needs your explicit confirmation before the plan can be approved.' : ''}`);
 
     // Destination.
     const application = run.dossier.items.find((i) => i.id === input.storyId)?.product ?? null;
@@ -241,9 +260,13 @@ export class PublicationPlanner {
 
     // Conventions from existing cases in the destination (and its parent).
     const sampleSuites = [destination.suite?.id, destination.proposedSuite?.parentId, destination.parentSuite?.id].filter((x): x is number => typeof x === 'number');
+    const noConventions = (why: string): FieldConventions => ({ sampledCaseIds: [], sampleSources: [], values: {}, relationship: { rel: null, counts: {}, evidence: [] }, warnings: [why] }) as FieldConventions;
+    const learn = (): Promise<FieldConventions> => learnConventions(client, { planId: hierarchy.plan.id, suiteIds: [...new Set(sampleSuites)], storyId: input.storyId, sample: config.publish.sampleCases, fields: this.conventionFields() });
+    // The conventions include the story's own links. When the story is unreadable (a warning under the simplified policy)
+    // they cannot be learned, so none are assumed.
     const conventions = sampleSuites.length
-      ? await learnConventions(client, { planId: hierarchy.plan.id, suiteIds: [...new Set(sampleSuites)], storyId: input.storyId, sample: config.publish.sampleCases, fields: this.conventionFields() })
-      : { sampledCaseIds: [], sampleSources: [], values: {}, relationship: { rel: null, counts: {}, evidence: [] }, warnings: ['No suite to learn conventions from.'] } as FieldConventions;
+      ? await (simplified && !storyLive ? learn().catch((): FieldConventions => noConventions('Conventions could not be learned because the story could not be read; none are assumed.')) : learn())
+      : noConventions('No suite to learn conventions from.');
     warnings.push(...conventions.warnings);
     // Generated cases are always linked to the story: by the observed convention when it is clear, otherwise
     // by the configured default (SM1_DEFAULT_LINK_TYPE). The default never overrides clear evidence, and it
@@ -348,7 +371,7 @@ export class PublicationPlanner {
         blockLocalReferences(wc.localCaseId, localCaseReferences(c, 'create'), 'create');
         const fields = this.createFields(wc, run, conventions, marker, { author, storyId: input.storyId, generationRunId: runId, localCaseId: wc.localCaseId, caseRevision: wc.revision, contentHash: wc.contentHash, publicationId: 'PENDING' }, omit);
         cases.push({ ...base, action: 'create', adoTestCaseIds: [], create: { tool: WRITE_TOOL, input: { action: 'create', project: tmConfig.project, workItemType: 'Test Case', fields } }, relationship: relFor([], true), suiteAssignment: destination.mode === 'new' ? 'after-suite-creation' : 'add' });
-        if (!rel || !mcpLinkType) block('relationship-unknown', `${wc.localCaseId}: no story relationship convention was established from existing cases and no usable default is configured (SM1_DEFAULT_LINK_TYPE); the new case could not be linked.`, wc.localCaseId);
+        if (!rel || !mcpLinkType) block('relationship-unknown', `${wc.localCaseId}: no story relationship convention was established from existing cases and no usable default is configured (SM1_DEFAULT_LINK_TYPE); ${simplified ? 'the new case will be published WITHOUT a link to the story, and no link will be created' : 'the new case could not be linked'}.`, wc.localCaseId);
         continue;
       }
 
@@ -399,6 +422,9 @@ export class PublicationPlanner {
     for (const [field, whys] of omittedFields) warnings.push(`${field} is not set on new cases: ${[...whys].join('; ')}.`);
     if (cases.length === 0) block('nothing-to-publish', 'No approved case is ready for publication. Approve cases first (sm1:workspace approve).');
 
+    // Mandatory fields of the destination project (simplified policy): the only policy blockers besides the destination.
+    const mandatoryFields = simplified ? await this.mandatoryFields(cases, input, warnings, block) : undefined;
+
     const publicationId = newPublicationId(this.now());
     for (const pc of cases) if (pc.create) {
       // Provenance names the publication; rebuild the description now that the ID is known.
@@ -416,6 +442,7 @@ export class PublicationPlanner {
       adoTarget: { revision: selection.revision, contentSha256: selection.contentSha256, planId: selection.content.planId, suiteId: selection.content.suiteId, suitePath: selection.content.suitePath },
       configurations,
       conventions: { sampledCaseIds: conventions.sampledCaseIds, sampleSources: conventions.sampleSources, relationship: { rel, counts: conventions.relationship.counts, source: relSource }, values: conventions.values },
+      ...(simplified ? { policy: 'simplified' as const, ...(mandatoryFields ? { mandatoryFields } : {}), decisions: { crossProjectLink: { required: crossProject, confirmed: crossProject && input.crossProjectLink === true } } } : {}),
       cases, excluded, notIncluded, blockers, warnings,
       writes: {
         suiteCreation: destination.mode === 'new',
@@ -428,6 +455,50 @@ export class PublicationPlanner {
     };
     writeJsonExclusive(within(this.dir(input.storyId, publicationId), 'publication-plan.json'), PublicationPlan.parse(plan));
     return plan;
+  }
+
+  /**
+   * Reads the destination project's required fields of the Test Case type and makes sure every new case has a value for
+   * each (simplified policy). A value the person supplied once applies to every new case that has none of its own;
+   * with `replaceFieldValues` it also replaces values the cases already carry. Fields the system manages (System.*) and
+   * fields with a default are not asked for. Missing or invalid values are blockers; a failed read is a warning, because
+   * Azure DevOps itself then decides when the cases are created.
+   */
+  private async mandatoryFields(cases: PlanCase[], input: { fieldValues?: Record<string, string>; replaceFieldValues?: boolean }, warnings: string[], block: (code: string, message: string, localCaseId?: string | null) => void): Promise<PublicationPlan['mandatoryFields']> {
+    const creating = cases.filter((c) => c.create);
+    if (creating.length === 0) return undefined;
+    let defs: Awaited<ReturnType<AdoClient['getWorkItemTypeFields']>>;
+    try { defs = await this.d.client.getWorkItemTypeFields('Test Case'); } catch (error) {
+      warnings.push(`The mandatory fields of the Test Case type in project ${this.d.tmConfig.project} could not be read (${this.d.client.redact((error as Error).message)}); Azure DevOps will check them when the cases are created.`);
+      return undefined;
+    }
+    const supplied = input.fieldValues ?? {};
+    const required = defs.filter((f) => f.alwaysRequired && !f.referenceName.startsWith('System.') && (f.defaultValue === undefined || f.defaultValue === null || f.defaultValue === ''));
+    const out: NonNullable<PublicationPlan['mandatoryFields']> = [];
+    for (const f of required) {
+      const name = f.name ?? f.referenceName;
+      const allowed = (f.allowedValues ?? []).filter((v): v is string => typeof v === 'string');
+      const value = supplied[f.referenceName] ?? null;
+      const fieldsOf = (c: PlanCase) => c.create!.input.fields as Array<z.infer<typeof FieldValue>>;
+      const lacking = creating.filter((c) => !fieldsOf(c).some((x) => x.name === f.referenceName));
+      const entry = { referenceName: f.referenceName, name, allowedValues: allowed, cases: lacking.map((c) => c.localCaseId), value };
+      if (value !== null && allowed.length && !allowed.includes(value)) {
+        block('mandatory-field-invalid', `"${value}" is not an allowed value of the mandatory field ${name} (${f.referenceName}). Allowed: ${allowed.join(', ')}.`);
+        out.push(entry);
+        continue;
+      }
+      for (const c of creating) {
+        const fields = fieldsOf(c);
+        const at = fields.findIndex((x) => x.name === f.referenceName);
+        if (value !== null && at < 0) fields.push({ name: f.referenceName, value });
+        else if (value !== null && at >= 0 && input.replaceFieldValues) fields[at] = { name: f.referenceName, value };
+      }
+      if (lacking.length && value === null) block('mandatory-field-missing', `The mandatory field ${name} (${f.referenceName}) has no value for ${lacking.length} case(s): ${lacking.map((c) => c.localCaseId).join(', ')}. Provide one value; it is applied to all of them.`);
+      if (lacking.length || (value !== null && input.replaceFieldValues)) out.push(entry);
+    }
+    const unused = Object.keys(supplied).filter((k) => !required.some((f) => f.referenceName === k));
+    if (unused.length) warnings.push(`Value(s) supplied for ${unused.join(', ')} were ignored: not a mandatory field of the Test Case type.`);
+    return out;
   }
 
   private titleOf(e: RegistryEntry): string {
@@ -496,6 +567,9 @@ export class PublicationPlanner {
     const { plan, sha256: actual } = this.readPlan(input.storyId, input.publicationId);
     if (actual !== input.planSha256) throw new PublicationError('stale', `The plan hash does not match (expected ${input.planSha256.slice(0, 12)}, plan is ${actual.slice(0, 12)}). Review the current plan before approving.`);
     if (plan.blockers.length) throw new PublicationError('blocked', `The plan has ${plan.blockers.length} blocker(s) and cannot be approved: ${plan.blockers.map((b) => b.message).join(' | ')}`);
+    const pending = pendingDecisions(plan);
+    if (pending.length) throw new PublicationError('blocked', `The plan needs a decision before it can be approved: ${pending.join(' ')}`, { code: 'decision-required', decisions: pending });
+    if (plan.policy === 'simplified' && plan.cases.length === 0) throw new PublicationError('blocked', NOTHING_TO_PUBLISH, { code: 'nothing-to-publish' });
     const extendTargets = plan.cases.filter((c) => c.action === 'extend').map((c) => c.extend!.adoTestCaseId);
     const linkTargets = plan.cases.filter((c) => c.relationship.status === 'needs-approval').flatMap((c) => c.relationship.targets);
     for (const id of input.extendIds ?? []) if (!extendTargets.includes(id)) throw new PublicationError('invalid', `ADO ${id} is not an extension target in this plan.`);

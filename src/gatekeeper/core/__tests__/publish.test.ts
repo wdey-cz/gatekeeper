@@ -596,6 +596,33 @@ describe('publication execution', () => {
     await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), /Story 1001 changed/);
   });
 
+  it('publishes a story that lives in another project: the plan warns, every write names the destination project and the link is verified', async () => {
+    const h = harness();
+    h.fake.items.get(STORY)!.fields['System.TeamProject'] = 'SourceProject';
+    await ready(h, RUN_A, ['TC-001']);
+    const plan = await approvedPlan(h, { request: {}, suiteCreation: true });
+    assert.ok(plan.warnings.some((w) => /The story is in project SourceProject; the destination plan is in project ExampleProject\. Links will cross projects\./.test(w)));
+    assert.deepEqual(plan.blockers, [], 'a story in another project is a warning, not a blocker');
+    assert.equal(plan.story.project, 'SourceProject');
+    assert.equal(plan.destination.project, 'ExampleProject');
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.equal(r.status, 'complete', JSON.stringify(r.errors));
+    assert.equal(r.cases[0].outcome, 'published');
+    assert.equal(r.cases[0].verification, 'verified');
+    // Every operation sent for writing names the destination project, never the story's.
+    const sent = h.writer.sessions.flat();
+    assert.ok(sent.length > 0);
+    assert.ok(sent.every((o) => (o.input as Json).project === 'ExampleProject'), JSON.stringify(sent.map((o) => (o.input as Json).project)));
+    // The new case is linked to the story and sits in the child suite created under the selected parent.
+    const created = [...h.fake.items.keys()].filter((id) => id >= 7000);
+    assert.equal(created.length, 1);
+    assert.ok(h.fake.items.get(created[0])!.relations.some((x) => x.url.endsWith(`/${STORY}`)), 'linked to the story');
+    const suite = h.fake.suites.find((s) => s.name === 'Widgets')!;
+    assert.equal(suite.parentSuite?.id, 502);
+    assert.ok(h.fake.membership.get(suite.id)!.includes(created[0]));
+    assert.ok(!h.fake.requests.some((q) => q.method === 'DELETE'));
+  });
+
   it('creates the approved new suite before the cases', async () => {
     const h = harness();
     await ready(h, RUN_A, ['TC-001']);
@@ -1296,5 +1323,195 @@ describe('review/approved.json mirrors the latest decision of every case', () =>
     rmSync(path.join(h.config.artifactRoot, String(STORY), RUN_A, 'review', 'approved.json'));
     await h.workspaces.syncDecisions(STORY, RUN_A, []);
     assert.equal(statuses(h)['TC-001'], 'approved', 'derived from the existing approval record');
+  });
+});
+
+describe('simplified publication policy (V2)', () => {
+  const duplicate = { ...majorFinding, findingId: 'RV-07', kind: 'duplicate', testCaseIds: ['TC-001'], description: 'The comparison with existing cases was not finished.' };
+  const planOf = (h: H, extra: Json = {}) => h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR, ...extra });
+
+  it('reports unresolved findings as warnings, keeps them from blocking, and leaves the standard policy blocking', async () => {
+    const h = harness();
+    writeRun(h.config, RUN_A, { review: validReview([duplicate]) });
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await selectTarget(h.adoTargets, RUN_A);
+    await approve(h, RUN_A, ['TC-001']);
+    const standard = await planOf(h);
+    assert.ok(codes(standard).includes('case-finding'), 'the standard policy is unchanged');
+    assert.equal(standard.policy, undefined);
+    assert.equal(standard.decisions, undefined);
+    const plan = await planOf(h, { policy: 'simplified' });
+    assert.deepEqual(plan.blockers, []);
+    assert.equal(plan.policy, 'simplified');
+    assert.ok(plan.warnings.some((w) => /RV-07/.test(w)), JSON.stringify(plan.warnings));
+    h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.equal(r.status, 'complete', JSON.stringify(r.errors));
+    assert.equal(r.cases[0].outcome, 'published');
+  });
+
+  it('a changed story is a warning at preview, and a story that changed after the preview does not stop apply', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    h.fake.items.get(STORY)!.rev = 9;
+    assert.ok(codes(await planOf(h)).includes('story-changed'), 'standard: blocked');
+    const plan = await planOf(h, { policy: 'simplified' });
+    assert.deepEqual(plan.blockers, []);
+    assert.ok(plan.warnings.some((w) => /revision 9/.test(w)));
+    h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR });
+    h.fake.items.get(STORY)!.rev = 10;
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.equal(r.cases[0].outcome, 'published', JSON.stringify(r));
+  });
+
+  it('an unreadable story is a warning; the link is not reported as created unless it is read back', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const saved = h.fake.items.get(STORY)!;
+    h.fake.items.delete(STORY);
+    const plan = await planOf(h, { policy: 'simplified' });
+    assert.deepEqual(plan.blockers, []);
+    assert.equal(plan.story.liveRevision, null);
+    assert.ok(plan.warnings.some((w) => /cannot be verified/.test(w)));
+    h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    const link = r.cases[0].ops.link;
+    assert.ok(!link || link.status !== 'done', `the link must not be reported as created: ${JSON.stringify(link)}`);
+    h.fake.items.set(STORY, saved);
+  });
+
+  it('an unknown relationship convention publishes the case without a link and says so', async () => {
+    const h = harness({ env: { SM1_DEFAULT_LINK_TYPE: 'none' } });
+    h.fake.items.get(STORY)!.relations = [];
+    h.fake.items.get(1004)!.relations = [];
+    await ready(h, RUN_A, ['TC-001']);
+    assert.ok(codes(await planOf(h)).includes('relationship-unknown'), 'standard: blocked');
+    const plan = await planOf(h, { policy: 'simplified' });
+    assert.deepEqual(plan.blockers, []);
+    assert.ok(plan.warnings.some((w) => /WITHOUT a link/.test(w)));
+    h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.equal(r.cases[0].outcome, 'published', JSON.stringify(r));
+    assert.equal(r.cases[0].ops.link?.status, 'skipped');
+    assert.match(r.cases[0].ops.link!.detail, /No link to the story was created/);
+    const created = [...h.fake.items.keys()].filter((id) => id >= 7000);
+    assert.ok(!h.fake.items.get(created[0])!.relations.some((x) => x.url.endsWith(`/${STORY}`)), 'no link exists');
+  });
+
+  it('linking across projects is a decision recorded in the plan: the approval needs it, and changing it needs a new preview', async () => {
+    const h = harness();
+    h.fake.items.get(STORY)!.fields['System.TeamProject'] = 'SourceProject';
+    await ready(h, RUN_A, ['TC-001']);
+    const open = await planOf(h, { policy: 'simplified' });
+    assert.deepEqual(open.decisions, { crossProjectLink: { required: true, confirmed: false } });
+    assert.throws(() => h.planner.approve({ storyId: STORY, publicationId: open.publicationId, planSha256: hashOf(open), actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'blocked' && /decision/.test(e.message));
+    const confirmed = await planOf(h, { policy: 'simplified', crossProjectLink: true });
+    assert.deepEqual(confirmed.decisions, { crossProjectLink: { required: true, confirmed: true } });
+    assert.notEqual(hashOf(open), hashOf(confirmed), 'the decision is part of the plan hash');
+    h.planner.approve({ storyId: STORY, publicationId: confirmed.publicationId, planSha256: hashOf(confirmed), actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: confirmed.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.equal(r.cases[0].outcome, 'published', JSON.stringify(r));
+    // A plan inside one project has no decision to make; the standard policy records none.
+    const same = harness();
+    await ready(same, RUN_A, ['TC-001']);
+    assert.deepEqual((await planOf(same, { policy: 'simplified' })).decisions, { crossProjectLink: { required: false, confirmed: false } });
+    assert.equal((await planOf(same)).decisions, undefined);
+  });
+
+  it('keeps technical blockers: an invalid approval and a destination outside the selected suite still block', async () => {
+    const h = harness();
+    await ready(h, RUN_A, ['TC-001']);
+    const plan = await planOf(h, { policy: 'simplified', request: { suite: 99999 } });
+    assert.ok(codes(plan).includes('destination'), JSON.stringify(plan.blockers));
+    assert.throws(() => h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'blocked');
+    const empty = harness();
+    writeRun(empty.config, RUN_A);
+    await empty.workspaces.init(STORY, RUN_A, ACTOR);
+    await selectTarget(empty.adoTargets, RUN_A);
+    assert.ok((await planOf(empty, { policy: 'simplified' })).warnings.some((w) => /No approved case is ready/.test(w)), 'nothing to publish is now a warning (approve and apply refuse it)');
+  });
+});
+
+describe('simplified publication policy: mandatory destination fields and the removed blockers', () => {
+  const planOf = (h: H, extra: Json = {}) => h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR, policy: 'simplified', ...extra });
+  const requireTeam = (h: H): void => { h.fake.testCaseTypeFields.push({ referenceName: 'Custom.Team', name: 'Team', alwaysRequired: true, allowedValues: ['Alpha', 'Beta'] }); };
+  const creating = (plan: Awaited<ReturnType<typeof planOf>>) => plan.cases.filter((c) => c.create);
+  const valueOf = (c: { create: { input: Record<string, unknown> } | null }, name: string): unknown => (c.create!.input.fields as Array<{ name: string; value: unknown }>).find((f) => f.name === name)?.value;
+
+  it('a mandatory field without a value is the only blocker, and is asked once for all new cases', async () => {
+    const h = harness();
+    requireTeam(h);
+    await ready(h, RUN_A, ['TC-001', 'TC-002', 'TC-003']);
+    const open = await planOf(h);
+    assert.deepEqual(codes(open), ['mandatory-field-missing']);
+    assert.equal(open.mandatoryFields!.length, 1);
+    assert.deepEqual(open.mandatoryFields![0].allowedValues, ['Alpha', 'Beta']);
+    const news = creating(open);
+    assert.ok(news.length >= 2);
+    assert.deepEqual(open.mandatoryFields![0].cases.sort(), news.map((c) => c.localCaseId).sort());
+    assert.throws(() => h.planner.approve({ storyId: STORY, publicationId: open.publicationId, planSha256: hashOf(open), actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'blocked');
+    // One value applies to every new case; it is part of the hash and the writes carry it.
+    const filled = await planOf(h, { fieldValues: { 'Custom.Team': 'Alpha' } });
+    assert.deepEqual(filled.blockers, []);
+    assert.ok(creating(filled).every((c) => valueOf(c, 'Custom.Team') === 'Alpha'));
+    assert.notEqual(hashOf(filled), hashOf(open));
+    h.planner.approve({ storyId: STORY, publicationId: filled.publicationId, planSha256: hashOf(filled), actor: ACTOR });
+    const r = await h.executor.apply({ storyId: STORY, publicationId: filled.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    assert.ok(r.cases.filter((c) => c.ops.create).every((c) => c.outcome === 'published'), JSON.stringify(r.cases.map((c) => [c.localCaseId, c.outcome, c.messages, Object.entries(c.ops).map(([k, v]) => [k, v?.status, v?.detail])])));
+    assert.ok(h.writer.sessions.flat().filter((o) => (o.input as Json).action === 'create').every((o) => JSON.stringify(o.input).includes('"Custom.Team"')));
+  });
+
+  it('refuses a value that is not allowed, ignores values for optional fields, and keeps a case-specific value unless replacing is chosen', async () => {
+    const h = harness();
+    requireTeam(h);
+    await ready(h, RUN_A, ['TC-001']);
+    const bad = await planOf(h, { fieldValues: { 'Custom.Team': 'Gamma' } });
+    assert.deepEqual(codes(bad), ['mandatory-field-invalid']);
+    const ignored = await planOf(h, { fieldValues: { 'Custom.Team': 'Beta', 'Custom.Other': 'x' } });
+    assert.deepEqual(ignored.blockers, []);
+    assert.ok(ignored.warnings.some((w) => /Custom\.Other were ignored/.test(w)));
+    // Without a requirement on Team the product field the planner already set is kept, unless replacing is chosen.
+    const h2 = harness();
+    h2.fake.testCaseTypeFields.push({ referenceName: 'Microsoft.VSTS.Common.Priority', name: 'Priority', alwaysRequired: true, allowedValues: ['1', '2', '3', '4'] });
+    await ready(h2, RUN_A, ['TC-001']);
+    const kept = await planOf(h2, { fieldValues: { 'Microsoft.VSTS.Common.Priority': '4' } });
+    const own = valueOf(creating(kept)[0], 'Microsoft.VSTS.Common.Priority');
+    assert.notEqual(own, '4', 'the case keeps its own priority');
+    const replaced = await planOf(h2, { fieldValues: { 'Microsoft.VSTS.Common.Priority': '4' }, replaceFieldValues: true });
+    assert.equal(valueOf(creating(replaced)[0], 'Microsoft.VSTS.Common.Priority'), '4');
+  });
+
+  it('fields with a default, System fields and a failed field read do not block', async () => {
+    const h = harness();
+    h.fake.testCaseTypeFields.push({ referenceName: 'Custom.Team', name: 'Team', alwaysRequired: true, defaultValue: 'Alpha' }, { referenceName: 'System.Reason', alwaysRequired: true });
+    await ready(h, RUN_A, ['TC-001']);
+    assert.deepEqual((await planOf(h)).blockers, []);
+    const g = harness();
+    g.fake.on('GET', /wit\/workitemtypes/, () => json(500, { message: 'boom' }), 5);
+    await ready(g, RUN_A, ['TC-001']);
+    const plan = await planOf(g);
+    assert.deepEqual(plan.blockers, []);
+    assert.ok(plan.warnings.some((w) => /mandatory fields of the Test Case type .* could not be read/.test(w)));
+  });
+
+  it('the standard policy never reads or records mandatory fields', async () => {
+    const h = harness();
+    requireTeam(h);
+    await ready(h, RUN_A, ['TC-001']);
+    const plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
+    assert.equal(plan.mandatoryFields, undefined);
+    assert.ok(!h.fake.requests.some((q) => /workitemtypes/.test(q.path)));
+  });
+
+  it('no approved case is a warning, and such a plan cannot be approved or applied', async () => {
+    const h = harness();
+    writeRun(h.config, RUN_A);
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await selectTarget(h.adoTargets, RUN_A);
+    const plan = await planOf(h);
+    assert.deepEqual(plan.blockers, []);
+    assert.ok(plan.warnings.some((w) => /No approved case is ready/.test(w)));
+    assert.equal(plan.cases.length, 0);
+    assert.throws(() => h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR }), (e: unknown) => e instanceof PublicationError && /No approved case/.test(e.message));
   });
 });

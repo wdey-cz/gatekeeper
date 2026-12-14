@@ -1,10 +1,41 @@
 import { useState, type ReactNode } from 'react';
-import { ApiError } from './api';
+import { ApiError, type Job } from './api';
 
 export const errorText = (e: unknown): string => (e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e));
 
 export function Badge({ kind = 'neutral', children }: { kind?: 'ok' | 'warn' | 'bad' | 'info' | 'neutral'; children: ReactNode }) {
   return <span className={kind === 'neutral' ? 'badge' : `badge badge-${kind}`}>{children}</span>;
+}
+
+/**
+ * A blocking dialog for a publication job: it covers the page while Azure DevOps is being written, then stays open with the result
+ * until the person presses Close. It shows only what the backend reports (the job's stage, state, counts and error).
+ */
+export function PublishDialog({ job, onCancel, onClose }: { job: Job; onCancel: () => void; onClose: () => void }) {
+  const running = job.state === 'queued' || job.state === 'running';
+  const seconds = Math.round(job.elapsedMs / 1000);
+  const r = job.result as { status?: string; cancelled?: boolean; published?: number; failed?: number } | null;
+  const title = running ? 'Publishing to Azure DevOps…' : job.state === 'completed' ? 'Publication complete' : job.state === 'cancelled' ? 'Publication cancelled' : job.state === 'incomplete' ? 'Publication partly complete' : 'Publication failed';
+  return (
+    <div className="modal-backdrop" data-testid="publish-dialog">
+      <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
+        <h2>{title}</h2>
+        {running ? (
+          <>
+            <p data-testid="publish-stage">{job.stage || 'starting'}</p>
+            <p className="muted small">{seconds} s. Please keep this page open. Nothing else can be changed until the writing has finished.</p>
+            <div className="row"><button className="secondary" onClick={onCancel}>Cancel</button><span className="muted small">Cancelling stops between write phases; what was already written is kept and never undone.</span></div>
+          </>
+        ) : (
+          <>
+            {r && <p data-testid="publish-result">{r.status ? `Status: ${r.status}. ` : ''}{typeof r.published === 'number' ? `${r.published} case(s) published` : ''}{typeof r.failed === 'number' ? `, ${r.failed} failed` : ''}{r.cancelled ? '. Cancelled before it finished.' : '.'}</p>}
+            {job.error && <Notice kind="bad">{job.error}</Notice>}
+            <div className="row"><button onClick={onClose}>Close</button></div>
+          </>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export function Notice({ kind = 'info', children }: { kind?: 'info' | 'warn' | 'bad'; children: ReactNode }) {

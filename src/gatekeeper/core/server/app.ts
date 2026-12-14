@@ -6,7 +6,7 @@ import { AdoApiError, AdoClient } from '../../../utils/ado/adoClient';
 import { inspectPlanAndSuite, TestManagementError, TestManagementService } from '../../../utils/ado/testManagement';
 import { bindPlan, ConfigError, legacyPlanWarning, loadAdoConnection, readEnvSources, type AdoConnectionConfig, type AdoTarget, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
 import { analyzeStory } from '../analyze';
-import { AdoProjectError, configForTarget, readProjectEvidence, resolveStoryTarget, storyScopeOf } from '../adoTargets';
+import { AdoProjectError, configForDestination, configForTarget, findTarget, configuredProjectNames, readProjectEvidence, resolveStoryTarget, storyScopeOf } from '../adoTargets';
 import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from '../config';
 import { canonicalStoryUrl, InputError, parseStoryInput, STORY_ENV, storyFromEnv, type StoryInput } from '../input';
 import { generateForStory } from '../pipeline';
@@ -164,7 +164,8 @@ const Bodies = {
   clarify: z.object({ expectedRevision: Rev, text: z.string().min(1).max(4000), relatesTo: z.string().max(20).nullable() }).strict(),
   reassess: z.object({ expectedRevision: Rev, toRevision: z.number().int().positive(), rationale: z.string().max(4000) }).strict(),
   destination: z.object({ expectedRevision: Rev, destination: z.record(z.string(), z.unknown()) }).strict(),
-  preview: z.object({ runId: z.string().regex(RUN_ID) }).strict(),
+  // `policy` is chosen by the caller: absent is the standard policy (console, V1); the V2 Workspace sends 'simplified' (publish/policy.ts).
+  preview: z.object({ runId: z.string().regex(RUN_ID), policy: z.literal('simplified').optional(), crossProjectLink: z.boolean().optional(), fieldValues: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9_.]{0,100}$/), z.string().min(1).max(500)).optional(), replaceFieldValues: z.boolean().optional() }).strict(),
   pubApprove: z.object({ planSha256: Hash, extendIds: Ids.default([]), reuseLinkIds: Ids.default([]), suiteCreation: z.boolean().default(false), note: z.string().max(1000).optional() }).strict(),
   // The person types the selected suite's ID (checked against the run's recorded destination before any write).
   apply: z.object({ planSha256: Hash, confirm: z.literal(true), confirmSuiteId: z.number().int().positive() }).strict(),
@@ -1197,11 +1198,11 @@ export function createApp(deps: ServerDeps) {
 
   api.post('/stories/:storyId/publications/preview', async (req, res) => {
     const storyId = storyParam(req.params.storyId);
-    const { runId } = body(Bodies.preview, req);
+    const { runId, policy, crossProjectLink, fieldValues, replaceFieldValues } = body(Bodies.preview, req);
     const ws = workspaces.require(storyId, runId);
     const { planner } = adoFor(storyId, runId);
     const d = ws.publicationDestination ?? {};
-    const plan = await planner.build({ storyId, runId, actor, request: { suite: d.suite, newSuiteName: d.newSuiteName, parentSuite: d.parentSuite, configurationIds: d.configurationIds } });
+    const plan = await planner.build({ storyId, runId, actor, policy, crossProjectLink, fieldValues, replaceFieldValues, request: { suite: d.suite, newSuiteName: d.newSuiteName, parentSuite: d.parentSuite, configurationIds: d.configurationIds } });
     res.json({ plan, planSha256: hashOf(plan) });
   });
 
@@ -1274,6 +1275,27 @@ export function createApp(deps: ServerDeps) {
       }
       return router;
     };
+    // The publishing routes of a story. Only these can name a destination project other than the story's own, with
+    // x-gatekeeper-publish-project; every other route keeps using the story's project.
+    const PUBLISH_ROUTE = /^\/stories\/\d{1,15}\/(?:runs\/[^/]+\/(?:ado-target|workspace\/destination)|publications)(?:\/|$)/;
+    const destinationRouters = new Map<string, express.Router>();
+    const destinationRouterOf = (target: AdoTarget): express.Router => {
+      let router = destinationRouters.get(target.project);
+      if (!router) {
+        const s = adoServicesOf(target);
+        router = buildApi(configForDestination(baseConfig, target), s.tmConfig, s.connection, s.tmConfigError, s.client);
+        destinationRouters.set(target.project, router);
+      }
+      return router;
+    };
+    /** The explicitly chosen destination project of a publishing request, or null. Never guessed: an unknown name is refused. */
+    const destinationOf = (req: Request, source: AdoTarget): AdoTarget | null => {
+      const named = req.get('x-gatekeeper-publish-project')?.trim();
+      if (!named || !PUBLISH_ROUTE.test(req.path)) return null;
+      const destination = findTarget(targets, named);
+      if (!destination) throw new AdoProjectError('unconfigured', `Publication project "${named}" is not one of the configured projects (${configuredProjectNames(targets)}).`);
+      return destination.project === source.project ? null : destination;
+    };
     const noEvidence = { runs: 0, projects: [] as string[], withoutEvidence: 0 };
     /** The target a request belongs to, or null for a project-neutral route. */
     const pick = (req: Request): AdoTarget | null => {
@@ -1294,7 +1316,8 @@ export function createApp(deps: ServerDeps) {
     app.use('/api', (req: Request, res: Response, next: NextFunction) => {
       try {
         const target = pick(req);
-        (target ? routerOf(target) : neutral)(req, res, next);
+        const destination = target ? destinationOf(req, target) : null;
+        (destination ? destinationRouterOf(destination) : target ? routerOf(target) : neutral)(req, res, next);
       } catch (error) {
         next(error instanceof AdoProjectError ? new HttpError(409, error.message, `ado-project-${error.code}`) : error);
       }

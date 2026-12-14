@@ -35,7 +35,7 @@ test('refuses access without the session link and lands on Generate, not on reso
   await signIn(page);
   await expect(page.getByRole('banner').locator('.project')).toHaveText('SM1');
   await expect(page.getByRole('heading', { name: 'New test plan' })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Workflow' }).getByRole('button')).toHaveText(['Generate', 'Review', 'Execute', 'Failures', 'Publish']);
+  await expect(page.getByRole('navigation', { name: 'Workflow' }).getByRole('button')).toHaveText(['Generate', 'Review', 'Publish', 'Execute', 'Failures']);
   await expect(page.getByRole('button', { name: 'Generate test plan' })).toBeDisabled();
 });
 
@@ -198,11 +198,11 @@ test('guided flow: Generate, Review, then Execute and Publish stay separate and 
   await expect(page.getByTestId('coverage')).toContainText('Requirement coverage');
   // Coverage is read only: no findings, answers or resolutions here. One row per requirement or scenario, from the stored map.
   await expect(page.getByTestId('coverage').getByTestId('findings')).toHaveCount(0);
-  await expect(page.getByTestId('coverage').getByRole('columnheader')).toHaveText(['Requirement ID', 'Description', 'Linked test cases', 'Coverage status', 'Related gaps (gap status)']);
+  await expect(page.getByTestId('coverage').getByRole('columnheader')).toHaveText(['Requirement ID', 'Description', 'Linked test cases', 'Coverage status']);
   expect(await page.getByTestId('coverage').locator('tbody tr').count()).toBeGreaterThan(0);
 
   // Publishing is not part of Review any more: no publish sub-tab and no publish action in this tab.
-  await expect(page.getByRole('navigation', { name: 'Review sections' }).getByRole('button')).toHaveText([/^Required Test Data \((\d+|…)\)$/, /^Test cases \(\d+\)$/, 'Requirement coverage']);
+  await expect(page.getByRole('navigation', { name: 'Review sections' }).getByRole('button')).toHaveText([/^Test cases \(\d+\)$/, 'Requirement coverage']);
   await expect(page.getByRole('main')).not.toContainText(/Publish to Azure DevOps|Publish approved cases/);
 
   // Execute: nothing is approved in Review, so there is nothing to build a story from; the button is disabled and nothing is started.
@@ -214,7 +214,7 @@ test('guided flow: Generate, Review, then Execute and Publish stay separate and 
   await expect(page.getByTestId('story-view')).toHaveCount(0);
   await expect(page.locator('main .step-no')).toHaveCount(0);
 
-  // Publish is its own tab after Failures. It hosts the existing publication steps and only reads until a person confirms.
+  // Publish is its own tab right after Review. It hosts the existing publication steps and only reads until a person confirms.
   await nav(page, 'Publish');
   await expect(page.getByRole('heading', { name: /^Publish/ }).first()).toBeVisible();
   // The fixture has no Azure DevOps connection, so publishing explains that instead of offering writes.

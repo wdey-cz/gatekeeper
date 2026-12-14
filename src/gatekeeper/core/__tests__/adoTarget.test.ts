@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { AdoClient } from '../../../utils/ado/adoClient';
+import { AdoApiError, AdoClient } from '../../../utils/ado/adoClient';
 import { FAKE_PAT, FakeAdo } from '../../../utils/ado/__tests__/fakeAdo';
 import type { AdoConnectionConfig } from '../../../utils/ado/testManagementConfig';
-import { AdoTargetError, AdoTargetService, previewHash, type AdoTargetContent } from '../publish/adoTarget';
+import { AdoTargetError, AdoTargetService, previewHash, SUITE_TREE_LIMIT, suiteTree, type AdoTargetContent } from '../publish/adoTarget';
 import { RegistryStore, type RegistryEntry } from '../publish/registry';
 import { readAudit, StaleRevisionError, StoreError } from '../publish/store';
 import { ACTOR, newRepo, RUN_A, RUN_B, STORY, writeRun } from './fixtures/publishFakes';
@@ -160,6 +160,41 @@ describe('Azure DevOps destination of a run: selecting', () => {
     assert.equal(existsSync(e.dir), false);
     await assert.rejects(e.select({ hash: 'f'.repeat(64) }), code('changed'));
     await assert.rejects(e.select({ hash: 'nothex' }), code('invalid-input'));
+  });
+
+  it('lists the plan\'s suites in hierarchy order for display, marks which can be parents, and leaves the preview hash to the destination alone', async () => {
+    const e = setup();
+    const p = await e.svc.preview(STORY, RUN_A, { planId: PLAN, suiteId: SUITE });
+    assert.deepEqual(p.tree.suites.map((s) => s.id).sort((a, b) => a - b), e.fake.suites.map((s) => s.id).sort((a, b) => a - b), 'every suite of the plan is listed once');
+    assert.equal(p.tree.total, e.fake.suites.length);
+    assert.equal(p.tree.truncated, false);
+    const byId = new Map(p.tree.suites.map((s) => [s.id, s]));
+    assert.equal(byId.get(501)!.depth, 0);
+    assert.equal(byId.get(SUITE)!.depth, 2, 'Research Mode is two levels below the root');
+    assert.equal(byId.get(SUITE)!.canBeParent, true);
+    assert.equal(byId.get(504)!.canBeParent, false, 'a query-based suite cannot hold a new suite');
+    assert.equal(byId.get(505)!.canBeParent, false, 'a requirement-based suite cannot hold a new suite');
+    // The tree is display only: the hash binds the destination and nothing else.
+    assert.equal(p.previewSha256, previewHash((await e.svc.select(STORY, RUN_A, { actor: ACTOR, planId: PLAN, suiteId: SUITE, expectedPreviewSha256: p.previewSha256, typedPlanName: PLAN_NAME, expectedRevision: 0 })).selection.content));
+  });
+
+  it('shortens a very long suite list and says so', () => {
+    const many = Array.from({ length: SUITE_TREE_LIMIT + 7 }, (_, i) => ({ id: i + 1, name: `S${i}`, parentId: i === 0 ? null : 1, suiteType: 'staticTestSuite', depth: i === 0 ? 0 : 1 }));
+    const tree = suiteTree(many);
+    assert.equal(tree.suites.length, SUITE_TREE_LIMIT);
+    assert.equal(tree.total, SUITE_TREE_LIMIT + 7);
+    assert.equal(tree.truncated, true);
+    assert.equal(suiteTree(many.slice(0, 3)).truncated, false);
+  });
+
+  it('says which project the lookup used when a plan is not there, and when access is refused', async () => {
+    const e = setup();
+    await assert.rejects(e.svc.preview(STORY, RUN_A, { planId: 777, suiteId: SUITE }), /was not found in ExampleOrg\/ExampleProject\. Plans and suites are looked up only in the chosen project \(ExampleProject\); check the project and the IDs\./);
+    await assert.rejects(e.svc.preview(STORY, RUN_A, { planId: PLAN, suiteId: 999 }), /does not belong to plan/, 'a suite error keeps its own message');
+    const refusing = { getPlan: async () => { throw new AdoApiError('auth', 'HTTP 403', { method: 'GET', path: 'testplan/plans/1', status: 403, serverMessage: null, typeKey: null, activityId: null, attempts: 1, ambiguous: false }); } } as unknown as AdoClient;
+    const svc = new AdoTargetService(e.config, { client: refusing, authorize: () => {}, registry: e.registry });
+    await assert.rejects(svc.preview(STORY, RUN_A, { planId: PLAN, suiteId: SUITE }), code('unavailable', /refused access to project "ExampleProject".*can read test plans in that project/));
+    assert.equal(existsSync(e.dir), false, 'a lookup stores nothing');
   });
 
   it('is a strict reviewer action', async () => {
@@ -377,6 +412,22 @@ describe('Azure DevOps destination of a run: project binding and live re-verific
     assert.equal(e.svc.read(STORY, RUN_A)!.revision, 1, 'the single-project keys are unchanged');
     rewrite(manifest, (m) => { m.adoProject = 'exampleproject'; });
     assert.equal(multi.read(STORY, RUN_A)!.revision, 1, 'project names compare case-insensitively');
+  });
+
+  it('a destination project other than the run\'s is loaded only for the publishing configuration, and its selection stays bound to its own project', async () => {
+    const e = setup();
+    await e.select();
+    rewrite(path.join(e.config.artifactRoot, String(STORY), RUN_A, 'run.json'), (m) => { m.adoProject = 'SourceProject'; });
+    const multi = { ...e.config, multiProject: true };
+    const reader = (config: typeof multi) => new AdoTargetService(config, { client: e.client, authorize: () => {}, registry: e.registry });
+    assert.throws(() => reader(multi).read(STORY, RUN_A), code('invalid-state', /was created for project "SourceProject"/));
+    const destination = reader({ ...multi, publicationDestination: true });
+    assert.equal(destination.read(STORY, RUN_A)!.revision, 1);
+    // The Gatekeeper project of the record is still checked, and the selection still binds to its own connection only.
+    assert.equal(destination.bind(STORY, RUN_A, e.connection).project, e.connection.project);
+    assert.throws(() => destination.bind(STORY, RUN_A, { ...e.connection, project: 'SourceProject' }), code('invalid-state', /not in the connection's/));
+    rewrite(path.join(e.config.artifactRoot, String(STORY), RUN_A, 'run.json'), (m) => { m.gatekeeperProject = 'other-project'; });
+    assert.throws(() => destination.read(STORY, RUN_A), /project/i);
   });
 
   it('refuses a run record of another Gatekeeper project', async () => {

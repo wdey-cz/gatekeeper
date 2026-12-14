@@ -101,13 +101,13 @@ export function selectionRangeScript(text: string, occurrence: number): string {
 }`;
 }
 
-/** The fixed script that compares the browser's current selection with the requested text. It returns a verdict and a length only. */
+/** The fixed script that compares the browser's current selection with the requested text. It returns a verdict, a length and, for a failure message, the first 40 characters. */
 export function selectionCheckScript(text: string): string {
   return `() => {
   const norm = (s) => s.replace(/\\s+/g, ' ').trim();
   const sel = window.getSelection();
   const s = sel ? sel.toString() : '';
-  return { equal: norm(s) === norm(${JSON.stringify(text)}), length: s.length };
+  return { equal: norm(s) === norm(${JSON.stringify(text)}), length: s.length, preview: s.slice(0, 40) };
 }`;
 }
 
@@ -847,8 +847,12 @@ export class ExecutionGateway {
     const verdict = await this.timed('browser_evaluate', { element: 'the current selection', function: selectionCheckScript(wanted) }, this.opts.timeoutMs);
     const check = verdict.isError ? null : parseScriptResult(verdict.text);
     if (!check || check.equal !== true) {
-      this.event({ actionId: id, tool: STORY_SELECT_TEXT_TOOL, decision: 'error', reason: 'the selection did not match the requested text', page, title: null, evidenceId: null, effect: 'transient' });
-      return text('The browser selection does not match the requested text, so the step is not done. Nothing was saved. Take a snapshot to see the page; do not continue as if the text were selected.', true);
+      const actualLength = check && typeof check.length === 'number' && Number.isFinite(check.length) ? Math.max(0, Math.round(check.length)) : null;
+      const rawPreview = check && typeof check.preview === 'string' ? check.preview : '';
+      const preview = scrubCredentials(this.mask(rawPreview.replace(/[\u0000-\u001f\u007f]+/g, ' ')), this.opts.literals).trim().slice(0, 40);
+      const detail = actualLength === null ? 'the browser selection could not be read' : actualLength === 0 ? 'the browser selection was empty' : `the browser selected ${actualLength} character(s), starting with "${preview}"`;
+      this.event({ actionId: id, tool: STORY_SELECT_TEXT_TOOL, decision: 'error', reason: `the selection did not match the requested text (${detail})`, page, title: null, evidenceId: null, effect: 'transient' });
+      return text(`The browser selection does not match the requested text (${detail}), so the step is not done. Nothing was saved. Take a snapshot to see the page; do not continue as if the text were selected.`, true);
     }
     const length = typeof check.length === 'number' && Number.isFinite(check.length) ? Math.max(0, Math.round(check.length)) : 0;
     const count = typeof info.count === 'number' ? Math.round(info.count) : 1;

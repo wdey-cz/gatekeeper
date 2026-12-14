@@ -221,6 +221,16 @@ export const WorkItemModel = z.object({
 });
 export type WorkItemModel = z.infer<typeof WorkItemModel>;
 
+/** One field of a work item type, as the project defines it (read only). */
+export const WorkItemTypeFieldModel = z.object({
+  referenceName: z.string(),
+  name: z.string().optional(),
+  alwaysRequired: z.boolean().optional(),
+  defaultValue: z.unknown().optional(),
+  allowedValues: z.array(z.unknown()).nullable().optional(),
+}).passthrough();
+export type WorkItemTypeFieldModel = z.infer<typeof WorkItemTypeFieldModel>;
+
 /** List endpoints are documented as bare arrays, but samples show { value, count }; accept both. */
 function listOf<T extends z.ZodTypeAny>(item: T) {
   return z.union([z.array(item), z.object({ value: z.array(item) }).transform((v) => v.value)]);
@@ -555,6 +565,14 @@ export class AdoClient {
   /** Single work item with its relations (fields and $expand cannot be combined in one request). */
   async getWorkItemWithRelations(id: number): Promise<WorkItemModel> {
     return (await this.request({ method: 'GET', path: `wit/workitems/${id}`, query: { $expand: 'relations' }, schema: WorkItemModel })).data;
+  }
+
+  /**
+   * The fields a work item type defines in the project, with `alwaysRequired`, default and allowed values (read only).
+   * The endpoint and its `allowedValues` expansion are taken from the documentation and have not been verified live.
+   */
+  async getWorkItemTypeFields(type: string): Promise<WorkItemTypeFieldModel[]> {
+    return (await this.request({ method: 'GET', path: `wit/workitemtypes/${encodeURIComponent(type)}/fields`, query: { $expand: 'allowedValues' }, schema: listOf(WorkItemTypeFieldModel), retrySafe: true })).data;
   }
 
   /**

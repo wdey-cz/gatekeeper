@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { get, post, setActiveAdoProject, setActiveProjectId, type Job, type Overview, type RunSummary, type Settings, type StoryRow } from './api';
+import { get, post, setActiveAdoProject, setActiveProjectId, setActivePublishProject, type Job, type Overview, type RunSummary, type Settings, type StoryRow } from './api';
 import { errorText } from './components';
 
 export type Area = 'generate' | 'review' | 'execute' | 'failures' | 'publish' | 'resources' | 'history' | 'diagnostics' | 'settings';
@@ -38,6 +38,10 @@ interface Ctx {
   storyInput: string; setStoryInput: (s: string) => void;
   /** The Azure DevOps project chosen in Generate (one of the configured projects). */
   adoProject: string | null; setAdoProject: (p: string) => void; adoProjects: string[];
+  /** The project the story was generated under (source information only; never changed in Publish). Null when no run records it. */
+  sourceProject: string | null;
+  /** The project chosen in Publish as the publication destination. Separate from Generate's adoProject. */
+  publishProject: string | null; setPublishProject: (p: string) => void;
   /** An execution to show when Execute opens (set when coming from Failures). */
   focusExecution: string | null; setFocusExecution: (id: string | null) => void;
   resolved: Resolved | null; resolveStory: (input?: string) => Promise<Resolved | null>; resolving: boolean; resolveError: string | null;
@@ -68,6 +72,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const refreshSettings = useCallback(() => { get<Settings>('/api/settings').then(setSettings).catch(() => undefined); }, []);
   const setAdoProject = useCallback((p: string) => { setAdoChoice(p); setActiveAdoProject(p); refreshSettings(); }, [refreshSettings]);
   const [resolved, setResolved] = useState<Resolved | null>(null);
+  // The publication destination is chosen per story in Publish; it starts as the story's own project and never changes Generate's choice.
+  const [publishChoice, setPublishChoice] = useState<{ storyId: number; project: string } | null>(null);
+  const sourceProject = resolved?.adoProject ? adoProjects.find((p) => p.toLowerCase() === resolved.adoProject!.toLowerCase()) ?? resolved.adoProject : null;
+  const publishProject = publishChoice && resolved && publishChoice.storyId === resolved.storyId && adoProjects.includes(publishChoice.project) ? publishChoice.project : (sourceProject && adoProjects.includes(sourceProject) ? sourceProject : adoProject);
+  const setPublishProject = useCallback((p: string) => { if (resolved) setPublishChoice({ storyId: resolved.storyId, project: p }); }, [resolved]);
+  useEffect(() => { setActivePublishProject(publishProject); }, [publishProject]);
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
@@ -155,8 +165,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [resolveStory]);
 
   const value = useMemo<Ctx>(() => ({
-    settings, settingsError, area, go, storyInput, setStoryInput, adoProject, setAdoProject, adoProjects, focusExecution, setFocusExecution, resolved, resolveStory, resolving, resolveError, runs, runId, setRunId, reloadRuns, overview,
+    settings, settingsError, area, go, storyInput, setStoryInput, adoProject, setAdoProject, adoProjects, sourceProject, publishProject, setPublishProject, focusExecution, setFocusExecution, resolved, resolveStory, resolving, resolveError, runs, runId, setRunId, reloadRuns, overview,
     recent, reloadRecent, job, follow, cancelJob, startJob, jobError, retryRun, tick, bump, openRun,
-  }), [settings, settingsError, area, storyInput, adoProject, setAdoProject, adoProjects, focusExecution, resolved, resolveStory, resolving, resolveError, runs, runId, reloadRuns, overview, recent, reloadRecent, job, follow, cancelJob, startJob, jobError, retryRun, tick, bump, openRun]);
+  }), [settings, settingsError, area, storyInput, adoProject, setAdoProject, adoProjects, sourceProject, publishProject, setPublishProject, focusExecution, resolved, resolveStory, resolving, resolveError, runs, runId, reloadRuns, overview, recent, reloadRecent, job, follow, cancelJob, startJob, jobError, retryRun, tick, bump, openRun]);
   return <C.Provider value={value}>{children}</C.Provider>;
 }

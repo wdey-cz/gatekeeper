@@ -9,6 +9,7 @@ import { INVERSE_REL, MCP_LINK_TYPE, workItemIdFromUrl } from './adoFormat';
 import type { AdoTargetSelection, AdoTargetService } from './adoTarget';
 import type { McpOperation, McpOperationOutcome, McpWriter } from './mcpWriter';
 import { assertWorkspaceMatchesPlan, LINK_TOOL, PlanCase, PublicationError, type PublicationApproval, type PublicationPlan, type PublicationPlanner } from './plan';
+import { NOTHING_TO_PUBLISH, pendingDecisions, policyOf } from './policy';
 import { OpState, RegistryStore, type RegistryEntry } from './registry';
 import { readJsonIfExists, within, writeJsonAtomic } from './store';
 import { blockingGlobalFindings, caseBlockingFindings, type WorkspaceService } from './workspace';
@@ -134,6 +135,11 @@ export class PublicationExecutor {
     if (approval.planSha256 !== sha256) throw new PublicationError('stale', 'The plan file changed after it was approved; create and approve a new preview.');
     workspaces.authorize(approval.approvedBy, 'approve publications', { strict: true });
     if (plan.blockers.length) throw new PublicationError('blocked', `The plan has blockers: ${plan.blockers.map((b) => b.message).join(' | ')}`);
+    const pending = pendingDecisions(plan);
+    if (pending.length) throw new PublicationError('blocked', `The plan needs a decision: ${pending.join(' ')}`, { code: 'decision-required', decisions: pending });
+    // The simplified policy (policy.ts) reports findings, content rules and a changed story as warnings of the plan.
+    const simplified = policyOf(plan) === 'simplified';
+    if (simplified && plan.cases.length === 0) throw new PublicationError('blocked', NOTHING_TO_PUBLISH, { code: 'nothing-to-publish' });
     if (tmConfig.planId !== plan.destination.planId || tmConfig.project.toLowerCase() !== plan.destination.project.toLowerCase()) {
       throw new PublicationError('invalid', `The plan targets ${plan.destination.project} plan ${plan.destination.planId}, but the configured plan is ${tmConfig.project} plan ${tmConfig.planId}.`);
     }
@@ -153,15 +159,16 @@ export class PublicationExecutor {
     const ws = workspaces.require(storyId, plan.generationRunId);
     const problems = assertWorkspaceMatchesPlan(ws, plan);
     if (problems.length) throw new PublicationError('stale', `The approved case revisions changed: ${problems.join(' ')} Create a new preview.`, { problems });
-    for (const f of blockingGlobalFindings(ws)) throw new PublicationError('blocked', `Global finding ${f.findingId} is unresolved.`);
-    for (const pc of plan.cases) for (const f of caseBlockingFindings(ws, pc.localCaseId)) {
+    if (!simplified) for (const f of blockingGlobalFindings(ws)) throw new PublicationError('blocked', `Global finding ${f.findingId} is unresolved.`);
+    if (!simplified) for (const pc of plan.cases) for (const f of caseBlockingFindings(ws, pc.localCaseId)) {
       if (ws.cases.find((c) => c.localCaseId === pc.localCaseId)?.state !== 'Published') throw new PublicationError('blocked', `${pc.localCaseId} has unresolved major finding ${f.findingId}.`);
     }
     const evaluation = workspaces.evaluate(ws);
-    for (const pc of plan.cases) {
+    if (!simplified) for (const pc of plan.cases) {
       const errors = (evaluation.caseIssues[pc.localCaseId] ?? []).filter((i) => i.severity === 'error');
       if (errors.length) throw new PublicationError('blocked', `${pc.localCaseId} no longer validates: ${errors.map((e) => e.message).join('; ')}`);
     }
+    if (simplified) return { plan, planSha256: sha256, approval, selection };
     const story = await client.getWorkItemWithRelations(storyId);
     if (story.rev !== plan.story.liveRevision) {
       throw new PublicationError('stale', `Story ${storyId} changed since the preview (revision ${plan.story.liveRevision} -> ${story.rev}). Reassess the change and create a new preview.`);
@@ -361,6 +368,11 @@ export class PublicationExecutor {
       const own = pc.action === 'create' || pc.action === 'adopt' || pc.action === 'already-published';
       const targets = pc.action === 'create' || pc.action === 'adopt' ? cr.adoTestCaseIds : pc.relationship.targets;
       for (const id of targets) {
+        if (!linkType && policyOf(plan) === 'simplified') {
+          // Simplified policy: published without a story link, reported as such and never as a created link.
+          cr.ops.link = state('skipped', false, 'No link to the story was created: no story relationship convention is established.');
+          continue;
+        }
         if (!linkType) {
           cr.ops.link = pc.relationship.status === 'present' ? state('unverified', false, 'no verified relationship convention to check the link against') : state('failed', false, 'no verified relationship convention');
           continue;
@@ -432,9 +444,10 @@ export class PublicationExecutor {
       if (points.length === 0 && cr.ops.assign?.status === 'done') { verified = false; messages.push('no test point was found after assignment'); }
       cr.testPointIds = points;
       // R.7B.4: an unresolved link (one end only, or unreadable) is not success.
-      if (cr.ops.link?.status === 'unverified') { verified = false; messages.push(`story link unresolved: ${cr.ops.link.detail}`); }
+      // Simplified policy: an unresolved link is reported, but does not by itself fail a case that was created, assigned and verified.
+      if (cr.ops.link?.status === 'unverified') { if (policyOf(plan) !== 'simplified') verified = false; messages.push(`story link unresolved: ${cr.ops.link.detail}`); }
       const opsOk = [cr.ops.create, cr.ops.extend, cr.ops.assign].every((o) => !o || o.status === 'done' || o.status === 'skipped')
-        && cr.ops.assign?.status === 'done' && (!cr.ops.link || (cr.ops.link.status !== 'failed' && cr.ops.link.status !== 'unverified'));
+        && cr.ops.assign?.status === 'done' && (!cr.ops.link || (cr.ops.link.status !== 'failed' && (cr.ops.link.status !== 'unverified' || policyOf(plan) === 'simplified')));
       cr.verification = verified ? 'verified' : 'unverified';
       cr.outcome = opsOk && verified ? 'published' : 'failed';
       cr.messages.push(...messages);

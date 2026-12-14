@@ -2,8 +2,8 @@ import path from 'node:path';
 import { z } from 'zod';
 import { ReadOnlyTree } from '../../compatibility/fsread';
 import { checkRecordProject, ProjectBindingError, type ProjectContext } from '../../projects/context';
-import type { AdoClient } from '../../../utils/ado/adoClient';
-import { inspectPlanAndSuite, type PlanSuiteInspection } from '../../../utils/ado/testManagement';
+import { AdoApiError, type AdoClient } from '../../../utils/ado/adoClient';
+import { inspectPlanAndSuite, isStaticSuite, TestManagementError, type PlanSuiteInspection } from '../../../utils/ado/testManagement';
 import { bindPlan, type AdoConnectionConfig, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
 import type { GatekeeperConfig } from '../config';
 import { RegistryStore } from './registry';
@@ -102,6 +102,11 @@ export interface AdoTargetPreview {
   planName: string;
   planState: string | null;
   suite: { id: number; name: string; path: string; isRoot: boolean };
+  /**
+   * The plan's suites in hierarchy order, for display and for choosing a parent. It is read in the same lookup (no extra request), is never
+   * part of `previewSha256` and never decides anything: the destination is still the one suite named in `suite`.
+   */
+  tree: { suites: Array<{ id: number; name: string; parentId: number | null; suiteType: string | null; depth: number; canBeParent: boolean }>; total: number; truncated: boolean };
   /** Binds a later select to exactly what was shown (the plan name, the suite path and everything else compared). */
   previewSha256: string;
   /** The run's current selection, if any. */
@@ -130,6 +135,13 @@ const pad4 = (n: number): string => String(n).padStart(4, '0');
 const lc = (s: string): string => s.trim().toLowerCase();
 
 /** The identity of what a person is shown: nothing time-dependent, so an unchanged destination hashes the same. */
+/** The most suites a preview lists. A longer plan is shortened and says so; nothing is dropped silently. */
+export const SUITE_TREE_LIMIT = 500;
+export function suiteTree(suites: PlanSuiteInspection['suites']): AdoTargetPreview['tree'] {
+  const shown = suites.slice(0, SUITE_TREE_LIMIT).map((s) => ({ ...s, canBeParent: isStaticSuite(s.suiteType) }));
+  return { suites: shown, total: suites.length, truncated: suites.length > SUITE_TREE_LIMIT };
+}
+
 export function previewHash(c: AdoTargetContent): string {
   return hashOf({ kind: 'ado-target-preview', ...c });
 }
@@ -166,7 +178,7 @@ export class AdoTargetService {
     const manifest: Record<string, unknown> = { ...(m.value as Record<string, unknown>), inputProject: (m.value as Record<string, unknown>).adoProject };
     // run.json names its Gatekeeper project as `gatekeeperProject` and the Azure DevOps project as `adoProject`.
     try { checkRecordProject(this.project, typeof manifest.gatekeeperProject === 'string' ? manifest.gatekeeperProject : undefined, `Run ${runId}`); } catch (error) { if (error instanceof ProjectBindingError) throw new AdoTargetError('invalid-state', error.message); throw error; }
-    if (this.config.multiProject) {
+    if (this.config.multiProject && !this.config.publicationDestination) {
       const recorded = manifest.inputProject;
       if (typeof recorded === 'string' && lc(recorded) !== lc(this.config.target.project)) {
         throw new AdoTargetError('invalid-state', `Run ${runId} was created for project "${recorded}", not "${this.config.target.project}".`);
@@ -289,7 +301,19 @@ export class AdoTargetService {
   private async inspect(planId: number, suiteId: number): Promise<{ content: AdoTargetContent; inspection: PlanSuiteInspection }> {
     if (!Number.isSafeInteger(planId) || planId <= 0 || !Number.isSafeInteger(suiteId) || suiteId <= 0) throw new AdoTargetError('invalid-input', 'The test plan ID and the test suite ID must be positive integers.');
     const t = this.config.target;
-    const inspection = await inspectPlanAndSuite(this.client(), { organization: t.organization, project: t.project }, planId, suiteId);
+    let inspection: PlanSuiteInspection;
+    try {
+      inspection = await inspectPlanAndSuite(this.client(), { organization: t.organization, project: t.project }, planId, suiteId);
+    } catch (error) {
+      // Clearer wording only: the lookup never reports a plan or suite of another project, and says which project it looked in.
+      if (error instanceof AdoApiError && error.kind === 'auth') {
+        throw new AdoTargetError('unavailable', `Azure DevOps refused access to project "${t.project}" while looking up test plan ${planId} and suite ${suiteId}. Check that the access token configured for Gatekeeper can read test plans in that project.`);
+      }
+      if (error instanceof TestManagementError && error.code === 'not-found') {
+        throw new TestManagementError(error.code, `${error.message} Plans and suites are looked up only in the chosen project (${t.project}); check the project and the IDs.`, error.details);
+      }
+      throw error;
+    }
     return { content: this.contentOf(inspection), inspection };
   }
 
@@ -302,6 +326,7 @@ export class AdoTargetService {
     return {
       organization: content.organization, project: content.project, planId: content.planId, planName: content.planName, planState: inspection.plan.state,
       suite: { id: content.suiteId, name: content.suiteName, path: content.suitePath, isRoot: inspection.suite!.isRoot },
+      tree: suiteTree(inspection.suites),
       previewSha256: previewHash(content),
       current: current ? { revision: current.revision, planId: current.content.planId, suiteId: current.content.suiteId } : null,
       unchanged: current !== null && current.contentSha256 === hashOf(content),

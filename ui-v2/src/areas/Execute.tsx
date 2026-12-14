@@ -256,7 +256,8 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
     setReporting(true); setReportErr(null);
     try { await generatePlaywrightReport(base, executionId); } catch (e) { setReportErr(errorText(e)); } finally { setReporting(false); void loadResults(); }
   };
-  const lines = (job?.logs ?? []).map((l) => l.message).filter((m) => m.startsWith('[Planner]') || m.startsWith('tool call:'));
+  // The gateway's refusals (why a call was not allowed) belong to the planner's story, so they are shown with its own lines.
+  const lines = (job?.logs ?? []).map((l) => l.message).filter((m) => m.startsWith('[Planner]') || m.startsWith('tool call:') || m.startsWith('Refused by the gateway'));
   const execLines = (execJob?.logs ?? []).map((l) => l.message).filter((m) => /^\[(Execute|Generator|Executor)\]/.test(m) || m.startsWith('tool call:'));
   const planning = active || pw?.status === 'planning';
   const executing = execActive || pw?.status === 'generating' || pw?.status === 'running';

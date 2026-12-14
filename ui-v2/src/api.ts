@@ -11,10 +11,19 @@ export class ApiError extends Error {
 let csrf: { header: string; token: string } | null = null;
 let activeProjectId: string | null = null;
 let activeAdoProject: string | null = null;
+let activePublishProject: string | null = null;
 
 export function setActiveProjectId(projectId: string | null): void { activeProjectId = projectId; }
 /** The Azure DevOps project of the story that is open (several can be configured; the server checks it). */
 export function setActiveAdoProject(project: string | null): void { activeAdoProject = project; }
+
+/**
+ * The Azure DevOps project chosen in Publish as the publication destination. It is sent only on publishing-related requests, as
+ * `x-gatekeeper-publish-project`. The server does not read this header yet (Stage 2 of the Publish change): the story's own project
+ * is still decided by `x-gatekeeper-ado-project` and the story's stored runs.
+ */
+export function setActivePublishProject(project: string | null): void { activePublishProject = project; }
+const PUBLISH_URL = /\/(?:ado-target|publications)(?:[/?]|$)|\/workspace\/destination(?:\?|$)/;
 
 async function session(): Promise<{ header: string; token: string }> {
   if (csrf) return csrf;
@@ -23,10 +32,19 @@ async function session(): Promise<{ header: string; token: string }> {
   return csrf;
 }
 
-export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, body?: unknown): Promise<T> {
+/**
+ * Per-request source project. Left out, a request carries the project of the open story (`x-gatekeeper-ado-project`). A string names the
+ * story's own project for this request only (reading a story other than the open one); `null` sends none, so the server settles the
+ * project from the story's stored runs. Nothing here changes the open story's project.
+ */
+export interface RequestOptions { adoProject?: string | null }
+
+export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, body?: unknown, opts: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (activeProjectId) headers['x-gatekeeper-project'] = activeProjectId;
-  if (activeAdoProject) headers['x-gatekeeper-ado-project'] = activeAdoProject;
+  const sourceProject = opts.adoProject === undefined ? activeAdoProject : opts.adoProject;
+  if (sourceProject) headers['x-gatekeeper-ado-project'] = sourceProject;
+  if (activePublishProject && PUBLISH_URL.test(url)) headers['x-gatekeeper-publish-project'] = activePublishProject;
   if (method !== 'GET') {
     const c = await session();
     headers[c.header] = c.token;
@@ -44,6 +62,8 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url:
 }
 
 export const get = <T,>(url: string) => request<T>('GET', url);
+/** A read for one story that is not necessarily the open one: it names that story's project (or none) instead of the open story's. */
+export const getFor = <T,>(url: string, adoProject: string | null) => request<T>('GET', url, undefined, { adoProject });
 export const post = <T,>(url: string, body: unknown = {}) => request<T>('POST', url, body);
 export const put = <T,>(url: string, body: unknown) => request<T>('PUT', url, body);
 export const del = <T,>(url: string) => request<T>('DELETE', url);
@@ -198,12 +218,18 @@ export interface Trace {
 export interface AdoTargetContent { organization: string; project: string; planId: number; planName: string; suiteId: number; suitePath: string }
 export interface AdoTargetSelection { revision: number; contentSha256: string; content: AdoTargetContent }
 export interface AdoTargetView { selection: AdoTargetSelection | null; locked: boolean; lockedReason: string | null; adoAvailable: boolean; writesEnabled: boolean }
-export interface AdoTargetPreview { organization: string; project: string; planId: number; planName: string; planState: string | null; suite: { id: number; name: string; path: string; isRoot: boolean }; previewSha256: string; unchanged: boolean; locked: boolean; lockedReason: string | null; warnings: string[] }
+/** The plan's suites in hierarchy order, for display and for choosing a parent (display only; the lookup decides). */
+export interface SuiteTree { suites: Array<{ id: number; name: string; parentId: number | null; suiteType: string | null; depth: number; canBeParent: boolean }>; total: number; truncated: boolean }
+export interface AdoTargetPreview { organization: string; project: string; planId: number; planName: string; planState: string | null; suite: { id: number; name: string; path: string; isRoot: boolean }; tree?: SuiteTree; previewSha256: string; unchanged: boolean; locked: boolean; lockedReason: string | null; warnings: string[] }
 export interface PubPlan {
   publicationId: string; storyId: number;
   destination: { planName: string; planId?: number; parentSuite: { id: number; path: string } | null; suite: { id: number; path: string } | null; proposedSuite: { name: string; parentPath: string } | null; blockers?: string[] };
   cases: Array<{ localCaseId: string; title: string; action: string; adoTestCaseIds: number[]; relationship: { status: string; rel: string | null }; suiteAssignment: string; notes: string[]; extend: { adoTestCaseId: number } | null }>;
   blockers: Array<{ code: string; message: string; localCaseId: string | null }>; warnings: string[];
+  /** Set by the simplified (V2) policy: its decisions and the destination project's mandatory fields (see core/publish/policy.ts). */
+  policy?: 'simplified';
+  decisions?: { crossProjectLink?: { required: boolean; confirmed: boolean } };
+  mandatoryFields?: Array<{ referenceName: string; name: string; allowedValues: string[]; cases: string[]; value: string | null }>;
   writes: { suiteCreation: boolean; createWorkItems: number; extendWorkItems: number; links: number; suiteAssignments: number };
   excluded: Array<{ localCaseId: string; reason: string }>; notIncluded: Array<{ localCaseId: string; state?: string; reason: string }>;
 }

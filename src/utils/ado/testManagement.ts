@@ -292,6 +292,11 @@ export interface PlanSuiteInspection {
   plan: PlanInfo;
   /** The requested suite, or null when only the plan was inspected. */
   suite: { id: number; name: string; path: string; suiteType: string | null; parentId: number | null; isRoot: boolean } | null;
+  /**
+   * Every suite of the plan, in hierarchy order, when a suite was requested (the hierarchy was read to resolve it). Empty when only the
+   * plan was inspected, which reads no suites. Display only; nothing is derived from it.
+   */
+  suites: Array<{ id: number; name: string; parentId: number | null; suiteType: string | null; depth: number }>;
   warnings: string[];
 }
 
@@ -323,7 +328,7 @@ export async function inspectPlanAndSuite(
   }
   if (model.id !== planId) throw new TestManagementError('plan-mismatch', `Azure DevOps returned plan ${model.id} for the requested plan ${planId}. Refusing to continue.`);
   const plan: PlanInfo = { id: model.id, name: model.name, state: model.state ?? null, rootSuiteId: model.rootSuite?.id ?? null };
-  if (suiteId === undefined) return { organization: connection.organization, project: connection.project, plan, suite: null, warnings: [] };
+  if (suiteId === undefined) return { organization: connection.organization, project: connection.project, plan, suite: null, suites: [], warnings: [] };
   const hierarchy = buildHierarchy(plan, await client.listPlanSuites(plan.id));
   const node = resolveSuite(hierarchy, suiteId);
   if (!isStaticSuite(node.suiteType)) {
@@ -334,6 +339,7 @@ export async function inspectPlanAndSuite(
     project: connection.project,
     plan,
     suite: { id: node.id, name: node.name, path: node.path, suiteType: node.suiteType, parentId: node.parentId, isRoot: node.id === plan.rootSuiteId },
+    suites: hierarchy.suites.map((s) => ({ id: s.id, name: s.name, parentId: s.parentId, suiteType: s.suiteType, depth: s.depth })),
     warnings: hierarchy.warnings,
   };
 }

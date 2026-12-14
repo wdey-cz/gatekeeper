@@ -1051,8 +1051,15 @@ describe('Execute story run: browser_select_text (a real mouse drag the gateway 
       out.push(r.text);
     }, (x) => { x.drift = 3; });
     assert.equal(out[0], 'drift:refused');
-    assert.match(out[1], /does not match the requested text, so the step is not done/);
+    assert.match(out[1], /does not match the requested text \(.*\), so the step is not done/);
     assert.notEqual(b.selection, 'follow-up visit');
+    assert.ok(out[1].includes('(the browser selected ' + b.selection.length + ' character(s), starting with "' + b.selection.slice(0, 40) + '")'), out[1]);
+  });
+
+  it('says when the browser selection is empty after the drag', async () => {
+    const { out } = await run(async (cl, _b, out) => { const r = await select(cl, { text: 'follow-up visit' }); verdict(out, 'none', r); out.push(r.text); }, (x) => { x.drift = 1000; });
+    assert.equal(out[0], 'none:refused');
+    assert.match(out[1], /\(the browser selection was empty\)/);
   });
 
   it('checks its arguments: a stale or unknown reference, a credential-like or input target, a short or oversized text, a bad occurrence', async () => {

@@ -137,6 +137,12 @@ export interface GatekeeperConfig {
    * story reports another project is refused before anything is written. Absent for the single-project keys.
    */
   multiProject?: boolean;
+  /**
+   * Set only on the copy used for the publishing routes of a story whose chosen destination project differs from the project its runs
+   * were generated under (`configForDestination`). It lifts exactly one check, "this run was created for another project", in the
+   * services that load a run for publication. The run's own project stays recorded in its manifest as source information.
+   */
+  publicationDestination?: boolean;
   artifactRoot: string;
   skillPath: string;
   generation: GenerationConfig;

@@ -119,6 +119,15 @@ export function configForTarget(config: GatekeeperConfig, target: AdoTarget): Ga
   return { ...config, target, targets: [target], multiProject: true };
 }
 
+/**
+ * The configuration for the publishing routes of a story whose destination project is chosen explicitly (it may differ from the project
+ * the story was generated under). Like `configForTarget`, plus `publicationDestination`, which lets the publication services load a run
+ * recorded under another project. Every other check, including the binding of a destination selection to its connection, is unchanged.
+ */
+export function configForDestination(config: GatekeeperConfig, target: AdoTarget): GatekeeperConfig {
+  return { ...configForTarget(config, target), publicationDestination: true };
+}
+
 /** The scope that story input is parsed against: the one target, or (several projects) the list of names. */
 export function storyScopeOf(config: GatekeeperConfig): StoryScope {
   if (config.targets.length > 1) return { organization: config.targets[0].organization, project: '', projects: config.targets.map((t) => t.project) };

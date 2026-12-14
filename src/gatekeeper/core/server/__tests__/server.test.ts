@@ -76,11 +76,12 @@ async function start(opts: Opts = {}) {
   const origin = `http://127.0.0.1:${port}`;
 
   /** Raw HTTP so Host, Origin and cookies can be set freely. */
-  const raw = (method: string, p: string, body?: unknown, o: { adoProject?: string; auth?: boolean; csrf?: boolean; origin?: string | null; host?: string; project?: string } = {}) =>
+  const raw = (method: string, p: string, body?: unknown, o: { adoProject?: string; publishProject?: string; auth?: boolean; csrf?: boolean; origin?: string | null; host?: string; project?: string } = {}) =>
     new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string; json: any }>((resolve, reject) => {
       const headers: Record<string, string> = { Host: o.host ?? `127.0.0.1:${port}` };
       if (o.project !== undefined) headers['x-gatekeeper-project'] = o.project;
       if (o.adoProject !== undefined) headers['x-gatekeeper-ado-project'] = o.adoProject;
+      if (o.publishProject !== undefined) headers['x-gatekeeper-publish-project'] = o.publishProject;
       if (o.auth !== false) headers.Cookie = `sm1_session=${SECRETS.token}`;
       if (method !== 'GET' && o.csrf !== false) headers['x-sm1-csrf'] = SECRETS.csrf;
       if (method !== 'GET' && o.origin !== null) headers.Origin = o.origin ?? origin;
@@ -548,6 +549,27 @@ describe('QA workspace server: destination, preview and publication', () => {
     assert.ok(!JSON.stringify(bad).includes(s.config.artifactRoot), 'no filesystem path in the response');
     // Project scope still applies before the route runs.
     assert.equal((await s.raw('GET', `/api/stories/${STORY}/publications`, undefined, { project: 'sandbox' })).status, 409);
+  });
+
+  it('chooses the publication policy per preview: absent is standard, simplified is recorded in the plan, anything else is refused', async () => {
+    const s = await start();
+    const v = await approvedWorkspace(s, ['TC-001']);
+    await s.ok('PUT', `${runBase}/workspace/destination`, { expectedRevision: v.workspace.revision, destination: { suite: 503 } });
+    const standard = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A });
+    assert.equal(standard.plan.policy, undefined);
+    assert.equal(standard.plan.decisions, undefined);
+    const simple = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A, policy: 'simplified', crossProjectLink: true });
+    assert.equal(simple.plan.policy, 'simplified');
+    assert.deepEqual(simple.plan.decisions, { crossProjectLink: { required: false, confirmed: false } });
+    assert.notEqual(simple.planSha256, standard.planSha256);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A, policy: 'lenient' })).status, 400);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A, policy: 'simplified', extra: 1 })).status, 400);
+    await s.ok('POST', `/api/stories/${STORY}/publications/${simple.plan.publicationId}/approve`, { planSha256: simple.planSha256 });
+    // Mandatory-field values are strict: a reference name and a bounded string.
+    const withValue = await s.ok('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A, policy: 'simplified', fieldValues: { 'Custom.Team': 'Alpha' }, replaceFieldValues: false });
+    assert.ok(withValue.plan.warnings.some((w: string) => /Custom\.Team were ignored/.test(w)), 'not mandatory in this project: ignored, reported');
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A, policy: 'simplified', fieldValues: { '../x': 'a' } })).status, 400);
+    assert.equal((await s.raw('POST', `/api/stories/${STORY}/publications/preview`, { runId: RUN_A, policy: 'simplified', fieldValues: { 'Custom.Team': '' } })).status, 400);
   });
 
   it('keeps publication disabled when writes are off', async () => {
@@ -1762,6 +1784,36 @@ describe('Workspace with several configured Azure DevOps projects', () => {
     assert.equal(wrong.json.code, 'ado-project-mismatch');
     assert.equal((await s.raw('GET', `${runsUrl}/${RUN_A}`, undefined, { adoProject: 'Beta' })).status, 409);
     assert.equal((await s.raw('GET', `${runsUrl}/${RUN_A}`)).status, 200);
+  });
+
+  it('publishing routes can name another destination project; the source project is still checked and other routes ignore the header', async () => {
+    const s = await startMulti();
+    record(s, RUN_A, 'Alpha');
+    const target = `${runsUrl}/${RUN_A}/ado-target`;
+    // No header: the story's own project, as before.
+    const own = await s.raw('GET', target);
+    assert.equal(own.status, 200);
+    assert.equal(own.json.project, 'Alpha');
+    // The same project named explicitly changes nothing.
+    assert.equal((await s.raw('GET', target, undefined, { publishProject: 'alpha' })).json.project, 'Alpha');
+    // Another configured project: the destination connection answers, although the run was created under Alpha.
+    const other = await s.raw('GET', target, undefined, { publishProject: 'Beta' });
+    assert.equal(other.status, 200);
+    assert.equal(other.json.project, 'Beta');
+    assert.equal(other.json.selection, null);
+    // The listing of publications is a publishing route too, and reads the same story data.
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/publications`, undefined, { publishProject: 'Beta' })).status, 200);
+    // An unknown project is refused, never replaced by the story's project.
+    const unknown = await s.raw('GET', target, undefined, { publishProject: 'Gamma' });
+    assert.equal(unknown.status, 409);
+    assert.equal(unknown.json.code, 'ado-project-unconfigured');
+    // The source project is still decided by the stored runs: a conflicting selection stays a mismatch.
+    const conflict = await s.raw('GET', target, undefined, { adoProject: 'Beta', publishProject: 'Beta' });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.code, 'ado-project-mismatch');
+    // A route that is not a publishing route ignores the header: the run is still only usable under its own project.
+    assert.equal((await s.raw('GET', `${runsUrl}/${RUN_A}/workspace`, undefined, { publishProject: 'Beta' })).status, 200);
+    assert.equal((await s.raw('GET', runsUrl, undefined, { publishProject: 'Gamma' })).status, 200);
   });
 
   it('requires an explicit selection for a historical run that records no project, and then accepts it', async () => {

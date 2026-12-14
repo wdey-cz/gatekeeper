@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { analyzeStory, rootProjectProblem } from '../analyze';
-import { AdoProjectError, configForStory, configForTarget, readProjectEvidence, resolveStoryForCommand, resolveStoryTarget, storyScopeOf } from '../adoTargets';
+import { AdoProjectError, configForDestination, configForStory, configForTarget, readProjectEvidence, resolveStoryForCommand, resolveStoryTarget, storyScopeOf } from '../adoTargets';
 import { harvestDossier } from '../ado/harvest';
 import { loadConfig, type GatekeeperConfig } from '../config';
 import { canonicalStoryUrl, InputError, parseStoryInput } from '../input';
@@ -176,6 +176,20 @@ describe('run-loading boundary', () => {
     assert.equal(alpha.loadRun(STORY, RUN_A).runId, RUN_A);
     assert.throws(() => beta.loadRun(STORY, RUN_A), (e: unknown) => e instanceof WorkspaceError && e.code === 'invalid-state' && /Alpha/.test(e.message));
     assert.equal(beta.loadRun(STORY, RUN_B).runId, RUN_B, 'no record: bound by an explicit selection');
+  });
+
+  it('a destination configuration loads a run recorded for another project, and lifts nothing else', () => {
+    const config = multiConfig();
+    withRun(config, RUN_A, 'Alpha');
+    const destination = configForDestination(config, BETA);
+    assert.equal(destination.publicationDestination, true);
+    assert.equal(destination.multiProject, true);
+    assert.deepEqual(destination.targets.map((x) => x.project), ['Beta']);
+    assert.equal(destination.target.project, 'Beta');
+    assert.equal(configForTarget(config, BETA).publicationDestination, undefined, 'the ordinary per-project copy is unchanged');
+    assert.equal(new WorkspaceService(destination).loadRun(STORY, RUN_A).runId, RUN_A, 'the run was created under Alpha');
+    assert.throws(() => new WorkspaceService(configForTarget(config, BETA)).loadRun(STORY, RUN_A), (e: unknown) => e instanceof WorkspaceError && /Alpha/.test(e.message));
+    assert.equal(code(() => configForDestination(config, { ...BETA, project: 'Gamma' })), 'unconfigured', 'only a configured project can be a destination');
   });
 
   it('does not change how one configured project loads a run', () => {

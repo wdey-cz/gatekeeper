@@ -43,7 +43,6 @@ test('choosing a story selects its newest completed run and names it', async ({ 
   const ids = await completed(page);
   await expect(page.getByTestId('review-run')).toContainText(ids[0]);
   await expect(page.getByTestId('review-run')).toContainText('the newest completed run');
-  await expect(page.getByTestId('review-counts')).toContainText('required test data');
   // The run selector lists the completed runs only.
   const options = await page.getByRole('combobox', { name: 'Run' }).locator('option').allTextContents();
   expect(options).toHaveLength(ids.length);

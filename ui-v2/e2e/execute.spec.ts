@@ -247,7 +247,7 @@ test('Save Plan sends nothing, shows the real planner console, ends in a saved a
   let phase: 'ready' | 'planning' | 'saved' = 'ready';
   let polls = 0;
   const bodies: unknown[] = [];
-  const LINES = ['[Planner] Preparing execution inputs', '[Planner] Reading execution story', '[Planner] Mapping approved test cases', 'tool call: browser_snapshot', '[Planner] Validating the plan', '[Planner] Saving the plan', '[Planner] Plan saved successfully'];
+  const LINES = ['[Planner] Preparing execution inputs', '[Planner] Reading execution story', '[Planner] Mapping approved test cases', 'tool call: browser_snapshot', 'Refused by the gateway (browser_select_text, STEP-2): the text is part of a control (a button, link or field); nothing was selected', '[Planner] Validating the plan', '[Planner] Saving the plan', '[Planner] Plan saved successfully'];
   await mockSavedStory(page, () => (phase === 'ready' ? pwView() : phase === 'planning' ? pwView({ status: 'planning', busy: { operation: 'plan', startedAt: '2026-12-14T10:00:00.000Z' }, canSavePlan: false }) : pwView({ status: 'plan-saved', planSaved: true, planVerified: true, canSavePlan: false, planSha256: 'a'.repeat(64), planMarkdown: PLAN_TEXT })), async (p) => {
     await p.route(new RegExp(`${BASE}/${ID}/playwright/plan$`), (r) => { bodies.push(r.request().postDataJSON()); phase = 'planning'; return r.fulfill({ status: 202, json: planJob('running', LINES.slice(0, 2)) }); });
     await p.route('**/api/jobs/J-plan', (r) => { polls += 1; if (polls >= 3) phase = 'saved'; return r.fulfill({ json: polls < 3 ? planJob('running', LINES.slice(0, 4)) : planJob('completed', LINES) }); });
@@ -263,6 +263,7 @@ test('Save Plan sends nothing, shows the real planner console, ends in a saved a
   await expect(page.getByTestId('plan-status')).toContainText('matches the execution story');
   await expect(consoleBox).toContainText('[Planner] Plan saved successfully');
   await expect(consoleBox).toContainText('tool call: browser_snapshot');
+  await expect(consoleBox).toContainText('Refused by the gateway (browser_select_text, STEP-2): the text is part of a control');
   await expect(page.getByTestId('save-plan')).toBeDisabled();
   await expect(page.getByTestId('playwright-execute')).toBeDisabled();
   await page.getByTestId('plan-view').locator('summary').click();
