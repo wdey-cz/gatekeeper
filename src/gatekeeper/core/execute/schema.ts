@@ -42,6 +42,8 @@ export const ExecuteState = z.object({
    * they were used: such a plan is stale once an answered clarification applies to its cases.
    */
   clarifications: z.object({ digest: Sha256, items: z.array(z.object({ gapId: z.string().regex(/^GAP-[QUCADFW]-\d{2,3}$/), sha256: Sha256 }).strict()).max(500) }).strict().nullable().optional(),
+  /** The project knowledge files the plan was made with (hashes only). Absent in records written before: not stale for knowledge. */
+  knowledge: z.object({ digest: Sha256, files: z.array(z.object({ source: z.string().min(1).max(80), sha256: Sha256 }).strict()).max(20) }).strict().nullable().optional(),
   latestGeneration: z.string().regex(/^G\d{3}$/).nullable(),
   /** The newest Playwright execution run (runs/X001); absent in records written before Stage E5. */
   latestRun: z.string().regex(/^X\d{3}$/).nullable().optional(),

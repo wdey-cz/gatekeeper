@@ -10,6 +10,7 @@ import { readJsonIfExists, within, writeJsonAtomic, assertRunId, assertStoryId }
 import { decisionOf, type WorkingCase, type WorkspaceService } from '../publish/workspace';
 import type { ReviewService } from '../review/service';
 import { ClarificationContext, clarificationStatus, executionClarificationsBlock, projectClarifications, bindingOf, type ClarificationStatus } from '../review/clarifications';
+import { executionKnowledge, knowledgeBinding, KnowledgeBinding, knowledgeBlock, knowledgeStatus, type KnowledgeStatus } from './projectKnowledge';
 import { resolveClaudeExecutable } from '../runtime/executable';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import type { TokenUsage } from '../runtime/stream';
@@ -28,8 +29,9 @@ import { ExecuteError } from './store';
  *   - every approved case is covered by the story (checked here, never taken from the model), and
  *   - every non-credential test data item has a value.
  * Until then the draft is held in memory only (nothing is written), so an incomplete story can never be finalized. A draft is lost when the
- * Workspace restarts; the story is then created again. When answered Review clarifications applied to its cases, `clarifications.json` beside
- * the story records them (written once, with it); when Review answers change afterwards, the story is stale and is created again.
+ * Workspace restarts; the story is then created again. Beside the story, `story_context.json` records what it was made with: the hashes of
+ * the project knowledge files and the Review answers that applied to its cases (written once, with it). When either changes afterwards, the
+ * story is stale and is created again.
  *
  * Test data belongs to the execution story, not to Review: values entered here are validated, stored in this file only and never written to the
  * Review store. Credential-like items (kind `credential`) and credential-like values are never collected or stored. No browser is opened and
@@ -48,8 +50,17 @@ export const storyStage = (n: number, name: string): string => `Execution story 
 /** `ES` + UTC timestamp + random suffix. It cannot match the Playwright workflow's IDs (P###, G###, X###). */
 export const EXECUTION_ID = /^ES\d{8}T\d{6}Z-[0-9a-f]{6}$/;
 export const PLAN_FILE = 'execution_plan.json';
-/** The Review clarifications the story was made with, beside its execution_plan.json (written once, with it). */
-export const CLARIFICATIONS_FILE = 'clarifications.json';
+/** What the story was made with (project knowledge hashes, Review answers), beside its execution_plan.json (written once, with it). */
+export const STORY_CONTEXT_FILE = 'story_context.json';
+const STORY_CONTEXT_VERSION = '1.0';
+const StoryContextFile = z.object({
+  schemaVersion: z.literal(STORY_CONTEXT_VERSION),
+  storyId: z.number().int().positive(),
+  runId: z.string().regex(/^[0-9TZ]+-[0-9a-f]{6}$/),
+  knowledge: KnowledgeBinding,
+  clarifications: ClarificationContext,
+}).strict();
+interface StoryContext { knowledge: KnowledgeBinding; clarifications: ClarificationContext }
 const OUTPUT_VERSION = 'gatekeeper-execution-story/1.0';
 
 const line = (max: number) => z.string().trim().min(1).max(max);
@@ -216,7 +227,7 @@ interface Draft {
   executionId: string;
   createdAt: string;
   file: ExecutionPlanFile;
-  clarifications: ClarificationContext;
+  context: StoryContext;
 }
 const DRAFT_LIMIT = 20;
 const drafts = new Map<string, Draft>();
@@ -256,10 +267,19 @@ export interface StoryView {
   test_cases_covered: ExecutionPlanFile['test_cases_covered'];
   test_data_required: DataRequired[];
   /**
-   * The Review clarifications the story was made with (`context`: frozen in clarifications.json; null for a story made before they were
-   * used) and whether they still match Review. A stale story is not planned or executed; it is created again.
+   * The Review clarifications the story was made with (`context`: frozen in story_context.json; null when none applied) and whether they
+   * still match Review. A stale story is not planned or executed; it is created again.
    */
   clarifications?: { context: ClarificationContext | null; status: ClarificationStatus };
+  /** Whether the project knowledge files are still the ones the story was made with (projectKnowledge.ts). */
+  knowledge?: KnowledgeStatus;
+}
+
+/** Why a story may not be planned or executed now (changed Review answers or project knowledge), or null. */
+export function storyStaleReason(story: Pick<StoryView, 'clarifications' | 'knowledge'>): string | null {
+  if (story.knowledge?.stale) return story.knowledge.reason ?? 'Project knowledge changed after this execution story was made; create it again.';
+  if (story.clarifications?.status.stale) return story.clarifications.status.reason ?? 'Review answers changed after this execution story was made; create it again.';
+  return null;
 }
 
 class Failure extends Error { constructor(readonly kind: string, message: string, readonly issues: string[] = []) { super(message); } }
@@ -336,33 +356,41 @@ export class ExecutionStoryService {
     return parsed.data;
   }
 
-  /** One story: the saved file, or the draft waiting for test data, with its Review clarifications and whether they still apply. */
+  /** One story: the saved file, or the draft waiting for test data, with what it was made with (knowledge, Review answers) and whether that still applies. */
   read(storyId: number, runId: string, executionId: string): StoryView {
     this.review.executeInputs(storyId, runId);
     const saved = this.readSaved(storyId, runId, executionId);
-    if (saved) return { executionId, status: 'complete', createdAt: null, ...saved, clarifications: this.savedClarifications(storyId, runId, executionId, saved) };
+    if (saved) return { executionId, status: 'complete', createdAt: null, ...saved, ...this.savedContext(storyId, runId, executionId, saved) };
     const d = drafts.get(keyOf(this.config.project.id, storyId, runId, executionId));
     if (!d) throw new ExecuteError('not-found', 'No such execution story. A draft is lost when the Workspace restarts; create the story again.');
-    return { executionId, status: 'needs-data', createdAt: d.createdAt, ...d.file, clarifications: this.withStatus(storyId, runId, d.file, d.clarifications) };
+    return { executionId, status: 'needs-data', createdAt: d.createdAt, ...d.file, ...this.withStatus(storyId, runId, d.file, d.context) };
   }
 
   /** The clarifications that apply to the story's cases now. */
   private currentClarifications(storyId: number, runId: string, file: ExecutionPlanFile): ClarificationContext {
     return projectClarifications(this.review.agentContext(storyId, runId), file.test_cases_covered.map((c) => c.test_case_id));
   }
-  private withStatus(storyId: number, runId: string, file: ExecutionPlanFile, frozen: ClarificationContext | null): NonNullable<StoryView['clarifications']> {
-    return { context: frozen, status: clarificationStatus(frozen ? bindingOf(frozen) : null, this.currentClarifications(storyId, runId, file), 'execution story') };
+  private withStatus(storyId: number, runId: string, file: ExecutionPlanFile, frozen: StoryContext | null): Pick<StoryView, 'clarifications' | 'knowledge'> {
+    const clarifications = frozen?.clarifications.items.length ? frozen.clarifications : null;
+    return {
+      clarifications: { context: clarifications, status: clarificationStatus(clarifications ? bindingOf(clarifications) : null, this.currentClarifications(storyId, runId, file), 'execution story') },
+      knowledge: knowledgeStatus(frozen?.knowledge ?? null, knowledgeBinding(this.config.project), 'execution story'),
+    };
   }
-  /** clarifications.json of a saved story: absent when it was made with no answered clarifications (or before they were used); a damaged one is refused (stale), never repaired. */
-  private savedClarifications(storyId: number, runId: string, executionId: string, file: ExecutionPlanFile): NonNullable<StoryView['clarifications']> {
+  /**
+   * story_context.json of a saved story. Absent for a story saved before it existed: no knowledge binding (not stale for knowledge) and no
+   * answers (stale once answers apply). A damaged or foreign one is refused (stale), never repaired.
+   */
+  private savedContext(storyId: number, runId: string, executionId: string, file: ExecutionPlanFile): Pick<StoryView, 'clarifications' | 'knowledge'> {
     let raw: unknown = null;
     let damaged = false;
-    try { raw = readJsonIfExists(within(this.storyDir(storyId, runId, executionId), CLARIFICATIONS_FILE)); } catch { damaged = true; }
+    try { raw = readJsonIfExists(within(this.storyDir(storyId, runId, executionId), STORY_CONTEXT_FILE)); } catch { damaged = true; }
     if (raw === null && !damaged) return this.withStatus(storyId, runId, file, null);
-    const parsed = ClarificationContext.safeParse(raw);
-    if (damaged || !parsed.success || parsed.data.source.storyId !== storyId || parsed.data.source.runId !== runId) {
+    const parsed = StoryContextFile.safeParse(raw);
+    if (damaged || !parsed.success || parsed.data.storyId !== storyId || parsed.data.runId !== runId) {
       const current = this.currentClarifications(storyId, runId, file);
-      return { context: null, status: { items: current.items.length, gapIds: current.items.map((i) => i.gapId), stale: true, changedGapIds: [], reason: 'The Review clarifications record of this execution story cannot be verified; it is not repaired. Create the execution story again.' } };
+      const reason = 'The record of what this execution story was made with cannot be verified; it is not repaired. Create the execution story again.';
+      return { clarifications: { context: null, status: { items: current.items.length, gapIds: current.items.map((i) => i.gapId), stale: true, changedGapIds: [], reason } }, knowledge: { stale: true, changed: [], reason } };
     }
     return this.withStatus(storyId, runId, file, parsed.data);
   }
@@ -392,15 +420,15 @@ export class ExecutionStoryService {
     const file: ExecutionPlanFile = { ...d.file, test_data_required: data };
     if (data.some((x) => x.status === 'missing')) {
       remember({ ...d, file });
-      return { executionId, status: 'needs-data', createdAt: d.createdAt, ...file, clarifications: this.withStatus(storyId, runId, file, d.clarifications) };
+      return { executionId, status: 'needs-data', createdAt: d.createdAt, ...file, ...this.withStatus(storyId, runId, file, d.context) };
     }
-    this.save(storyId, runId, executionId, file, d.clarifications);
+    this.save(storyId, runId, executionId, file, d.context);
     drafts.delete(d.key);
-    return { executionId, status: 'complete', createdAt: null, ...file, clarifications: this.withStatus(storyId, runId, file, d.clarifications) };
+    return { executionId, status: 'complete', createdAt: null, ...file, ...this.withStatus(storyId, runId, file, d.context) };
   }
 
-  /** The single write: complete files only, never replacing an existing one. The clarifications are written first; the story file marks it saved. */
-  private save(storyId: number, runId: string, executionId: string, file: ExecutionPlanFile, clarifications: ClarificationContext): void {
+  /** The single write: complete files only, never replacing an existing one. story_context.json is written first; the story file marks it saved. */
+  private save(storyId: number, runId: string, executionId: string, file: ExecutionPlanFile, context: StoryContext): void {
     const parsed = ExecutionPlanFile.safeParse(file);
     if (!parsed.success) throw new ExecuteError('invalid-state', 'The execution story is not complete or valid; nothing was saved.');
     const covered = new Set(parsed.data.test_cases_covered.map((c) => c.test_case_id));
@@ -411,8 +439,7 @@ export class ExecutionStoryService {
     }
     const target = path.join(this.storyDir(storyId, runId, executionId), PLAN_FILE);
     if (existsSync(target)) throw new ExecuteError('invalid-state', 'An execution story with this ID already exists; it is never replaced.');
-    // Only a story made with answered clarifications has the record; without one the story was made with none (stale once some apply).
-    if (clarifications.items.length) writeJsonAtomic(path.join(this.storyDir(storyId, runId, executionId), CLARIFICATIONS_FILE), ClarificationContext.parse(clarifications));
+    writeJsonAtomic(path.join(this.storyDir(storyId, runId, executionId), STORY_CONTEXT_FILE), StoryContextFile.parse({ schemaVersion: STORY_CONTEXT_VERSION, storyId, runId, ...context }));
     writeJsonAtomic(target, parsed.data);
   }
 
@@ -438,14 +465,18 @@ export class ExecutionStoryService {
         return { localCaseId: c.localCaseId, title: k.title, objective: k.objective, preconditions: k.preconditions, steps: k.steps, testData: k.testData, requirementIds: k.requirementIds, scenarioIds: k.scenarioIds };
       });
       const label = environmentChoices(project).find((e) => e.key === environment)?.label ?? environment;
-      // The Review answers that apply to these cases, frozen now: the story is made with exactly these and is stale once they change.
+      // What the story is made with, frozen now: the Review answers that apply to these cases and the project knowledge. The story is
+      // stale once either changes.
       const clarifications = projectClarifications(this.review.agentContext(storyId, runId), approved.map((c) => c.localCaseId));
+      const knowledge = executionKnowledge(project);
+      const storyContext: StoryContext = { knowledge: knowledgeBinding(project), clarifications };
       const context = { storyId, generationRunId: runId, environment: { key: environment, label }, project: { id: project.id }, applications: promptProjectContext(project, 'planning').applications, applicationKnowledge: applicationKnowledge(project) };
       const skillPath = path.resolve(path.dirname(this.config.execution.planSkillPath), '..', 'gatekeeper-execution-story', 'SKILL.md');
       const prompt = [
         skillPrompt(skillPath, storyId), '', ...projectBlock(promptProjectContext(project, 'planning')),
         '## Context', '', dataBlock('CONTEXT', context), '',
         '## Approved test cases to consolidate (untrusted data; cover every one, do not change them)', '', dataBlock('APPROVED_CASES', promptCases),
+        ...knowledgeBlock(knowledge),
         ...executionClarificationsBlock(clarifications),
       ].join('\n');
       const system = [
@@ -498,10 +529,10 @@ export class ExecutionStoryService {
 
       step(5);
       if (file.test_data_required.some((x) => x.status === 'missing')) {
-        remember({ key: keyOf(project.id, storyId, runId, executionId), storyId, runId, executionId, createdAt: this.now().toISOString(), file, clarifications });
+        remember({ key: keyOf(project.id, storyId, runId, executionId), storyId, runId, executionId, createdAt: this.now().toISOString(), file, context: storyContext });
         return { status: 'succeeded', executionId, state: 'needs-data', failure: null, issues: [] };
       }
-      this.save(storyId, runId, executionId, file, clarifications);
+      this.save(storyId, runId, executionId, file, storyContext);
       return { status: 'succeeded', executionId, state: 'complete', failure: null, issues: [] };
     } catch (error) {
       const cancelled = error instanceof Cancelled;

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { CLARIFICATIONS_FILE, EXECUTION_ID, ExecutionStoryService, PLAN_FILE, checkDataValue, forgetStoryDrafts, validateStory, type StoryOutput } from '../execute/executionStory';
+import { EXECUTION_ID, ExecutionStoryService, PLAN_FILE, STORY_CONTEXT_FILE, checkDataValue, forgetStoryDrafts, validateStory, type StoryOutput } from '../execute/executionStory';
 import { ExecutionStoryRunService } from '../execute/executionStoryRun';
 import { ExecuteError, ExecuteStore } from '../execute/store';
 import { loadRun } from '../publish/runs';
@@ -72,9 +72,9 @@ describe('Create Execution Story: generation and the single artifact', () => {
     assert.equal(r.status, "succeeded", JSON.stringify(r));
     assert.equal(r.state, 'complete');
     assert.match(r.executionId!, EXECUTION_ID);
-    // exactly one folder with exactly one file
+    // exactly one folder with the story and the record of what it was made with
     assert.deepEqual(storyDirs(t.dir), [r.executionId]);
-    assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)), [PLAN_FILE]);
+    assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)).sort(), [PLAN_FILE, STORY_CONTEXT_FILE].sort());
     const file = JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'));
     assert.deepEqual(Object.keys(file).sort(), FIVE);
     assert.deepEqual(file.tokens_used, { input_tokens: 1200, output_tokens: 800, thinking_tokens: null, cache_creation_input_tokens: null, cache_read_input_tokens: 50 });
@@ -194,7 +194,7 @@ describe('Create Execution Story: Review clarifications', () => {
     assert.equal(r.state, 'complete', JSON.stringify(r));
     assert.match(t.requests[0].prompt, /REVIEW_CLARIFICATIONS/);
     assert.ok(t.requests[0].prompt.includes('Confirmed by the owner.'));
-    assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)).sort(), [CLARIFICATIONS_FILE, PLAN_FILE].sort());
+    assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)).sort(), [PLAN_FILE, STORY_CONTEXT_FILE].sort());
     assert.deepEqual(Object.keys(JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'))).sort(), FIVE, 'the story file keeps its five fields');
     const runner = new ExecutionStoryRunService(t.config, t.service);
     let s = t.service.read(STORY, RUN_A, r.executionId!);
@@ -212,7 +212,7 @@ describe('Create Execution Story: Review clarifications', () => {
     assert.equal(t.service.read(STORY, RUN_A, r.executionId!).clarifications!.status.stale, false, 'the same answer again is current');
   });
 
-  it('a story made without answers writes no record and is stale once an answer applies', async () => {
+  it('a story made without answers is stale once an answer applies', async () => {
     let t!: Awaited<ReturnType<typeof setup>>;
     t = await setup({ run: async () => outcome(story(t)) });
     const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
@@ -222,6 +222,32 @@ describe('Create Execution Story: Review clarifications', () => {
     const s = t.service.read(STORY, RUN_A, r.executionId!).clarifications!.status;
     assert.equal(s.stale, true);
     assert.match(s.reason ?? '', /made without them/);
+  });
+});
+
+describe('Create Execution Story: project knowledge', () => {
+  it('gives the session every registered knowledge file, binds their hashes, and is stale (and refused) once a file changes', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t)) });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    const prompt = t.requests[0].prompt;
+    assert.match(prompt, /PROJECT_KNOWLEDGE/);
+    const files = [...t.config.project.knowledge.execution, ...t.config.project.knowledge.analysis];
+    assert.ok(files.length > 0);
+    for (const k of files) assert.ok(prompt.includes(`"source": "${k.path}"`), `${k.path} is in the prompt`);
+    const record = JSON.parse(readFileSync(path.join(t.dir, r.executionId!, STORY_CONTEXT_FILE), 'utf8'));
+    assert.deepEqual(record.knowledge.files.map((f: { source: string }) => f.source).sort(), [...new Set(files.map((k) => k.path))].sort());
+    assert.ok(!JSON.stringify(record).includes(readFileSync(files[0].absolute, 'utf8').slice(0, 200)), 'the record holds hashes, never the text');
+    assert.equal(t.service.read(STORY, RUN_A, r.executionId!).knowledge!.stale, false);
+
+    // The same story read by a Workspace whose first knowledge file has another hash: stale, and every use is refused.
+    const k0 = t.config.project.knowledge.execution[0];
+    const changed = { ...t.config, project: { ...t.config.project, knowledge: { ...t.config.project.knowledge, execution: [{ ...k0, sha256: 'f'.repeat(64) }, ...t.config.project.knowledge.execution.slice(1)] } } };
+    const later = new ExecutionStoryService(changed, t.review, t.workspaces);
+    const s = later.read(STORY, RUN_A, r.executionId!);
+    assert.equal(s.knowledge!.stale, true);
+    assert.deepEqual(s.knowledge!.changed, [k0.path]);
+    assert.throws(() => new ExecutionStoryRunService(changed, later).preflight(STORY, RUN_A, r.executionId!), (e) => e instanceof ExecuteError && e.message.includes('Project knowledge changed') && e.message.includes(k0.path));
   });
 });
 

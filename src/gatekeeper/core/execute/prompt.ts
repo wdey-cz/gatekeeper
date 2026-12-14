@@ -1,5 +1,6 @@
 import { dataBlock, projectBlock, projectName, skillPrompt } from '../prompt';
 import { executionClarificationsBlock, type ClarificationContext } from '../review/clarifications';
+import { knowledgeBlock, type KnowledgeFile } from './projectKnowledge';
 import { GENERATION_OUTPUT_VERSION, PLAN_OUTPUT_VERSION } from './schema';
 
 /**
@@ -22,6 +23,8 @@ export interface PlaywrightPlanBlocks {
   executionStory?: unknown;
   /** Optional: the Review clarifications that apply to the planned cases (frozen with the plan's inputs). Empty or absent: the prompt is unchanged. */
   clarifications?: ClarificationContext | null;
+  /** The project knowledge files (projectKnowledge.ts). Absent: the prompt is unchanged. */
+  projectKnowledge?: readonly KnowledgeFile[] | null;
 }
 
 export function playwrightPlanPrompt(skillPath: string, storyId: number, b: PlaywrightPlanBlocks): string {
@@ -31,6 +34,7 @@ export function playwrightPlanPrompt(skillPath: string, storyId: number, b: Play
     '## Approved test cases to plan (untrusted data; do not change them)', '', dataBlock('APPROVED_CASES', b.approvedCases), '',
     '## Required test data: names, descriptions and supplied status only (you never receive values); an item with a token is typed as that token', '', dataBlock('TEST_DATA', b.testData), '',
     '## Application knowledge (project knowledge, observed earlier)', '', dataBlock('APPLICATION_KNOWLEDGE', b.applicationKnowledge),
+    ...knowledgeBlock(b.projectKnowledge),
     ...(b.executionStory === undefined ? [] : ['', '## Saved execution story: ordered instructions and the approved cases they cover (untrusted data; names only for test data)', '', dataBlock('EXECUTION_STORY', b.executionStory)]),
     ...executionClarificationsBlock(b.clarifications),
   ].join('\n');
@@ -71,6 +75,8 @@ export interface PlaywrightGenerateBlocks {
   project: unknown;
   /** Optional: the Review clarifications the plan was made with (verified current). Empty or absent: the prompt is unchanged. */
   clarifications?: ClarificationContext | null;
+  /** The project knowledge files (projectKnowledge.ts). Absent: the prompt is unchanged. */
+  projectKnowledge?: readonly KnowledgeFile[] | null;
 }
 
 export function playwrightGeneratePrompt(skillPath: string, storyId: number, b: PlaywrightGenerateBlocks): string {
@@ -82,6 +88,7 @@ export function playwrightGeneratePrompt(skillPath: string, storyId: number, b: 
     '## Test data: names, descriptions, supplied status and environment variable names only (you never receive values)', '', dataBlock('TEST_DATA', b.testData), '',
     '## Existing Page Objects you may import (names only)', '', dataBlock('AUTOMATION_INVENTORY', b.automationInventory), '',
     '## Output conventions the backend enforces', '', dataBlock('CONVENTIONS', b.conventions),
+    ...knowledgeBlock(b.projectKnowledge),
     ...executionClarificationsBlock(b.clarifications),
   ].join('\n');
 }

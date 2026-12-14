@@ -687,6 +687,24 @@ describe('Execute workflow E4: generating Playwright specifications from the app
   }
   const gens = (dir: string) => (existsSync(path.join(dir, 'generated')) ? readdirSync(path.join(dir, 'generated')) : []);
 
+  it('gives the run-level planner and generator the project knowledge files, binds their hashes, and refuses approval and generation once a file changed', async () => {
+    const sc = scripted(outcome(planOf(['TC-001', 'TC-002'])));
+    const s = await e2Setup({ run: sc.run });
+    assert.equal((await run(s)).status, 'succeeded');
+    const files = [...new Set([...s.config.project.knowledge.execution, ...s.config.project.knowledge.analysis].map((k) => k.path))];
+    assert.ok(files.length > 0);
+    assert.match(sc.requests[0].prompt, /PROJECT_KNOWLEDGE/);
+    for (const f of files) assert.ok(sc.requests[0].prompt.includes(`"source": "${f}"`), f);
+    assert.deepEqual(s.store.readState(STORY, RUN_A)!.knowledge!.files.map((f) => f.source), files);
+    const k0 = s.config.project.knowledge.execution[0];
+    const changed = { ...s.config, project: { ...s.config.project, knowledge: { ...s.config.project.knowledge, execution: [{ ...k0, sha256: 'f'.repeat(64) }, ...s.config.project.knowledge.execution.slice(1)] } } };
+    const approve = (svc: PlaywrightPlanService) => svc.approve({ storyId: STORY, runId: RUN_A, expectedRevision: s.store.readState(STORY, RUN_A)!.revision, planRevision: 1, typedName: 'Pat', actor: 'alice' });
+    await assert.rejects(approve(new PlaywrightPlanService(changed, s.review, s.workspaces)), (e) => e instanceof ExecuteError && e.message.includes('Project knowledge changed') && e.message.includes(k0.path));
+    await approve(s.service);
+    assert.equal(new PlaywrightGenerateService(s.config, s.review, s.workspaces).preflight(STORY, RUN_A).state.status, 'approved');
+    assert.throws(() => new PlaywrightGenerateService(changed, s.review, s.workspaces).preflight(STORY, RUN_A), (e) => e instanceof ExecuteError && /Project knowledge changed/.test(e.message));
+  });
+
   it('binds the Review answers that apply to the planned cases: planner and generator receive them, and a change refuses approval and generation', async () => {
     const sc = scripted(outcome(planOf(['TC-001', 'TC-002'])));
     const s = await e2Setup({ run: sc.run });

@@ -12,7 +12,8 @@ import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runt
 import { applicationKnowledge, promptProjectContext } from '../../projects/context';
 import { playwrightGeneratePrompt, playwrightGenerateSystemPrompt } from './prompt';
 import { EXECUTE_SCHEMA_VERSION, PlaywrightGenerationOutput, playwrightGenerationJsonSchema, SPEC_PATH, type ExecuteState, type GenerationManifest } from './schema';
-import { planClarifications, type PlanProgress } from './service';
+import { planClarifications, planKnowledge, type PlanProgress } from './service';
+import { executionKnowledge } from './projectKnowledge';
 import { ExecuteError, ExecuteStore } from './store';
 
 /**
@@ -237,6 +238,8 @@ export class PlaywrightGenerateService {
     if (current.length === 0 || current.length !== bound.length || current.some((v, i) => v !== bound[i])) throw new ExecuteError('invalid-state', 'The approved test cases changed after the plan was approved. Plan and approve again.');
     const clarifications = planClarifications(this.review, state);
     if (clarifications.stale) throw new ExecuteError('invalid-state', clarifications.reason ?? 'Review answers changed after the plan was made. Plan and approve again.');
+    const knowledge = planKnowledge(this.config.project, state);
+    if (knowledge.stale) throw new ExecuteError('invalid-state', knowledge.reason ?? 'Project knowledge changed after the plan was made. Plan and approve again.');
     return { state, planText, cases, clarifications: clarifications.context };
   }
 
@@ -292,7 +295,7 @@ export class PlaywrightGenerateService {
       const outcome = await (this.deps.run ?? runClaude)({
         executable: this.deps.executable ?? resolveClaudeExecutable(this.config.claudePath),
         cwd: this.config.repoRoot,
-        prompt: playwrightGeneratePrompt(skillPath, storyId, { context, plan: pre.planText, approvedCases, testData, automationInventory: { pageObjects, notes: ['Page Object hosts are not listed on purpose: addresses come from the environment variables.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: pre.clarifications }),
+        prompt: playwrightGeneratePrompt(skillPath, storyId, { context, plan: pre.planText, approvedCases, testData, automationInventory: { pageObjects, notes: ['Page Object hosts are not listed on purpose: addresses come from the environment variables.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: pre.clarifications, projectKnowledge: executionKnowledge(project) }),
         appendSystemPrompt: playwrightGenerateSystemPrompt(storyId, runId, pre.state.environment ?? '', ids, project.id, approved.planRevision, approved.planSha256),
         jsonSchema: playwrightGenerationJsonSchema(),
         model: this.config.model,

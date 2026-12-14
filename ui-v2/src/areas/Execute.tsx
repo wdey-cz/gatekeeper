@@ -80,8 +80,8 @@ function StoryPanel({ url, view, setView }: { url: string; view: ExecutionStoryV
         {' '}· created in {minutes(view.time_taken)} · <Tokens t={view.tokens_used} />
       </p>
       <div className="small" data-testid="story-covered">{view.test_cases_covered.map((c) => <span key={c.test_case_id} className="mono" title={c.title}>{c.test_case_id}{' '}</span>)}</div>
-      {view.clarifications?.status.stale
-        ? <div data-testid="story-clarifications-stale"><Notice kind="warn">{view.clarifications.status.reason}</Notice></div>
+      {(view.knowledge?.stale || view.clarifications?.status.stale)
+        ? <div data-testid="story-clarifications-stale"><Notice kind="warn">{view.knowledge?.stale ? view.knowledge.reason : view.clarifications?.status.reason}</Notice></div>
         : view.clarifications && view.clarifications.status.items > 0
           && <p className="muted small" data-testid="story-clarifications">Made with {view.clarifications.status.items} Review answer{view.clarifications.status.items === 1 ? '' : 's'}: <span className="mono">{view.clarifications.status.gapIds.join(', ')}</span></p>}
 

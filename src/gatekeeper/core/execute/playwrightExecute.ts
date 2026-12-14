@@ -2,7 +2,7 @@ import { browserEnvSources, loadEnvironmentBrowserConfig, type BrowserCheckConfi
 import type { EnvironmentPolicy } from '../browser/environments';
 import type { GatekeeperConfig } from '../config';
 import { productInfo } from '../../identity';
-import type { ExecutionStoryService } from './executionStory';
+import { storyStaleReason, type ExecutionStoryService } from './executionStory';
 import { parsePlanDetails, buildReportModel, type CaseOutcome } from './playwrightReport';
 import type { ExecutionPlaywrightGenerateService, ExecutionGenerateResult } from './playwrightGenerate';
 import type { StoryIds } from './playwrightPlan';
@@ -95,7 +95,8 @@ export class ExecutionPlaywrightExecuteService {
       return { ready: false, note: error instanceof ExecuteError ? error.message : 'The execution story cannot be read.' };
     }
     if (story.status !== 'complete') return { ready: false, note: 'The execution story is not saved yet. Enter the missing test data first.' };
-    if (story.clarifications?.status.stale) return { ready: false, note: story.clarifications.status.reason ?? 'Review answers changed after the execution story was made; create it again.' };
+    const stale = storyStaleReason(story);
+    if (stale) return { ready: false, note: stale };
     const view = this.reporter.store.read(ids);
     if (view.busy || view.interrupted) return { ready: false, note: 'An operation is running or was interrupted for this execution story.' };
     if (!view.planSaved) return { ready: false, note: 'Save the plan first.' };

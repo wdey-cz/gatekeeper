@@ -139,6 +139,8 @@ export interface ExecutionStoryView {
   test_cases_covered: Array<{ test_case_id: string; title: string; requirement_ids: string[]; instruction_orders: number[] }>;
   test_data_required: StoryDataItem[];
   clarifications?: { context: { items: Array<{ gapId: string }> } | null; status: StoryClarificationStatus };
+  /** Whether the project knowledge files are still the ones the story was made with. */
+  knowledge?: { stale: boolean; changed: string[]; reason: string | null };
 }
 
 /** Execute: the lines of `execution.log` (latest run of the story) from a line number; `next` is where the next poll continues. */
