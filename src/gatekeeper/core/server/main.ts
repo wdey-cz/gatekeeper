@@ -3,6 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel } from '../../env';
+import { PlannerAgentRunner } from '../execute/plannerAgent';
 import { createApp } from './app';
 import { createSecrets } from './security';
 import { PRODUCT_NAME, SOURCE_REPO_ROOT } from '../../identity';
@@ -77,6 +78,19 @@ export function resolveUiVariant(repoRoot: string, env: NodeJS.ProcessEnv = proc
   throw new Error(`${settingLabel(view, 'SM1_UI')} must be v1 or v2 (got "${raw.slice(0, 20)}").`);
 }
 
+/**
+ * Whether Save Plan launches the standalone Planner agent, from GATEKEEPER_PLANNER_AGENT (legacy alias SM1_PLANNER_AGENT): unset, empty or
+ * `off` keeps the gateway-fronted planner, `on` enables the agent. Anything else stops startup. The setting grants no permission by itself:
+ * the agent's own technical guards (hooks, generated seed, tool profile) apply whenever it runs.
+ */
+export function resolvePlannerAgent(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_PLANNER_AGENT;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_PLANNER_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
 function listen(server: http.Server, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (error: NodeJS.ErrnoException) => { server.off('listening', onListening); reject(error); };
@@ -105,6 +119,7 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const uiRoot = path.join(repoRoot, UI_FOLDERS[uiVariant]);
   const distDir = path.join(uiRoot, 'dist');
   const dev = Boolean(opts.dev);
+  const plannerAgent = resolvePlannerAgent(repoRoot);
   // Environment first, then .env (only the port setting is used here).
   const firstPort = resolveUiPort(repoRoot);
   const secrets = createSecrets();
@@ -112,7 +127,8 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const allowedHosts = () => [`${HOST}:${port}`, `localhost:${port}`];
 
   if (!dev) await buildUiIfStale(uiRoot, distDir);
-  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}) });
+  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner() } : {}) });
+  if (plannerAgent) console.log('Save Plan uses the standalone Planner agent (GATEKEEPER_PLANNER_AGENT=on).');
   const server = http.createServer(app);
 
   if (dev) {

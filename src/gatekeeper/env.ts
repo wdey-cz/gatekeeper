@@ -96,6 +96,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   // workspace
   a('GATEKEEPER_UI_PORT', 'SM1_UI_PORT', 'workspace', ['workspace'], '5174', 'Local Workspace port (next ports tried when busy)'),
   a('GATEKEEPER_UI', 'SM1_UI', 'workspace', ['workspace'], 'v1', 'Workspace frontend served by the same server: v1 (default) or v2 (resource management)'),
+  a('GATEKEEPER_PLANNER_AGENT', 'SM1_PLANNER_AGENT', 'workspace', ['workspace'], 'off', 'Playwright workflow Save Plan: on launches the standalone Planner agent (Playwright Test MCP, guarded by hooks, outside the ExecutionGateway); off (default) uses the gateway-fronted planner', { security: true }),
 ]);
 
 /**

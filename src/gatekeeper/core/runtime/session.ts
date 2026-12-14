@@ -14,7 +14,7 @@ import type { ToolProfile } from './claude';
  */
 export const SESSION_STAGES = [
   'RequirementDiscovery', 'RequirementAnalysis', 'TestGeneration', 'TestReview', 'TestRepair',
-  'TestPublication', 'BrowserDiscovery', 'ExecutionPlanning', 'ExecutionStory', 'ExecutionStoryRun', 'PlaywrightPlanning', 'PlaywrightGeneration', 'TestExecution', 'Unknown',
+  'TestPublication', 'BrowserDiscovery', 'ExecutionPlanning', 'ExecutionStory', 'ExecutionStoryRun', 'PlaywrightPlanning', 'PlannerAgent', 'PlaywrightGeneration', 'TestExecution', 'Unknown',
 ] as const;
 export type SessionStage = (typeof SESSION_STAGES)[number];
 
@@ -47,6 +47,7 @@ export const STAGE_LABELS: Readonly<Record<SessionStage, string>> = {
   ExecutionStory: 'execution story (tool-less session)',
   ExecutionStoryRun: 'execution story run (browser session behind the SM1 gateway)',
   PlaywrightPlanning: 'Playwright test planning (guarded read-only browser session)',
+  PlannerAgent: 'Playwright planner agent (standalone session, Playwright Test MCP, guarded by hooks)',
   PlaywrightGeneration: 'Playwright test generation (tool-less session)',
   TestExecution: 'test execution (browser session behind the SM1 gateway)',
   Unknown: 'Claude session (stage not described)',

@@ -144,7 +144,8 @@ describe('R.3 job-stage metadata (trusted session descriptor)', () => {
     assert.equal(STAGE_LABELS.TestPublication, 'publication write session (guarded)');
     assert.equal(STAGE_LABELS.ExecutionPlanning, 'execution planning (tool-less session)');
     assert.equal(STAGE_LABELS.TestExecution, 'test execution (browser session behind the SM1 gateway)');
-    assert.equal(SESSION_STAGES.length, 14);
+    assert.equal(SESSION_STAGES.length, 15, 'the standalone Planner agent stage was added; the earlier labels are unchanged');
+    assert.match(STAGE_LABELS.PlannerAgent, /standalone session, Playwright Test MCP/);
     assert.equal(sessionStage(undefined), 'Unknown');
     assert.equal(sessionStage({ stage: 'Administrator' } as unknown as SessionDescriptor), 'Unknown');
     assert.equal(stageLabel(undefined), 'Claude session (stage not described)');

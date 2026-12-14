@@ -64,7 +64,7 @@ interface Setup {
   withRun: (run: (r: never) => Promise<never>) => ExecutionPlaywrightGenerateService;
 }
 
-async function setup(): Promise<Setup> {
+async function setup(o: { skipTc002?: boolean } = {}): Promise<Setup> {
   const repo = newRepo();
   const config = { ...repo.config, execution: real.execution };
   const design = validDesign() as Record<string, any>;
@@ -89,7 +89,7 @@ async function setup(): Promise<Setup> {
   setStory(storyFile());
   const logs: string[] = [];
   const progress = (signal?: AbortSignal): PlanProgress => ({ ...(signal ? { signal } : {}), stage: () => undefined, log: (m) => logs.push(m) });
-  const planner = { discover: async (_: DiscoveryInput) => ({ ok: true, structured: planOf(['TC-001', 'TC-002']) }) as never };
+  const planner = { discover: async (_: DiscoveryInput) => { const p = planOf(['TC-001', 'TC-002']); if (o.skipTc002) (p.cases[1] as { dataNeeds: string[] }).dataNeeds = ['Unavailable thing']; return { ok: true, structured: p } as never; } };
   const planService = new ExecutionPlaywrightPlanService(config, stories, planner as never, { now, registry: { read: () => ({ entries: [{ generationRunId: RUN_A, localCaseId: 'TC-001', adoTestCaseId: 12345, status: 'published', verification: 'verified' }] }) } as never });
   const savePlan = async (): Promise<void> => { const r = await planService.savePlan({ ...IDS, actor: ACTOR, progress: progress() }); assert.equal(r.status, 'succeeded', JSON.stringify(r.failure)); };
   const mk = (run: (r: never) => Promise<never>) => new ExecutionPlaywrightGenerateService(config, stories, { now, executable: 'unused', run: run as never });
@@ -224,6 +224,20 @@ describe('Generate: expected-result coverage and unmapped cases', () => {
     assert.ok(r.issues.some((i) => i.includes(firstId)), r.issues.join(' | '));
     assert.equal(existsSync(path.join(s.dir, 'tests')), false);
     assert.equal(s.store.readState(IDS)!.status, 'generation-failed');
+  });
+
+  it('a case the plan skipped for unavailable test data gets no test, is recorded as omitted with the plan\'s reason, and the others are generated', async () => {
+    const s = await setup({ skipTc002: true });
+    assert.deepEqual(parsePlanCases(readFileSync(path.join(s.dir, 'plan.md'), 'utf8')).map((p) => [p.caseId, p.skipped !== undefined]), [['TC-001', false], ['TC-002', true]]);
+    let prompt = '';
+    const run = scripted(reply(s, [{ path: 'widgets.spec.ts', content: spec(s.plan, ['TC-001']) }]));
+    const r = await generate(s, s.withRun(((req: { prompt: string }) => { prompt = req.prompt; return run.run(req as never); }) as never));
+    assert.equal(r.status, 'succeeded', JSON.stringify(r));
+    assert.ok(!prompt.includes('"localCaseId":"TC-002"'), 'the skipped case is not given to the generator');
+    const state = s.store.readState(IDS)!;
+    assert.deepEqual(state.tests?.omitted?.map((x) => x.caseId), ['TC-002']);
+    assert.match(state.tests?.omitted?.[0].reason ?? '', /^Skipped by the plan: required test data unavailable/);
+    assert.deepEqual(s.gen.unmappedCases(IDS).map((c) => [c.localCaseId, /Skipped by the plan/.test(c.detail ?? '')]), [['TC-002', true]]);
   });
 
   it('lists an approved case without a generated test as unmapped (no-generated-test), never omitted silently', async () => {

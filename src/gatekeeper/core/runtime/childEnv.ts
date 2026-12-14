@@ -15,7 +15,7 @@
  * playwright-mcp is the local Playwright MCP server and the browser it launches (Milestone R.4: moved
  * here from browser/mcpServer.ts with its own, unchanged allowlist).
  */
-export type ChildEnvProfile = 'ado-read' | 'none' | 'ado-publish' | 'browser' | 'diagnostics' | 'playwright-mcp' | 'playwright-test';
+export type ChildEnvProfile = 'ado-read' | 'none' | 'ado-publish' | 'browser' | 'planner-agent' | 'diagnostics' | 'playwright-mcp' | 'playwright-test';
 
 /**
  * Inherited variables every Claude CLI process needs, chosen by inspecting what the CLI, its hook
@@ -75,6 +75,7 @@ export const PROFILE_HANDOFF_VARIABLES: Readonly<Record<ChildEnvProfile, readonl
   none: [],
   'ado-publish': ['SM1_GUARD_AUTH_FILE', 'SM1_GUARD_AUTH_SHA256'],
   browser: ['SM1_BROWSER_GUARD_POLICY', 'SM1_BROWSER_GUARD_SHA256'],
+  'planner-agent': ['GK_PLANNER_GUARD_POLICY', 'GK_PLANNER_GUARD_SHA256'],
   diagnostics: [],
   'playwright-mcp': [],
   'playwright-test': [],
@@ -86,6 +87,7 @@ export const CHILD_ENV_ALLOWLIST: Readonly<Record<ChildEnvProfile, readonly stri
   none: BASE_CHILD_VARIABLES,
   'ado-publish': BASE_CHILD_VARIABLES,
   browser: BASE_CHILD_VARIABLES,
+  'planner-agent': BASE_CHILD_VARIABLES,
   diagnostics: BASE_CHILD_VARIABLES,
   'playwright-mcp': PLAYWRIGHT_MCP_VARIABLES,
   'playwright-test': PLAYWRIGHT_TEST_VARIABLES,

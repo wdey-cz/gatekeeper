@@ -23,6 +23,7 @@ import { ExecutionStoryRunService } from '../execute/executionStoryRun';
 import { ExecutionPlaywrightExecuteService } from '../execute/playwrightExecute';
 import { ExecutionPlaywrightGenerateService } from '../execute/playwrightGenerate';
 import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
+import type { PlannerAgentRunner } from '../execute/plannerAgent';
 import { ExecutionPlaywrightReportService } from '../execute/playwrightReportService';
 import { ExecutionPlaywrightRunService, type ExecutionRunDeps } from '../execute/playwrightRun';
 import { PlaywrightRunService, type PlaywrightRunDeps } from '../execute/run';
@@ -107,6 +108,11 @@ export interface ServerDeps {
   executionPlaywright?: { run?: Pick<ExecutionRunDeps, 'runner' | 'playwrightCli' | 'testTimeoutMs' | 'glueSource' | 'workspaceRoot'>; runner?: Pick<ExecutionPlaywrightRunService, 'run'> };
   /** Milestone 5: PDF renderer for QA reports (tests inject a fake; default: local headless Chromium). */
   reportRenderer?: PdfRenderer;
+  /**
+   * The standalone Planner agent (opt-in). When given, Save Plan launches that one named agent through the trusted sign-in; when absent the
+   * gateway-fronted planner session runs as before. The composition root decides; nothing here enables it by default.
+   */
+  plannerAgent?: Pick<PlannerAgentRunner, 'run'>;
   dev?: boolean;
   /** Static directory with the built UI (production mode). */
   staticDir?: string;
@@ -883,7 +889,7 @@ export function createApp(deps: ServerDeps) {
     const live = jobs.list().filter((j) => (j.kind === 'execution-playwright-plan' || j.kind === 'execution-playwright-execute') && j.storyId === storyId && (j.runId === null || j.runId === runId) && (j.state === 'queued' || j.state === 'running'));
     return live.some((j) => j.kind === 'execution-playwright-execute') ? 'execute' : live.length ? 'plan' : false;
   };
-  const execPlaywrightPlanner = (ctx?: JobContext) => new ExecutionPlaywrightPlanService(config, executionStories(ctx), playwrightPlanner(ctx), { now: deps.now, executeCheck: (ids) => execPwExecutor().readiness(ids), jobActive: playwrightJobActive });
+  const execPlaywrightPlanner = (ctx?: JobContext) => new ExecutionPlaywrightPlanService(config, executionStories(ctx), playwrightPlanner(ctx), { now: deps.now, executeCheck: (ids) => execPwExecutor().readiness(ids), jobActive: playwrightJobActive, ...(deps.plannerAgent ? { plannerAgent: deps.plannerAgent } : {}) });
   // V2 Execute: one job = generate (valid tests are reused) -> run -> report, from the existing services only. Readiness is the backend's.
   const execPwReporter = new ExecutionPlaywrightReportService(config, { now: deps.now, render: deps.reportRenderer });
   const execPwGenerator = (ctx?: JobContext) => new ExecutionPlaywrightGenerateService(config, executionStories(ctx), { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
@@ -897,7 +903,7 @@ export function createApp(deps: ServerDeps) {
     execPlan: execPlaywrightPlanner(),
     startExecPlan: ({ storyId, runId, executionId }) => jobs.submit({ kind: 'execution-playwright-plan', storyId, runId }, async (ctx) => {
       const r = await execPlaywrightPlanner(ctx).savePlan({ storyId, runId, executionId, actor, progress: ctx });
-      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId, status: r.status }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId, status: r.status, ...(r.planned !== undefined ? { planned: r.planned, skipped: r.skipped ?? [] } : {}) }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
     }),
     execute: execPwExecutor(),
     startExecute: ({ storyId, runId, executionId, typedName }) => jobs.submit({ kind: 'execution-playwright-execute', storyId, runId }, async (ctx) => {

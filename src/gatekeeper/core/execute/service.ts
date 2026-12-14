@@ -519,6 +519,75 @@ export class PlaywrightPlanService {
     }
   }
 
+  /**
+   * Steps 2 and 3 of a planner attempt for the standalone Planner agent: lock the environment's Edge profile, start the pinned Playwright MCP
+   * server, sign in with the trusted checkpoint (automated sign-in is mandatory; credentials stay in this process), then stop the server and the
+   * client so the profile is free for the agent's own browser, and call `use` while the profile lock is still held. The lock is always released.
+   * The agent never sees credentials; it receives only the signed-in profile and the approved hosts.
+   */
+  async withSignedInProfile<T>(input: Pick<DiscoveryInput, 'environment' | 'cases' | 'attemptKey' | 'progress' | 'hooks'>, use: (browser: { bcfg: BrowserCheckConfig; startUrl: string }) => Promise<T>): Promise<T> {
+    const { environment, cases, progress, hooks } = input;
+    const project = this.config.project;
+    let server: RunningBrowserServer | null = null;
+    let client: McpHttpClient | null = null;
+    let unlock: (() => void) | null = null;
+    const outDir = path.join(os.tmpdir(), `gatekeeper-planner-agent-signin-${input.attemptKey}-${randomBytes(3).toString('hex')}`);
+    try {
+      hooks.step(2);
+      let bcfg: BrowserCheckConfig;
+      try { bcfg = this.browserConfig(environment); } catch (error) { throw new StepFailure('configuration', `The browser settings for ${environment} are not usable: ${safeMessage((error as Error).message)}`); }
+      try { requireAutoSignIn(bcfg); } catch (error) { throw new StepFailure('configuration', safeMessage((error as Error).message)); }
+      const edge = project.browserChannel === 'msedge' ? (this.deps.edgeVersion ?? installedEdgeVersion)() : null;
+      if (project.browserChannel === 'msedge' && !edge) throw new StepFailure('browser-missing', 'Microsoft Edge is not installed; it is mandatory (no fallback browser).');
+      try { unlock = (this.deps.lockProfile ?? lockProfile)(bcfg.profileDir); } catch (error) { throw new StepFailure('profile-in-use', `The browser profile is in use: ${safeMessage((error as Error).message)}`); }
+      try {
+        server = await (this.deps.startServer ?? startBrowserServer)({
+          version: bcfg.mcpVersion, browser: bcfg.browser, ...(project.legacyNamespace ? {} : { permittedChannels: project.policy.browser.channels }), profileDir: bcfg.profileDir, outputDir: outDir, headless: bcfg.headless,
+          navigationTimeoutMs: bcfg.timeoutMs, actionTimeoutMs: 10_000,
+        });
+        client = (this.deps.client ?? ((u: string) => new McpHttpClient(u, { timeoutMs: bcfg.timeoutMs + 15_000 })))(server.url);
+        await client.connect();
+      } catch (error) { throw new StepFailure('server-start', `The Playwright MCP server could not start: ${safeMessage((error as Error).message)}`); }
+      const c = client;
+
+      hooks.step(3);
+      const needed = [...new Set(cases.map((x) => applicationOf(project, x.case.product)))].filter((id) => Object.prototype.hasOwnProperty.call(bcfg.apps, id));
+      if (needed.length === 0) throw new StepFailure('no-application', 'None of the approved cases names an application with an approved route in this environment.');
+      let required = false; let manual = false; let waited = 0; let last: AuthObservation['outcome'] = 'authenticated';
+      for (const id of needed) {
+        const target: AppTarget = bcfg.apps[id];
+        await c.callTool('browser_navigate', { url: target.url });
+        const obs = await waitForApplication(c, target, {
+          appHosts: bcfg.appHosts, allowManual: false, waitMs: bcfg.authWaitMs, ssoEmail: null, prefillSsoEmail: false, autoSignIn: bcfg.autoSignIn, identityProviderHosts: bcfg.identityProviderHosts,
+          now: () => this.now().getTime(), sleep: this.sleep, emailState: { entered: false }, ...(progress.signal ? { signal: progress.signal } : {}),
+          notify: { error: (m) => progress.log(`Sign-in error: ${safeMessage(m)}`, 'error'), info: (t, d) => progress.log(`${safeMessage(t)} (${safeMessage(d)})`), action: () => undefined },
+        });
+        required = required || obs.signInRequired; manual = manual || obs.manualStep; waited += obs.durationMs; last = obs.outcome;
+        if (obs.outcome !== 'authenticated') {
+          hooks.signIn?.({ required, manualStep: manual, outcome: obs.outcome, waitedMs: waited });
+          if (progress.signal?.aborted) throw new Cancelled();
+          throw new StepFailure('sign-in', obs.autoSignIn === 'blocked' ? `Automated sign-in to ${target.label} stopped (${obs.autoSignInReason ?? 'unknown'}). The planning attempt is Blocked; nothing was retried.` : obs.outcome === 'timeout'
+            ? `Automated sign-in to ${target.label} did not finish in time. The planning attempt is Blocked; nothing was retried.`
+            : `Sign-in to ${target.label} did not complete (${obs.outcome}).`);
+        }
+        progress.stage(stepStage(3, `${target.label} is signed in`));
+      }
+      hooks.signIn?.({ required, manualStep: manual, outcome: last, waitedMs: waited });
+
+      // Free the profile for the agent's own browser; the lock stays with this process until the agent has finished.
+      try { await client?.close(); } catch { /* ignore */ }
+      client = null;
+      if (server) { try { await (server as RunningBrowserServer).stop(); } catch { /* ignore */ } server = null; }
+      hooks.step(4);
+      return await use({ bcfg, startUrl: bcfg.apps[needed[0]].url });
+    } finally {
+      try { await client?.close(); } catch { /* ignore */ }
+      if (server) { try { await (server as RunningBrowserServer).stop(); } catch { /* ignore */ } }
+      try { unlock?.(); } catch { /* ignore */ }
+      try { rmSync(outDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
   private newAttempt(storyId: number, runId: string, attemptId: string, environment: string, caseIds: string[], at: string): PlannerAttempt {
     return {
       schemaVersion: EXECUTE_SCHEMA_VERSION, ...(this.config.project.id ? { project: this.config.project.id } : {}), storyId, runId, attemptId, status: 'running', environment,

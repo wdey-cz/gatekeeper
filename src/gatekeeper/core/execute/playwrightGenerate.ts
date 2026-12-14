@@ -31,10 +31,12 @@ export const GK_MODULE = 'gatekeeper-gk';
 export const GK_FUNCTIONS = ['verify', 'selectText', 'inspectSelection', 'adjustSelection'] as const;
 
 /** What the deterministic plan.md states about one approved case. */
-export interface PlanCase { caseId: string; adoId: number | null; expectedIds: string[] }
+export interface PlanCase { caseId: string; adoId: number | null; expectedIds: string[]; /** The reason the plan skipped this case (its test data is unavailable); absent for a planned case. */ skipped?: string }
 
 const SCENARIO = /^## Scenario \d+: (TC-\d{3})\b/;
 const ADO_LINE = /^- ADO test case ID: (\d+|not published)\s*$/;
+const SKIP_STATUS = /^- Status: Skipped — required test data unavailable\s*$/;
+const SKIP_REASON = /^- Skip reason: (.+?)\s*$/;
 const EXPECTED_LINE = /^ {3}- Expected \[(TC-\d{3}\.S\d+)\]:/;
 
 /** Reads the case IDs, ADO IDs and expected-result IDs back from the plan.md the backend rendered. Anything unexpected is an error, not a guess. */
@@ -49,6 +51,9 @@ export function parsePlanCases(planMarkdown: string): PlanCase[] {
     if (!cur) continue;
     const ado = ADO_LINE.exec(line);
     if (ado) { cur.adoId = ado[1] === 'not published' ? null : Number(ado[1]); continue; }
+    if (SKIP_STATUS.test(line)) { cur.skipped = cur.skipped ?? 'required test data unavailable'; continue; }
+    const why = SKIP_REASON.exec(line);
+    if (why && cur.skipped !== undefined) { cur.skipped = why[1]; continue; }
     if (line.startsWith('### ')) { inSteps = line === '### Steps and expected results (original)'; continue; }
     if (inSteps) { const e = EXPECTED_LINE.exec(line); if (e) cur.expectedIds.push(e[1]); }
   }
@@ -411,11 +416,16 @@ export class ExecutionPlaywrightGenerateService {
       values = story.test_data_required.filter((d) => d.status === 'supplied' && d.value).map((d) => ({ name: d.name, value: d.value as string }));
       const environment = story.execution_story.environment;
       if (environment !== this.stories.environment()) throw new Failure('environment', 'The execution story names an environment that cannot be used.');
-      const cases = this.stories.approvedCases(ids.storyId, ids.runId);
+      const allCases = this.stories.approvedCases(ids.storyId, ids.runId);
+      const allPlanCases = parsePlanCases(planText);
+      const planned = allPlanCases.map((p) => p.caseId);
+      if (allCases.length === 0 || allCases.length !== planned.length || allCases.some((c) => !planned.includes(c.localCaseId))) throw new Failure('plan-mismatch', 'The approved cases no longer match the saved plan; save a new plan.');
+      // Cases the plan skipped (their test data is unavailable) get no test; they are recorded as omitted with the plan's reason.
+      const skippedByPlan = allPlanCases.filter((p) => p.skipped !== undefined).map((p) => ({ caseId: p.caseId, reason: p.skipped as string }));
+      const cases = allCases.filter((c) => !skippedByPlan.some((s) => s.caseId === c.localCaseId));
       const caseIds = cases.map((c) => c.localCaseId);
-      const planCases = parsePlanCases(planText);
-      const planned = planCases.map((p) => p.caseId);
-      if (cases.length === 0 || caseIds.length !== planned.length || caseIds.some((id) => !planned.includes(id))) throw new Failure('plan-mismatch', 'The approved cases no longer match the saved plan; save a new plan.');
+      const planCases = allPlanCases.filter((p) => p.skipped === undefined);
+      if (cases.length === 0) throw new Failure('no-executable-cases', 'No executable cases are available: the saved plan skips every approved case.');
       for (const c of cases) {
         const expected = c.case.steps.flatMap((s, i) => (s.expectedResult.trim() ? [expectedResultId(c.localCaseId, i + 1)] : []));
         const p = planCases.find((x) => x.caseId === c.localCaseId);
@@ -491,7 +501,7 @@ export class ExecutionPlaywrightGenerateService {
       lastStage = 'Saving the generated tests';
       stage('Playwright generation: saving tests');
       if (this.store.readState(ids)?.plan?.sha256 !== planSha) throw new Failure('stale', 'The plan changed while tests were being generated; nothing was stored.');
-      const state = await this.store.completeGeneration(ids, token, valid.value.files, valid.value.omissions.map((o) => ({ caseId: o.caseId, reason: safeMessage(redactValues(o.reason, values), 300) })));
+      const state = await this.store.completeGeneration(ids, token, valid.value.files, [...valid.value.omissions.map((o) => ({ caseId: o.caseId, reason: safeMessage(redactValues(o.reason, values), 300) })), ...skippedByPlan.map((s) => ({ caseId: s.caseId, reason: safeMessage(redactValues(`Skipped by the plan: ${s.reason}`, values), 300) }))]);
       say(`Generated ${valid.value.files.length} test file(s) covering ${valid.value.tests.length} test(s)`);
       if (valid.value.unmappedCases.length) say(`${valid.value.unmappedCases.length} approved case(s) have no generated test: ${valid.value.unmappedCases.map((c) => c.localCaseId).join(', ')}`, 'warn');
       return { status: 'succeeded', failure: null, issues: [], files: state.tests?.files ?? null, unmappedCases: valid.value.unmappedCases.map((c) => ({ ...c, detail: c.detail === null ? null : safeMessage(redactValues(c.detail, values), 300) })), notes: valid.value.notes.map((n) => safeMessage(redactValues(n, values), 400)) };

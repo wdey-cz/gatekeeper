@@ -10,6 +10,7 @@ import { applicationKnowledge, promptProjectContext } from '../../projects/conte
 import { storyStaleReason, type DataRequired, type ExecutionStoryService, type StoryView } from './executionStory';
 import { executionKnowledge } from './projectKnowledge';
 import { plainIdName, plainIdentifier, sharedValueGroups } from './executionStoryRun';
+import type { PlannerAgentRunner } from './plannerAgent';
 import { PlaywrightExecutionStore, processAlive } from './playwrightExecutionStore';
 import { PlaywrightPlanOutput } from './schema';
 import { Cancelled, PLAN_STEPS, StepFailure, safeMessage, stepStage, validateOutput, type PlanProgress, type PlaywrightPlanService } from './service';
@@ -44,6 +45,11 @@ export interface ExecutionPlanDeps {
    * It can only narrow what the store allows: Execute is never ready unless the plan verifies and nothing is running.
    */
   executeCheck?: (ids: StoryIds) => { ready: boolean; note: string | null };
+  /**
+   * The standalone Planner agent (Stage 1). When present, Save Plan launches that one agent instead of the gateway-fronted planner session; when
+   * absent, behaviour is unchanged. The planner must offer `withSignedInProfile` (the trusted sign-in) for this path.
+   */
+  plannerAgent?: Pick<PlannerAgentRunner, 'run'>;
 }
 
 /** The refusal while a Save Plan or an Execute job of the story is queued or running: Save Plan and Execute exclude each other. */
@@ -76,6 +82,9 @@ export interface ExecutionPlanView {
 export interface SavePlanResult {
   status: 'succeeded' | 'failed' | 'cancelled';
   failure: { kind: string; message: string } | null;
+  /** How many approved cases were planned and which were skipped (with the reason), on success. */
+  planned?: number;
+  skipped?: Array<{ caseId: string; reason: string }>;
 }
 
 const MIN_REDACT = 4;
@@ -102,8 +111,36 @@ const cell = (s: string, max = 160): string => oneLine(s).replace(/\|/g, '/').sl
 /** Stable ID of an original expected result: the local case and its 1-based step number. */
 export const expectedResultId = (caseId: string, step: number): string => `${caseId}.S${step}`;
 
-/** Checks beyond the run-level validation: expected results are all referenced, and data names belong to the execution story. Pure. */
-export function validateStoryPlan(o: PlaywrightPlanOutput, cases: readonly WorkingCase[], dataNames: ReadonlySet<string>): string[] {
+/** The one status line a case that cannot be planned carries in plan.md, read back by the generator. Never change its wording: stored plans contain it. */
+export const SKIPPED_STATUS = 'Skipped — required test data unavailable';
+
+/**
+ * Cases that cannot be planned because the test data they need is unavailable, each with its reason (owner decision 2026-12-14: a missing or
+ * ambiguous item skips that case, never the whole plan). A case is unavailable when a need it lists names no item of the execution story or names
+ * more than one, or when the story itself lists the case under an item that has no supplied value (a withheld credential; a saved story has no
+ * "missing" item). Data is required for a case only through the story's own mapping (`test_case_ids`), which the backend owns: a name the planner lists
+ * that matches an item which does not list this case is not required for it, and the run still blocks any test that reads an item without a value (the
+ * second line of defence). Nothing is guessed or filled in. Pure.
+ */
+export function unavailableData(o: PlaywrightPlanOutput, cases: readonly WorkingCase[], data: readonly DataRequired[]): Map<string, string> {
+  const out = new Map<string, string>();
+  const key = (s: string): string => s.trim().toLowerCase();
+  for (const c of cases) {
+    const reasons: string[] = [];
+    const planned = o.cases.find((p) => p.localCaseId === c.localCaseId);
+    for (const n of planned?.dataNeeds ?? []) {
+      const hits = data.filter((d) => key(d.name) === key(n));
+      if (hits.length === 0) reasons.push(`"${safeMessage(n, 60)}" is not test data of the execution story`);
+      else if (hits.length > 1) reasons.push(`"${safeMessage(n, 60)}" matches more than one test data item`);
+    }
+    for (const d of data) if (d.test_case_ids.includes(c.localCaseId) && (d.status !== 'supplied' || !d.value)) reasons.push(`"${safeMessage(d.name, 60)}" has no supplied value`);
+    if (reasons.length) out.set(c.localCaseId, `required test data unavailable: ${[...new Set(reasons)].slice(0, 5).join('; ')}`);
+  }
+  return out;
+}
+
+/** Checks beyond the run-level validation: every expected result of a planned case is referenced. Skipped cases are not checked. Pure. */
+export function validateStoryPlan(o: PlaywrightPlanOutput, cases: readonly WorkingCase[]): string[] {
   const issues: string[] = [];
   for (const c of cases) {
     const planned = o.cases.find((p) => p.localCaseId === c.localCaseId);
@@ -112,7 +149,6 @@ export function validateStoryPlan(o: PlaywrightPlanOutput, cases: readonly Worki
     c.case.steps.forEach((step, i) => {
       if (step.expectedResult.trim() && !refs.has(i + 1)) issues.push(`${expectedResultId(c.localCaseId, i + 1)} has an expected result but no planned step references case step ${i + 1}`);
     });
-    for (const n of planned.dataNeeds) if (!dataNames.has(n.trim().toLowerCase())) issues.push(`${c.localCaseId}: "${safeMessage(n, 60)}" is not test data of the execution story`);
   }
   return issues.slice(0, 20);
 }
@@ -122,30 +158,36 @@ export interface RenderContext {
   cases: readonly WorkingCase[];
   adoIds: ReadonlyMap<string, number>;
   story: Pick<StoryView, 'execution_story'>;
+  /** Cases that were not planned, with the reason. Printed with their original text and no automation steps. */
+  skipped?: ReadonlyMap<string, string>;
 }
 
 /** The plan text, rendered by the backend. Deterministic. The original approved text is printed verbatim; the model contributes only its own sections. */
 export function renderExecutionPlan(o: PlaywrightPlanOutput, c: RenderContext): string {
   const L: string[] = [];
   const list = (items: readonly string[]): void => { for (const i of items) L.push(`- ${oneLine(i)}`); };
-  const ids = c.cases.map((x) => x.localCaseId);
+  const skipped = c.skipped ?? new Map<string, string>();
+  const ids = c.cases.map((x) => x.localCaseId).filter((id) => !skipped.has(id));
   L.push(
     `# Playwright test plan: story ${c.storyId}`, '',
-    `- Project: ${oneLine(c.project)}`, `- Execution story: ${c.executionId}`, `- Generation run: ${c.runId}`, `- Environment: ${c.environment}`, `- Approved cases planned: ${ids.join(', ')}`, '',
+    `- Project: ${oneLine(c.project)}`, `- Execution story: ${c.executionId}`, `- Generation run: ${c.runId}`, `- Environment: ${c.environment}`, `- Approved cases planned: ${ids.join(', ')}`, ...(skipped.size ? [`- Approved cases skipped: ${[...skipped].map(([id, why]) => `${id} (${oneLine(why)})`).join('; ')}`] : []), '',
     '## Planner summary', '', oneLine(o.summary), '',
     '## Traceability: execution story instructions and approved test cases', '', '| Instruction | Test cases | Requirements |', '| --- | --- | --- |',
   );
   for (const i of c.story.execution_story.instructions) L.push(`| ${i.order}. ${cell(i.instruction)} | ${i.test_case_ids.join(', ')} | ${i.requirement_ids.join(', ') || '-'} |`);
+  L.push('', '## Case coverage', '', '| Test case | Status | Reason |', '| --- | --- | --- |');
+  for (const wc of c.cases) L.push(`| ${wc.localCaseId} | ${skipped.has(wc.localCaseId) ? SKIPPED_STATUS : 'Planned'} | ${skipped.has(wc.localCaseId) ? cell(skipped.get(wc.localCaseId)!) : '-'} |`);
   L.push('');
   c.cases.forEach((wc, idx) => {
     const k = wc.case;
     const p = o.cases.find((x) => x.localCaseId === wc.localCaseId);
-    if (!p) return;
+    const skip = skipped.get(wc.localCaseId);
+    if (!p && skip === undefined) return;
     const ado = c.adoIds.get(wc.localCaseId);
     L.push(
       `## Scenario ${idx + 1}: ${wc.localCaseId} ${oneLine(k.title)}`, '',
       `- Local test case ID: ${wc.localCaseId}`, `- ADO test case ID: ${ado === undefined ? 'not published' : ado}`,
-      `- Application (planner): ${oneLine(p.application)}`, `- Starting point (planner): ${oneLine(p.startingPoint)}`, '',
+      ...(skip !== undefined ? [`- Status: ${SKIPPED_STATUS}`, `- Skip reason: ${oneLine(skip)}`] : [`- Application (planner): ${oneLine(p!.application)}`, `- Starting point (planner): ${oneLine(p!.startingPoint)}`]), '',
       '### Objective (original)', '', k.objective.replace(/\r\n?/g, '\n'), '',
       '### Preconditions (original)', '',
     );
@@ -155,24 +197,141 @@ export function renderExecutionPlan(o: PlaywrightPlanOutput, c: RenderContext): 
       L.push(`${i + 1}. ${verbatim(s.action)}`);
       if (s.expectedResult.trim()) L.push(`   - Expected [${expectedResultId(wc.localCaseId, i + 1)}]: ${verbatim(s.expectedResult)}`);
     });
+    if (skip !== undefined) { L.push(''); return; }
+    const pc = p!;
     L.push('', '### Planned automation steps (planner)', '');
-    for (const s of p.steps) {
+    for (const s of pc.steps) {
       L.push(`${s.order}. ${oneLine(s.action)}${s.sourceStep !== null ? ` (case step ${s.sourceStep})` : ''}`);
       if (s.locatorHint) L.push(`   - Locator hint: ${oneLine(s.locatorHint)}`);
     }
     L.push('', '### Expected-result coverage', '', '| Expected result | Planned steps |', '| --- | --- |');
     k.steps.forEach((s, i) => {
       if (!s.expectedResult.trim()) return;
-      const by = p.steps.filter((x) => x.sourceStep === i + 1).map((x) => x.order);
+      const by = pc.steps.filter((x) => x.sourceStep === i + 1).map((x) => x.order);
       L.push(`| ${expectedResultId(wc.localCaseId, i + 1)} | ${by.join(', ') || '-'} |`);
     });
-    L.push('', '### Test data (names only)', ''); if (p.dataNeeds.length) list(p.dataNeeds); else L.push('- None.'); L.push('');
-    L.push('### Observed in the application (planner)', ''); if (p.observations.length) list(p.observations); else L.push('- Nothing specific recorded.'); L.push('');
-    if (p.risks.length) { L.push('### Risks (planner)', ''); list(p.risks); L.push(''); }
-    if (p.limitations.length) { L.push('### Limitations (planner)', ''); list(p.limitations); L.push(''); }
+    L.push('', '### Test data (names only)', ''); if (pc.dataNeeds.length) list(pc.dataNeeds); else L.push('- None.'); L.push('');
+    L.push('### Observed in the application (planner)', ''); if (pc.observations.length) list(pc.observations); else L.push('- Nothing specific recorded.'); L.push('');
+    if (pc.risks.length) { L.push('### Risks (planner)', ''); list(pc.risks); L.push(''); }
+    if (pc.limitations.length) { L.push('### Limitations (planner)', ''); list(pc.limitations); L.push(''); }
   });
   if (o.explorationNotes.length) { L.push('## Exploration notes (planner)', ''); list(o.explorationNotes); L.push(''); }
   return L.join('\n');
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The standalone Planner agent (plannerAgent.ts) writes plan.md itself. Its file is untrusted: it is normalized and checked here, and only
+// a plan that names every approved case exactly once, with an outcome and the original expected-result IDs, is stored. Pure functions.
+
+export type AgentOutcomeName = 'Planned' | 'Skipped' | 'Unresolved';
+export interface AgentOutcome { outcome: AgentOutcomeName; reason: string }
+
+/**
+ * The plan skeleton the agent receives as `input/plan-skeleton.md`: for every approved case, the heading, the ADO ID, an outcome placeholder
+ * and the original sections printed verbatim (the same text and expected-result IDs the generator and the run read back). The agent fills in
+ * the outcome and the planned automation steps; the backend still checks everything it returns.
+ */
+export function renderPlanSkeleton(c: Pick<RenderContext, 'storyId' | 'runId' | 'executionId' | 'environment' | 'project' | 'cases' | 'adoIds'>): string {
+  const L: string[] = [
+    `# Playwright test plan: story ${c.storyId}`, '',
+    `- Project: ${oneLine(c.project)}`, `- Execution story: ${c.executionId}`, `- Generation run: ${c.runId}`, `- Environment: ${c.environment}`, '',
+    '## Overview', '', '<2-3 sentences: what the plan covers and what you observed>', '',
+  ];
+  c.cases.forEach((wc, idx) => {
+    const k = wc.case;
+    const ado = c.adoIds.get(wc.localCaseId);
+    L.push(
+      `## Scenario ${idx + 1}: ${wc.localCaseId} ${oneLine(k.title)}`, '',
+      '- Scenario number: <group>.<n>', `- Local test case ID: ${wc.localCaseId}`, `- ADO test case ID: ${ado === undefined ? 'not published' : ado}`,
+      '- Outcome: <Planned | Skipped | Unresolved>', '- Outcome reason: <required unless Planned: the reason, or the missing information>', '',
+      '### Objective (original)', '', k.objective.replace(/\r\n?/g, '\n'), '', '### Preconditions (original)', '',
+    );
+    if (k.preconditions.length) for (const pre of k.preconditions) L.push(`- ${verbatim(pre)}`); else L.push('- None stated.');
+    L.push('', '### Steps and expected results (original)', '');
+    k.steps.forEach((s, i) => {
+      L.push(`${i + 1}. ${verbatim(s.action)}`);
+      if (s.expectedResult.trim()) L.push(`   - Expected [${expectedResultId(wc.localCaseId, i + 1)}]: ${verbatim(s.expectedResult)}`);
+    });
+    L.push('', '### Planned automation steps (planner)', '', '<numbered steps you observed in the application; none for a Skipped or Unresolved case>', '');
+  });
+  L.push('## Not covered (and why)', '', '## Open questions', '');
+  return L.join('\n');
+}
+
+const AGENT_OUTCOME = /^- Outcome:\s*(Planned|Skipped|Unresolved)\b/i;
+const AGENT_REASON = /^- Outcome reason:\s*(.*)$/i;
+const SCENARIO_HEADING = /^## Scenario \d+: (TC-\d{3})\b/;
+const MAX_AGENT_PLAN_CHARS = 200_000;
+
+/**
+ * Checks and normalizes the plan the Planner agent wrote. Every approved case must appear exactly once with an outcome (Planned, Skipped with a
+ * reason or Unresolved with the missing information) and with its original expected-result IDs. The backend then (1) sets the ADO test case ID
+ * itself, (2) forces a case whose required test data is unavailable to Skipped, (3) writes the exact status lines the existing generator and run
+ * read back for every case that is not Planned, so an Unresolved case is excluded like a skipped one, and (4) appends its own coverage table.
+ * Returns issues instead of a plan when anything is wrong; it never guesses.
+ */
+export function checkAgentPlan(markdown: string, cases: readonly WorkingCase[], adoIds: ReadonlyMap<string, number>, data: readonly DataRequired[]): { markdown: string; outcomes: Map<string, AgentOutcome>; issues: string[] } {
+  const issues: string[] = [];
+  const outcomes = new Map<string, AgentOutcome>();
+  if (typeof markdown !== 'string' || markdown.trim() === '') return { markdown: '', outcomes, issues: ['The plan is empty.'] };
+  if (markdown.length > MAX_AGENT_PLAN_CHARS) return { markdown: '', outcomes, issues: ['The plan is longer than the allowed size.'] };
+  const approved = new Set(cases.map((c) => c.localCaseId));
+  const forced = unavailableData({ cases: [] } as unknown as PlaywrightPlanOutput, cases, data);
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  // Split into the preamble, scenario blocks and other level-2 sections.
+  const blocks: Array<{ kind: 'pre' | 'scenario' | 'other'; id?: string; heading: string; body: string[] }> = [{ kind: 'pre', heading: '', body: [] }];
+  for (const line of lines) {
+    const sc = SCENARIO_HEADING.exec(line);
+    if (sc) blocks.push({ kind: 'scenario', id: sc[1], heading: line, body: [] });
+    else if (line.startsWith('## ')) blocks.push({ kind: 'other', heading: line, body: [] });
+    else blocks[blocks.length - 1].body.push(line);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const b of blocks) {
+    if (b.kind === 'pre') { out.push(...b.body); continue; }
+    if (b.kind === 'other') {
+      if (/^## Case coverage/i.test(b.heading)) continue; // replaced by the backend's own table
+      out.push(b.heading, ...b.body); continue;
+    }
+    const id = b.id as string;
+    if (!approved.has(id)) { issues.push(`${id} is not an approved case of this run`); continue; }
+    if (seen.has(id)) { issues.push(`${id} appears more than once`); continue; }
+    seen.add(id);
+    let outcome: AgentOutcomeName | null = null; let reason = '';
+    const kept: string[] = [];
+    for (const line of b.body) {
+      const o = AGENT_OUTCOME.exec(line); if (o) { outcome = (o[1][0].toUpperCase() + o[1].slice(1).toLowerCase()) as AgentOutcomeName; kept.push(line); continue; }
+      const r = AGENT_REASON.exec(line); if (r) { reason = r[1].trim(); kept.push(line); continue; }
+      if (/^- ADO test case ID:/.test(line) || /^- Status: Skipped/.test(line) || /^- Skip reason:/.test(line)) continue; // the backend writes these
+      kept.push(line);
+    }
+    if (outcome === null) { issues.push(`${id} has no valid "- Outcome:" line (Planned, Skipped or Unresolved)`); continue; }
+    const why = forced.get(id);
+    if (why !== undefined && outcome === 'Planned') { outcome = 'Skipped'; reason = why; }
+    if (outcome !== 'Planned' && (reason === '' || /^</.test(reason) || reason.length < 5)) { issues.push(`${id} is ${outcome} without a reason or the missing information`); continue; }
+    outcomes.set(id, { outcome, reason: outcome === 'Planned' ? '' : oneLine(reason).slice(0, 400) });
+    const ado = adoIds.get(id);
+    out.push(b.heading, '', `- ADO test case ID: ${ado === undefined ? 'not published' : ado}`);
+    if (outcome !== 'Planned') out.push(`- Status: ${SKIPPED_STATUS}`, `- Skip reason: ${outcome}: ${oneLine(reason).slice(0, 400)}`);
+    out.push(...kept);
+  }
+  for (const id of approved) if (!seen.has(id)) issues.push(`${id} is approved but not in the plan`);
+  if (issues.length) return { markdown: '', outcomes, issues: issues.slice(0, 20) };
+  out.push('', '## Case coverage', '', '| Test case | Outcome | Reason |', '| --- | --- | --- |');
+  for (const wc of cases) { const o = outcomes.get(wc.localCaseId)!; out.push(`| ${wc.localCaseId} | ${o.outcome} | ${o.outcome === 'Planned' ? '-' : cell(o.reason)} |`); }
+  out.push('');
+  const final = out.join('\n');
+  // The existing reader must see exactly the approved cases with their original expected-result IDs (the rule of the edited plan).
+  const parsed = parsePlanCases(final);
+  for (const wc of cases) {
+    const p = parsed.find((x) => x.caseId === wc.localCaseId);
+    const expected = wc.case.steps.flatMap((st, i) => (st.expectedResult.trim() ? [expectedResultId(wc.localCaseId, i + 1)] : []));
+    if (!p || expected.length !== p.expectedIds.length || expected.some((e, i) => e !== p.expectedIds[i])) issues.push(`The expected results of ${wc.localCaseId} must stay as in the approved case (${expected.join(', ') || 'none'})`);
+    else if ((outcomes.get(wc.localCaseId)!.outcome !== 'Planned') !== (p.skipped !== undefined)) issues.push(`${wc.localCaseId}: the outcome was not recorded in the form the generator reads`);
+  }
+  if (parsed.length !== cases.length) issues.push('The plan must describe exactly the approved cases');
+  return issues.length ? { markdown: '', outcomes, issues: issues.slice(0, 20) } : { markdown: final, outcomes, issues: [] };
 }
 
 export class ExecutionPlaywrightPlanService {
@@ -183,7 +342,7 @@ export class ExecutionPlaywrightPlanService {
   constructor(
     private readonly config: GatekeeperConfig,
     private readonly stories: Pick<ExecutionStoryService, 'read' | 'approvedCases' | 'environment'>,
-    private readonly planner: Pick<PlaywrightPlanService, 'discover'>,
+    private readonly planner: Pick<PlaywrightPlanService, 'discover'> & Partial<Pick<PlaywrightPlanService, 'withSignedInProfile'>>,
     private readonly deps: ExecutionPlanDeps = {},
   ) {
     this.now = deps.now ?? (() => new Date());
@@ -372,6 +531,55 @@ export class ExecutionPlaywrightPlanService {
         casesCovered: story.test_cases_covered,
       };
 
+      if (this.deps.plannerAgent) {
+        // The standalone Planner agent path: one named agent explores Devtest and writes plan.md; the backend only launches, monitors and validates.
+        if (!this.planner.withSignedInProfile) throw new StepFailure('configuration', 'The planner agent needs the trusted sign-in step, which is not available.');
+        const agent = this.deps.plannerAgent;
+        const agentProgress: PlanProgress = { ...(progress.signal ? { signal: progress.signal } : {}), stage, log: (m, l) => say(m, l) };
+        const agentMessages: Record<number, string> = { 2: 'Preparing the Devtest browser profile (guarded)', 3: 'Signing in (automated, trusted checkpoint)', 4: 'Starting the planner agent (Playwright Test MCP, guarded by hooks)' };
+        // Only identifier values the person supplied reach the agent (by file); credentials and every other kind are never offered.
+        const agentData = story.test_data_required.map((d: DataRequired) => ({
+          name: d.name, description: d.description, kind: d.kind, valueSupplied: d.status === 'supplied' && !!d.value, neededByCases: d.test_case_ids.filter((id) => approved.includes(id)),
+          ...(d.kind === 'identifier' && d.status === 'supplied' && d.value ? { value: d.value } : {}),
+        }));
+        const attemptDir = path.join(this.config.artifactRoot, '..', '.planner-agent', token);
+        const skeleton = renderPlanSkeleton({ storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, cases, adoIds });
+        const result = await this.planner.withSignedInProfile({
+          environment, cases, attemptKey: token, progress: agentProgress,
+          hooks: { step: (n) => { abortCheck(); lastStage = agentMessages[n] ?? PLAN_STEPS[n - 1] ?? lastStage; say(lastStage); stage(stepStage(n, PLAN_STEPS[n - 1] ?? '')); } },
+        }, ({ bcfg, startUrl }) => agent.run({
+          bcfg, startUrl, attemptDir, storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, caseIds: approved,
+          inputs: {
+            'story.json': { storyId: ids.storyId, generationRunId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, applications: project.applications.map((a) => a.id), applicationKnowledge: applicationKnowledge(project) },
+            'approved-cases.json': approvedCases, 'execution-story.json': executionStory, 'test-data.json': agentData,
+          },
+          skeleton, suppliedValues: individual.map((v) => v.value), ...(progress.signal ? { signal: progress.signal } : {}),
+          onProgress: (e) => { if (e.kind !== 'tool') say(`Planner agent: ${e.detail}`); },
+        }));
+        abortCheck();
+        say(`Planner agent finished (${result.toolCalls} tool call(s); guard allowed ${result.guard.allowed}, refused ${result.guard.denied})`);
+        for (const d of result.guard.denials) say(`Refused by the guard: ${safeMessage(d, 200)}`, 'warn');
+        if (!result.ok) throw new StepFailure('agent', `The planner agent failed: ${safeMessage(`${result.failure?.kind ?? 'error'}: ${result.failure?.message ?? ''}`)}`);
+
+        lastStage = 'Validating the plan';
+        say('Validating the plan');
+        stage('Playwright plan: validating the plan');
+        const checked = checkAgentPlan(result.planMarkdown ?? '', cases, adoIds, story.test_data_required);
+        if (checked.issues.length) throw new StepFailure('invalid-output', 'The planner agent output was refused, so no plan was saved.', checked.issues);
+        const skippedByAgent = [...checked.outcomes].filter(([, o]) => o.outcome !== 'Planned');
+        const plannedCount = cases.length - skippedByAgent.length;
+        for (const [id, o] of skippedByAgent) say(`${id} ${o.outcome.toLowerCase()}: ${o.reason}`, 'warn');
+        if (plannedCount === 0) throw new StepFailure('no-executable-cases', 'No executable cases are available: every approved case was skipped or unresolved, so no plan was saved.', skippedByAgent.map(([id, o]) => `${id}: ${o.outcome}: ${o.reason}`));
+        lastStage = 'Saving the plan';
+        say('Saving the plan');
+        stage('Playwright plan: saving the plan');
+        abortCheck();
+        await this.store.completePlan(ids, token, redactValues(checked.markdown, values));
+        say(`Cases: ${plannedCount} case(s) planned, ${skippedByAgent.length} skipped or unresolved`);
+        say('Plan saved successfully');
+        return { status: 'succeeded', failure: null, planned: plannedCount, skipped: skippedByAgent.map(([caseId, o]) => ({ caseId, reason: safeMessage(redactValues(`${o.outcome}: ${o.reason}`, values), 300) })) };
+      }
+
       sessionDir = mkdtempSync(path.join(os.tmpdir(), 'gatekeeper-pwplan-session-'));
       const wrapped: PlanProgress = { ...(progress.signal ? { signal: progress.signal } : {}), stage, log: (m, l) => say(m, l) };
       const messages: Record<number, string> = { 2: 'Starting the browser for exploration (guarded)', 3: 'Signing in (automated)', 4: 'Exploring the application interactively (synthetic environment; supplied data by token; no destructive actions)' };
@@ -393,20 +601,27 @@ export class ExecutionPlaywrightPlanService {
       abortCheck();
       const parsed = PlaywrightPlanOutput.safeParse(session.structured);
       if (!parsed.success) throw new StepFailure('invalid-output', 'The planner output does not match the plan schema, so no plan was saved.', parsed.error.issues.slice(0, 20).map((i) => safeMessage(`${i.path.join('.') || 'output'}: ${i.message}`, 160)));
+      // A case whose test data is unavailable is skipped, never the whole plan; nothing is guessed. Its planner output is dropped and not validated.
+      const skipped = unavailableData(parsed.data, cases, story.test_data_required);
+      const toPlan = cases.filter((c) => !skipped.has(c.localCaseId));
+      for (const [id, why] of skipped) say(`${id} skipped: ${why}`, 'warn');
+      if (toPlan.length === 0) throw new StepFailure('no-executable-cases', 'No executable cases are available: every approved case needs test data that is unavailable, so no plan was saved.', [...skipped].map(([id, why]) => `${id}: ${why}`));
+      const output = { ...parsed.data, cases: parsed.data.cases.filter((c) => !skipped.has(c.localCaseId)) };
       const issues = [
-        ...validateOutput(parsed.data, { storyId: ids.storyId, runId: ids.runId, environment, caseIds, stepCounts: new Map(cases.map((x) => [x.localCaseId, x.case.steps.length])), applications: project.applications.map((a) => a.id) }),
-        ...validateStoryPlan(parsed.data, cases, new Set(story.test_data_required.map((d) => d.name.trim().toLowerCase()))),
+        ...validateOutput(output, { storyId: ids.storyId, runId: ids.runId, environment, caseIds: toPlan.map((c) => c.localCaseId), stepCounts: new Map(cases.map((x) => [x.localCaseId, x.case.steps.length])), applications: project.applications.map((a) => a.id) }),
+        ...validateStoryPlan(output, toPlan),
       ];
       if (issues.length) throw new StepFailure('invalid-output', 'The planner output was refused, so no plan was saved.', issues.slice(0, 20));
-      const markdown = redactValues(renderExecutionPlan(parsed.data, { storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, cases, adoIds, story }), values);
+      const markdown = redactValues(renderExecutionPlan(output, { storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, cases, adoIds, story, skipped }), values);
 
       lastStage = 'Saving the plan';
       say('Saving the plan');
       stage('Playwright plan: saving the plan');
       abortCheck();
       await this.store.completePlan(ids, token, markdown);
+      say(`Cases: ${toPlan.length} case(s) planned, ${skipped.size} skipped`);
       say('Plan saved successfully');
-      return { status: 'succeeded', failure: null };
+      return { status: 'succeeded', failure: null, planned: toPlan.length, skipped: [...skipped].map(([caseId, reason]) => ({ caseId, reason: safeMessage(redactValues(reason, values), 300) })) };
     } catch (error) {
       const cancelled = error instanceof Cancelled || progress.signal?.aborted === true;
       const failure = cancelled ? { kind: 'cancelled', message: 'cancelled' }

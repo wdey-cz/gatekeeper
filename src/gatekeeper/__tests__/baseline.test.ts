@@ -17,6 +17,9 @@ import { EXECUTION_TOOL_NAMES, EXECUTION_WITHHELD_NAMES } from '../core/browser/
 import { decide } from '../core/browser/guard/browserGuard';
 import { lockProfile, playwrightMcpArgs } from '../core/browser/mcpServer';
 import { KIND_RISK } from '../core/execution/derive';
+import { PLANNER_BUILTIN_TOOLS, PLANNER_MAX_CALLS, PLANNER_MCP_TOOLS, PLANNER_WITHHELD_TOOLS } from '../core/execute/plannerAgent';
+// @ts-expect-error The guard is a plain .mjs executable and has no declaration file.
+import { decide as plannerDecide } from '../core/execute/plannerAgentGuard.mjs';
 
 const fingerprint = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const tmp = (p: string) => mkdtempSync(path.join(os.tmpdir(), p));
@@ -121,5 +124,20 @@ describe('R.3 §15 browser profile compatibility (paths only; no Edge, no real p
     assert.equal(loadEnvironmentBrowserConfig('devtest', browserEnvSources(repo, { ...urls, GATEKEEPER_BROWSER_CHANNEL: 'msedge' }), repo).browser, 'msedge');
     assert.throws(() => loadEnvironmentBrowserConfig('devtest', browserEnvSources(repo, { ...urls, GATEKEEPER_BROWSER_CHANNEL: 'chrome' }), repo), /GATEKEEPER_BROWSER_CHANNEL must be msedge/);
     assert.throws(() => loadEnvironmentBrowserConfig('devtest', browserEnvSources(repo, { ...urls, SM1_BROWSER_CHANNEL: 'chromium' }), repo), /SM1_BROWSER_CHANNEL must be msedge/);
+  });
+});
+
+// Standalone Planner agent (Stage 1): its tool set and guard decisions are pinned. A deliberate change must update this test knowingly.
+describe('standalone Planner agent policy baseline', () => {
+  it('pins the exposed and withheld tools, the budget and the guard decisions', () => {
+    assert.deepEqual(PLANNER_BUILTIN_TOOLS, ['Glob', 'Grep', 'Read', 'Write', 'Edit']);
+    assert.deepEqual(PLANNER_MCP_TOOLS.map((t) => t.replace('mcp__playwright-test__', '')), ['planner_setup_page', 'browser_navigate', 'browser_navigate_back', 'browser_snapshot', 'browser_wait_for', 'browser_press_key', 'browser_hover', 'browser_tabs', 'browser_click', 'browser_type', 'browser_select_option']);
+    for (const t of ['browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_evaluate', 'browser_file_upload']) assert.ok(PLANNER_WITHHELD_TOOLS.includes('mcp__playwright-test__' + t), t);
+    assert.equal(PLANNER_MAX_CALLS, 400);
+    const policy = { expiresAt: new Date(Date.now() + 60_000).toISOString(), workspaceDir: '/w', planFile: '/w/specs/plan.md', allowedHosts: [devtest.appHosts.orion], maxCalls: PLANNER_MAX_CALLS, suppliedSha256: [] as string[] };
+    assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_navigate', { url: url(devtest, 'orion') }, 0).decision, 'allow');
+    assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_navigate', { url: 'https://example.org/' }, 0).decision, 'deny');
+    assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_click', { element: 'Delete' }, 0).decision, 'deny');
+    assert.equal(plannerDecide(policy, 'Bash', {}, 0).decision, 'deny');
   });
 });

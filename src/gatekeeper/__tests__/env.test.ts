@@ -18,7 +18,7 @@ import { BROWSER_ENV_KEYS, BrowserConfigError, browserEnvSources, loadEnvironmen
 import { loadBrowserCheckConfig } from '../../projects/sm1/browser-check/config';
 import { browserClaudeBaseEnv } from '../core/browser/agent';
 import { buildClaudeEnv } from '../core/runtime/claude';
-import { resolveUiPort, resolveUiVariant, startWorkspace, UI_FOLDERS } from '../core/server/main';
+import { resolvePlannerAgent, resolveUiPort, resolveUiVariant, startWorkspace, UI_FOLDERS } from '../core/server/main';
 import { loadTestManagementConfig, readEnvSources } from '../../utils/ado/testManagementConfig';
 import { publicationMarker } from '../core/publish/adoFormat';
 import { EXECUTION_ENGINE } from '../core/execution/schema';
@@ -60,7 +60,7 @@ describe('alias registry', () => {
     for (const n of framework) assert.ok(registered.has(n), `framework setting ${n} is registered`);
     const browser = new Set(aliasesIn('browser').map((s) => s.legacy[0]));
     for (const n of BROWSER_ENV_KEYS.filter((k) => k.startsWith('SM1_'))) assert.ok(browser.has(n), `browser setting ${n} is registered`);
-    assert.deepEqual(aliasesIn('workspace').map((s) => s.canonical), ['GATEKEEPER_UI_PORT', 'GATEKEEPER_UI']);
+    assert.deepEqual(aliasesIn('workspace').map((s) => s.canonical), ['GATEKEEPER_UI_PORT', 'GATEKEEPER_UI', 'GATEKEEPER_PLANNER_AGENT']);
     for (const internal of ['SM1_GUARD_AUTH_FILE', 'SM1_GUARD_AUTH_SHA256', 'SM1_BROWSER_GUARD_POLICY', 'SM1_BROWSER_GUARD_SHA256', 'SM1_E2E_PORT', 'SM1_E2E_WRITES']) {
       assert.ok(!CONFIGURATION_ALIASES.some((s) => s.legacy.includes(internal) || s.canonical === internal.replace('SM1_', 'GATEKEEPER_')), `${internal} is not aliased`);
       assert.ok(UNALIASED_VARIABLES[internal], `${internal} is classified`);
@@ -308,7 +308,7 @@ describe('typed configuration through canonical names', () => {
       ALLOW_TICKET_VALUES: 'true', PUBLISH_MODEL: 'haiku', PUBLISH_MAX_BUDGET_USD: '1', PUBLISH_MAX_OPS_PER_SESSION: '5', PUBLISH_SAMPLE_CASES: '10', DEFAULT_LINK_TYPE: 'parent',
       EXECUTION_ENV: 'devtest', BROWSER_CHANNEL: 'msedge', BROWSER_HEADLESS: 'true', BROWSER_TIMEOUT_MS: '30000', BROWSER_AUTH_WAIT_MS: '60000', BROWSER_PREFILL_SSO_EMAIL: 'false',
       BROWSER_MODEL: 'haiku', BROWSER_MAX_BUDGET_USD: '1', BROWSER_SESSION_TIMEOUT_MS: '120000', BROWSER_MAX_TOOL_CALLS: '20', BROWSER_PROFILE_DIR: path.join(os.tmpdir(), 'gk-profile-x'),
-      PLAYWRIGHT_MCP_VERSION: '0.0.90', UI_PORT: '5199', UI: 'v2',
+      PLAYWRIGHT_MCP_VERSION: '0.0.90', UI_PORT: '5199', UI: 'v2', PLANNER_AGENT: 'on',
     };
     assert.equal(Object.keys(values).length, CONFIGURATION_ALIASES.length, 'every setting is exercised');
     const lines = (prefix: string) => Object.entries(values).map(([k, v]) => `${prefix}${k}=${v}`);
@@ -325,6 +325,8 @@ describe('typed configuration through canonical names', () => {
     assert.equal(resolveUiPort(canonicalRoot, {}), resolveUiPort(legacyRoot, {}));
     assert.equal(resolveUiVariant(canonicalRoot, {}), 'v2');
     assert.equal(resolveUiVariant(legacyRoot, {}), 'v2');
+    assert.equal(resolvePlannerAgent(canonicalRoot, {}), true);
+    assert.equal(resolvePlannerAgent(legacyRoot, {}), true);
     const c = loadConfig(sm1EnvSources(canonicalRoot, {}), canonicalRoot);
     assert.deepEqual(c.publish.authorizedReviewers, ['alice.reviewer', 'bob.reviewer']);
     assert.equal(c.generation.allowTicketValues, true);
@@ -522,5 +524,33 @@ describe('historical compatibility', () => {
     assert.match(text, /^ADO_PAT=$/m);
     assert.match(text, /^SSO_EMAIL=$/m);
     assert.doesNotMatch(text, /@(?!example\.com)[a-z0-9-]+\.[a-z]/i, 'no real e-mail addresses');
+  });
+});
+
+describe('GATEKEEPER_PLANNER_AGENT (standalone Planner agent switch)', () => {
+  it('is off by default, for an empty value and for off; on enables it; the process environment wins over .env', () => {
+    const root = repo([]);
+    assert.equal(resolvePlannerAgent(root, {}), false);
+    assert.equal(resolvePlannerAgent(root, { GATEKEEPER_PLANNER_AGENT: '' }), false);
+    assert.equal(resolvePlannerAgent(root, { GATEKEEPER_PLANNER_AGENT: 'off' }), false);
+    assert.equal(resolvePlannerAgent(root, { GATEKEEPER_PLANNER_AGENT: 'on' }), true);
+    assert.equal(resolvePlannerAgent(root, { SM1_PLANNER_AGENT: 'on' }), true, 'the legacy name works');
+    assert.equal(resolvePlannerAgent(repo(['GATEKEEPER_PLANNER_AGENT=on']), {}), true);
+    assert.equal(resolvePlannerAgent(repo(['GATEKEEPER_PLANNER_AGENT=on']), { GATEKEEPER_PLANNER_AGENT: 'off' }), false);
+  });
+
+  it('refuses any other value and conflicting names, naming the variable but not guessing', () => {
+    const root = repo([]);
+    for (const bad of ['true', '1', 'ON', 'agent', 'on ', '../x']) assert.throws(() => resolvePlannerAgent(root, { GATEKEEPER_PLANNER_AGENT: bad }), /GATEKEEPER_PLANNER_AGENT must be on or off/, bad);
+    assert.throws(() => resolvePlannerAgent(root, { GATEKEEPER_PLANNER_AGENT: 'on', SM1_PLANNER_AGENT: 'off' }), ConfigurationConflictError);
+  });
+
+  it('is registered as a security setting with a safe default', () => {
+    const s = CONFIGURATION_ALIASES.find((x) => x.canonical === 'GATEKEEPER_PLANNER_AGENT')!;
+    assert.deepEqual([s.legacy, s.default, s.securityRelevant], [['SM1_PLANNER_AGENT'], 'off', true]);
+  });
+
+  it('an invalid value stops startup before building or listening', async () => {
+    await assert.rejects(startWorkspace({ repoRoot: repo(['GATEKEEPER_PLANNER_AGENT=maybe']) }), /GATEKEEPER_PLANNER_AGENT must be on or off/);
   });
 });

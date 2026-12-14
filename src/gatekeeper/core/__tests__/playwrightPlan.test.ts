@@ -11,7 +11,8 @@ import { loadEnvironmentBrowserConfig } from '../browser/config';
 import type { McpHttpClient } from '../browser/mcpClient';
 import { loadConfig } from '../config';
 import { ExecutionStoryService, type ExecutionPlanFile } from '../execute/executionStory';
-import { ExecutionPlaywrightPlanService, redactValues, renderExecutionPlan, validateStoryPlan } from '../execute/playwrightPlan';
+import { parsePlanCases } from '../execute/playwrightGenerate';
+import { ExecutionPlaywrightPlanService, redactValues, renderExecutionPlan, unavailableData, validateStoryPlan } from '../execute/playwrightPlan';
 import { PlaywrightExecutionStore } from '../execute/playwrightExecutionStore';
 import { PlaywrightPlanOutput } from '../execute/schema';
 import { Cancelled, PlaywrightPlanService, StepFailure, type DiscoveryInput, type PlanProgress } from '../execute/service';
@@ -249,11 +250,101 @@ describe('Save Plan: failures leave no plan and can be retried', () => {
     noPlan(s);
   });
 
-  it('refuses test data that is not in the execution story', async () => {
+  it('skips a case whose test data is not in the execution story and plans the others, instead of failing the plan', async () => {
+    const s = await setup({ discover: async () => ({ structured: planOf(['TC-001', 'TC-002'], (c) => { if (c.localCaseId === 'TC-002') c.dataNeeds = ['Synthetic Provider Name and Credentials value']; }) }) });
+    const r = await save(s);
+    assert.equal(r.status, 'succeeded', JSON.stringify(r.failure));
+    assert.equal(r.planned, 1);
+    assert.equal(r.skipped?.length, 1);
+    assert.equal(r.skipped?.[0].caseId, 'TC-002');
+    assert.match(r.skipped?.[0].reason ?? '', /required test data unavailable: "Synthetic Provider Name and Credentials value" is not test data of the execution story/);
+    const md = readFileSync(path.join(s.dir, 'plan.md'), 'utf8');
+    assert.match(md, /- Approved cases planned: TC-001\n/);
+    assert.match(md, /- Approved cases skipped: TC-002 \(required test data unavailable/);
+    assert.match(md, /\| TC-002 \| Skipped — required test data unavailable \|/);
+    assert.match(md, /\| TC-001 \| Planned \| - \|/);
+    // The skipped case keeps its ID, status, reason and original wording, and has no automation steps.
+    const sec = md.slice(md.indexOf('## Scenario 2: TC-002'));
+    assert.match(sec, /- Status: Skipped — required test data unavailable/);
+    assert.match(sec, /- Skip reason: required test data unavailable/);
+    assert.match(sec, /Expected \[TC-002\.S2\]: The widget shows plain readable text \(variant 2\) without markup tags\./);
+    assert.doesNotMatch(sec, /Planned automation steps/);
+    // The plan still names every approved case, so save, generate and run keep working, and the state is a saved plan.
+    assert.deepEqual(parsePlanCases(md).map((p) => [p.caseId, p.skipped !== undefined]), [['TC-001', false], ['TC-002', true]]);
+    assert.equal(s.store.readState(IDS)!.status, 'plan-saved');
+    assert.ok(s.logs.some((l) => /TC-002 skipped: required test data unavailable/.test(l)));
+    assert.ok(s.logs.some((l) => /Cases: 1 case\(s\) planned, 1 skipped/.test(l)));
+  });
+
+  it('skips a case with ambiguous data, never guessing; an unsupplied item the planner names but the story does not list for the case is optional and stays planned', async () => {
+    const story = storyFile({ test_data_required: [
+      { name: 'Existing VCC ID', description: 'An existing VCC record', test_case_ids: ['TC-001'], kind: 'identifier', status: 'supplied', value: VALUE },
+      { name: 'existing vcc id', description: 'The same name again', test_case_ids: ['TC-009'], kind: 'identifier', status: 'supplied', value: 'VCC-0002' },
+      { name: 'Second record', description: 'Another record', test_case_ids: ['TC-009'], kind: 'identifier', status: 'missing', value: null },
+    ] });
+    const s = await setup({ story, discover: async () => ({ structured: planOf(['TC-001', 'TC-002'], (c) => { c.dataNeeds = c.localCaseId === 'TC-001' ? ['Existing VCC ID'] : ['Second record']; }) }) });
+    const r = await save(s);
+    assert.equal(r.status, 'succeeded', JSON.stringify(r.failure));
+    assert.deepEqual(r.skipped?.map((x) => x.caseId), ['TC-001']);
+    assert.match(r.skipped?.[0].reason ?? '', /matches more than one test data item/);
+    assert.equal(r.planned, 1, 'TC-002 names an item without a value that the story does not list for it: optional, still planned');
+  });
+
+  it('skips a case the story lists under an item without a supplied value, whether or not the planner names it, and plans the others', async () => {
+    const story = storyFile({ test_data_required: [
+      { name: 'Existing VCC ID', description: 'An existing VCC record', test_case_ids: ['TC-001', 'TC-002'], kind: 'identifier', status: 'supplied', value: VALUE },
+      { name: 'Provider login', description: 'A credential that is never collected', test_case_ids: ['TC-002'], kind: 'credential', status: 'withheld', value: null },
+    ] });
+    const s = await setup({ story });
+    const r = await save(s);
+    assert.equal(r.status, 'succeeded', JSON.stringify(r.failure));
+    assert.deepEqual(r.skipped?.map((x) => x.caseId), ['TC-002']);
+    assert.match(r.skipped?.[0].reason ?? '', /"Provider login" has no supplied value/);
+    assert.equal(r.planned, 1);
+    const md = readFileSync(path.join(s.dir, 'plan.md'), 'utf8');
+    assert.match(md, /\| TC-002 \| Skipped — required test data unavailable \| required test data unavailable: "Provider login" has no supplied value \|/);
+    assert.match(md, /Expected \[TC-002\.S2\]:/, 'the original wording is kept');
+    assert.deepEqual(parsePlanCases(md).map((p) => [p.caseId, p.skipped !== undefined]), [['TC-001', false], ['TC-002', true]]);
+  });
+
+  it('unavailableData: required means listed by the story for the case; nothing is invented, and a supplied or unrelated item changes nothing', () => {
+    const cases = [{ localCaseId: 'TC-001', case: { steps: [] } }, { localCaseId: 'TC-002', case: { steps: [] } }] as never;
+    const item = (name: string, ids: string[], status: 'supplied' | 'missing' | 'withheld', value: string | null) => ({ name, description: 'd', test_case_ids: ids, kind: status === 'withheld' ? 'credential' : 'identifier', status, value });
+    const out = PlaywrightPlanOutput.parse(planOf(['TC-001', 'TC-002'], (c) => { c.dataNeeds = ['Alpha']; }));
+    const data = [item('Alpha', ['TC-001', 'TC-002'], 'supplied', 'a-1'), item('Beta', ['TC-002'], 'missing', null), item('Gamma', ['TC-009'], 'withheld', null)] as never;
+    const r = unavailableData(out, cases, data);
+    assert.equal(r.has('TC-001'), false, 'a supplied item, and an unsupplied item of another case, do not skip it');
+    assert.match(r.get('TC-002') ?? '', /"Beta" has no supplied value/);
+    assert.doesNotMatch(r.get('TC-002') ?? '', /Gamma|Alpha/);
+    // The planner naming an unsupplied item that the story does not list for the case is optional data: not required, not skipped.
+    const named = PlaywrightPlanOutput.parse(planOf(['TC-001'], (c) => { c.dataNeeds = ['Gamma']; }));
+    assert.equal(unavailableData(named, [cases[0]], data).has('TC-001'), false);
+  });
+
+  it('the data names are compared without case, and an exactly named supplied item is not skipped', () => {
+    const wc = { localCaseId: 'TC-001', case: { steps: [] } } as never;
+    const data = [{ name: 'Existing VCC ID', description: 'd', test_case_ids: ['TC-001'], kind: 'identifier', status: 'supplied', value: 'v' }] as never;
+    const out = PlaywrightPlanOutput.parse(planOf(['TC-001'], (c) => { c.dataNeeds = ['existing vcc id']; }));
+    assert.equal(unavailableData(out, [wc], data).size, 0);
+    const twice = [...(data as unknown as unknown[]), { name: 'existing vcc id', description: 'd', test_case_ids: ['TC-009'], kind: 'identifier', status: 'supplied', value: 'w' }] as never;
+    assert.match(unavailableData(out, [wc], twice).get('TC-001') ?? '', /matches more than one test data item/);
+  });
+
+  it('fails with "No executable cases are available" when every case is skipped, and saves no plan', async () => {
     const s = await setup({ discover: async () => ({ structured: planOf(['TC-001', 'TC-002'], (c) => { c.dataNeeds = ['Invented data']; }) }) });
     const r = await save(s);
     assert.equal(r.status, 'failed');
-    assert.match(r.failure?.message ?? '', /not test data of the execution story/);
+    assert.equal(r.failure?.kind, 'no-executable-cases');
+    assert.match(r.failure?.message ?? '', /No executable cases are available/);
+    assert.match(r.failure?.message ?? '', /TC-001: required test data unavailable/);
+    noPlan(s);
+  });
+
+  it('a skipped case does not hide other problems: a planned case with an unreferenced expected result still fails the plan', async () => {
+    const s = await setup({ discover: async () => ({ structured: planOf(['TC-001', 'TC-002'], (c) => { if (c.localCaseId === 'TC-002') c.dataNeeds = ['Invented data']; else c.steps[1].sourceStep = null; }) }) });
+    const r = await save(s);
+    assert.equal(r.status, 'failed');
+    assert.match(r.failure?.message ?? '', /TC-001\.S2 has an expected result but no planned step references case step 2/);
     noPlan(s);
   });
 
@@ -482,9 +573,9 @@ describe('Save Plan: helpers', () => {
   it('validates data names case-insensitively and reports unreferenced expected results with their stable ID', () => {
     const wc = { localCaseId: 'TC-001', case: { steps: [{ action: 'a', expectedResult: '' }, { action: 'b', expectedResult: 'r' }] } } as never;
     const out = PlaywrightPlanOutput.parse(planOf(['TC-001'], (c) => { c.dataNeeds = ['existing vcc id']; c.steps = [{ order: 1, action: 'x', expected: null, sourceStep: 1, locatorHint: null }]; }));
-    assert.deepEqual(validateStoryPlan(out, [wc], new Set(['existing vcc id'])), ['TC-001.S2 has an expected result but no planned step references case step 2']);
+    assert.deepEqual(validateStoryPlan(out, [wc]), ['TC-001.S2 has an expected result but no planned step references case step 2']);
     const ok = PlaywrightPlanOutput.parse(planOf(['TC-001'], (c) => { c.dataNeeds = ['existing vcc id']; }));
-    assert.deepEqual(validateStoryPlan(ok, [wc], new Set(['existing vcc id'])), []);
+    assert.deepEqual(validateStoryPlan(ok, [wc]), []);
   });
 
   it('renders deterministically', async () => {

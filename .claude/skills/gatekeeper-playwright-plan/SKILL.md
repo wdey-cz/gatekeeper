@@ -44,7 +44,7 @@ One entry per approved case, in the order given:
 2. `startingPoint`: where the scenario starts (landing page and navigation path you observed).
 3. `preconditions`: what must hold first, including the signed-in session and any data that must already exist.
 4. `steps`: ordered, one user-level interaction each. Give the observable `expected` result (or null for setup steps), the approved case step it implements (`sourceStep`, 1-based, or null) and a `locatorHint` in the form role plus accessible name when you saw the element (never a script, never a value).
-5. `dataNeeds`: the names of the `TEST_DATA` items the scenario needs, and any further data you found necessary (by name only).
+5. `dataNeeds`: the names of the `TEST_DATA` items the scenario needs, and any further data you found necessary (by name only). Name a need exactly as a `TEST_DATA` item is named. If a scenario needs data that is not in `TEST_DATA`, or whose value was not supplied, list that need by name and do not invent, assume or substitute a value: the backend then skips that one case and plans the others.
 6. `observations`: what you actually saw that matters for automating the scenario (for example, a list loads after a delay, a dialog appears).
 7. `risks` and `limitations`: what could make the automation flaky, what changes data and so needs approval later, and what you could not observe.
 

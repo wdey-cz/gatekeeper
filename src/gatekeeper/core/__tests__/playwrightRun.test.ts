@@ -59,7 +59,8 @@ const storyFile = (): ExecutionPlanFile => ({
   ],
   test_data_required: [
     { name: 'Existing VCC ID', description: 'An existing VCC record that the cases open', test_case_ids: ['TC-001', 'TC-002'], kind: 'identifier', status: 'supplied', value: VALUE },
-    { name: 'Withheld item', description: 'A value that nobody supplied', test_case_ids: ['TC-002'], kind: 'credential', status: 'withheld', value: null },
+    // Listed under a case that is not approved, so planning does not skip TC-002 (a case the story lists under an item without a value is skipped there). TC-002's generated test still reads it: the run blocks that test, the second line of defence.
+    { name: 'Withheld item', description: 'A value that nobody supplied', test_case_ids: ['TC-009'], kind: 'credential', status: 'withheld', value: null },
   ],
 });
 
