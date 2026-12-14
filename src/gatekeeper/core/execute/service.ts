@@ -15,6 +15,7 @@ import { hashOf, sha256 } from '../publish/store';
 import { decisionOf, type WorkingCase, type WorkspaceService } from '../publish/workspace';
 import { textProblems } from '../resources/checks';
 import type { ReviewService } from '../review/service';
+import { bindingOf, clarificationStatus, projectClarifications, type ClarificationContext, type ClarificationStatus } from '../review/clarifications';
 import { BROWSER_TOOL_PREFIX, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { applicationKnowledge, applicationOf, environmentChoices, ProjectError, projectEnvironment, promptProjectContext } from '../../projects/context';
 import { playwrightPlanPrompt, playwrightPlanSystemPrompt, type PlaywrightPlanBlocks } from './prompt';
@@ -139,6 +140,15 @@ function ackName(raw: string, verb: string): string {
 
 const oneLine = (s: string): string => s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
 
+/**
+ * The Review answers that apply to a run-level plan's cases now, compared with the ones the plan was made with (its state's binding). A plan
+ * made before they were used is stale once an answered clarification applies. Reads only.
+ */
+export function planClarifications(review: Pick<ReviewService, 'agentContext'>, state: ExecuteState): ClarificationStatus & { context: ClarificationContext } {
+  const context = projectClarifications(review.agentContext(state.storyId, state.runId), state.cases.map((c) => c.localCaseId));
+  return { ...clarificationStatus(state.clarifications, context, 'plan'), context };
+}
+
 export class PlaywrightPlanService {
   private readonly store: ExecuteStore;
   private readonly now: () => Date;
@@ -218,6 +228,8 @@ export class PlaywrightPlanService {
       const current = (this.workspaces.read(storyId, runId)?.cases ?? []).filter((c) => decisionOf(c) === 'approved').map((c) => `${c.localCaseId}:${c.revision}:${c.contentHash}`).sort();
       const bound = state.cases.map((c) => `${c.localCaseId}:${c.revision}:${c.contentHash}`).sort();
       if (current.length !== bound.length || current.some((v, i) => v !== bound[i])) throw new ExecuteError('invalid-state', 'The approved test cases changed after this plan was made. Plan again before approving.');
+      const clar = planClarifications(this.review, state);
+      if (clar.stale) throw new ExecuteError('invalid-state', clar.reason ?? 'Review answers changed after this plan was made. Plan again before approving.');
       const at = this.now().toISOString();
       const planSha256 = sha256(text);
       this.store.writePlanMd(storyId, runId, text);
@@ -275,6 +287,8 @@ export class PlaywrightPlanService {
     });
     const bound = cases.map((c) => ({ localCaseId: c.localCaseId, revision: c.revision, contentHash: c.contentHash }));
     const dataDigest = hashOf(testData);
+    // The Review answers that apply to these cases, frozen for this attempt: the planner receives exactly these and the plan binds their digest.
+    const clarifications = projectClarifications(this.review.agentContext(storyId, runId), caseIds);
 
     const startedAt = this.now();
     const attemptId = await this.store.mutate(storyId, runId, () => {
@@ -319,7 +333,7 @@ export class PlaywrightPlanService {
         hooks: { step, signIn: (s) => { att = { ...att, signIn: s }; persist(); }, session: (s) => { att = { ...att, session: summarize(s) }; persist(); } },
         blocks: (applications) => ({
           context: { storyId, generationRunId: runId, environment, browser: project.browserChannel, applications },
-          approvedCases, testData, project: promptProjectContext(project, 'planning'), applicationKnowledge: applicationKnowledge(project),
+          approvedCases, testData, project: promptProjectContext(project, 'planning'), applicationKnowledge: applicationKnowledge(project), clarifications,
         }),
       });
 
@@ -361,7 +375,7 @@ export class PlaywrightPlanService {
         // A failed or cancelled attempt never touches an earlier revision: the plan stays what it was, or "failed" when there is none.
         const keep = state.planRevision !== null;
         const next: ExecuteState = status === 'succeeded'
-          ? { ...state, revision: state.revision + 1, status: 'draft', environment, planRevision: saved.revision, approved: null, cases: bound, dataDigestSha256: dataDigest, latestAttempt: attemptId, updatedAt: at }
+          ? { ...state, revision: state.revision + 1, status: 'draft', environment, planRevision: saved.revision, approved: null, cases: bound, dataDigestSha256: dataDigest, clarifications: bindingOf(clarifications), latestAttempt: attemptId, updatedAt: at }
           : { ...state, revision: state.revision + 1, status: keep ? 'draft' : 'failed', latestAttempt: attemptId, updatedAt: at };
         this.store.writeState(next);
         this.store.appendAudit(storyId, runId, { at, actor: status === 'succeeded' ? input.actor : 'gatekeeper', action: status === 'succeeded' ? 'plan-saved' : status === 'cancelled' ? 'plan-cancelled' : 'plan-failed', workspaceRevision: next.revision, details: { attemptId, ...(status === 'succeeded' ? { planRevision: saved.revision, planSha256: saved.sha, cases: caseIds } : { kind: final.failure?.kind ?? null }) } });

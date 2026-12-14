@@ -97,6 +97,8 @@ export const RunRequestSchema = z.object({
     library: z.boolean().optional(),
     runOnly: z.union([z.boolean(), z.array(z.string().regex(/^TMP-\d{4}$/)).max(50)]).optional(),
   }).strict(),
+  /** The earlier completed run of the same story whose Review answers this run uses as clarifications (absent: none; never implied). */
+  clarificationsFrom: z.string().regex(/^[0-9TZ]+-[0-9a-f]{6}$/).optional(),
 }).strict();
 export type RunRequest = z.infer<typeof RunRequestSchema>;
 

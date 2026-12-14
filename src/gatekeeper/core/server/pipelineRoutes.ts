@@ -27,6 +27,8 @@ export interface PipelineRouteDeps {
   jobDeps: (ctx: JobContext) => GenerateRunDeps;
   /** Library and run-only resources for a run whose fetch has not completed (resolved again from the run's recorded request). */
   resourcesFor: (storyId: number, request: RunRequest['resources'] | undefined) => Promise<LibraryResolution | undefined>;
+  /** Reads the Review clarifications of the run a run's request names, for a run whose fetch has not completed (then frozen by fetch). */
+  clarificationsFor?: (storyId: number, sourceRunId: string) => NonNullable<GenerateRunDeps['clarifications']>;
 }
 
 const AnswerBody = z.object({
@@ -65,6 +67,8 @@ function runView(record: RunRecord, questions: LibraryAnalysisData['questions'],
     timing: record.timing, tokens: record.tokens, llmCalls: record.llmCalls, stages,
     failure: failed?.error ? { stage: failed.stage, ...failed.error } : null,
     questions, answers,
+    /** The earlier run whose Review answers this run uses as clarifications (null: none). */
+    clarificationsFrom: record.request?.clarificationsFrom ?? null,
     // A run can be retried when it stopped (failed, or waiting for answers). A completed or running run cannot.
     canRetry: record.status === 'failed' || record.status === 'needs_input',
   };
@@ -114,8 +118,11 @@ export function registerPipelineRoutes(d: PipelineRouteDeps): void {
       throw new PipelineStoreError('invalid-state', 'This run has no open questions, so there is nothing to answer.');
     }
     const libraryResources = record.stages.fetch.status === 'completed' ? undefined : await d.resourcesFor(storyId, record.request?.resources);
+    // Once fetch completed, its frozen copy is used and nothing is read again.
+    const from = record.stages.fetch.status === 'completed' ? undefined : record.request?.clarificationsFrom;
+    const clarifications = from && d.clarificationsFor ? d.clarificationsFor(storyId, from) : undefined;
     const job = d.jobs.submit({ kind: 'generate', storyId, runId }, async (ctx) => {
-      const r = await retryGenerateRun(storyId, runId, config, 'generate', { ...d.jobDeps(ctx), ...(libraryResources ? { libraryResources } : {}) }, b.answers);
+      const r = await retryGenerateRun(storyId, runId, config, 'generate', { ...d.jobDeps(ctx), ...(libraryResources ? { libraryResources } : {}), ...(clarifications ? { clarifications } : {}) }, b.answers);
       return generateJobOutcome(r);
     });
     res.status(202).json(job);

@@ -5,6 +5,7 @@ import type { GatekeeperConfig } from '../config';
 import { buildCoverageMatrix, type CoverageMatrix } from '../generate/coverage';
 import { buildSourcePack } from '../generate/sourcePack';
 import { reviewPrompt, reviewSystemPrompt } from '../prompt';
+import { designClarificationsBlock, type ClarificationContext } from '../review/clarifications';
 import { evidenceEntries, RESOURCE_SYSTEM_LINE, requireRunSnapshot, resourcePromptBlock, SnapshotError, stageEntries } from '../resources/snapshot';
 import { checkRecordProject, ProjectBindingError, promptProjectContext } from '../../projects/context';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
@@ -248,6 +249,8 @@ export interface WorkspaceDeps {
   run?: (request: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
   executable?: string;
   executablePrefixArgs?: readonly string[];
+  /** The run's current Review clarifications (ReviewService.agentContext), read once when an additional review starts. Absent: none. */
+  clarifications?: (storyId: number, runId: string) => ClarificationContext;
 }
 
 export interface MutationContext {
@@ -671,12 +674,14 @@ export class WorkspaceService {
     let snapshot;
     try { snapshot = requireRunSnapshot(this.config.artifactRoot, storyId, runId); } catch (error) { if (error instanceof SnapshotError) throw new WorkspaceError('invalid-state', error.message); throw error; }
     const evidence = resourcePromptBlock(evidenceEntries(snapshot, 'generation'));
+    // The run's Review answers, frozen for this review: read once, before the session starts.
+    const clarifications = this.deps.clarifications?.(storyId, runId) ?? null;
     const runFn = this.deps.run ?? runClaude;
     const outcome = await runFn({
       executable: this.deps.executable ?? resolveClaudeExecutable(this.config.claudePath),
       executablePrefixArgs: this.deps.executablePrefixArgs,
       cwd: this.config.repoRoot,
-      prompt: reviewPrompt(g.reviewSkillPath, storyId, pack, design, warnings, promptProjectContext(this.config.project, 'review'), evidence),
+      prompt: reviewPrompt(g.reviewSkillPath, storyId, pack, design, warnings, promptProjectContext(this.config.project, 'review'), evidence, designClarificationsBlock(clarifications, true)),
       appendSystemPrompt: reviewSystemPrompt(storyId, this.config.project.displayName) + (evidence.length ? `\n${RESOURCE_SYSTEM_LINE}` : ''),
       jsonSchema: reviewJsonSchema(),
       model: this.config.model,
@@ -700,6 +705,8 @@ export class WorkspaceService {
         context: 'fresh headless Claude session with no tools; input = stored source pack + current working copy',
         // R.8B-B1: present only when the run froze supplementary resources (the same design evidence).
         ...(evidence.length && snapshot ? { supplementaryResources: { digest: snapshot.digest, resources: stageEntries(snapshot, 'generation').map((e) => ({ resourceId: e.resourceId, revision: e.revision })) } } : {}),
+        // Present only when Review answers were given to the session: which ones (by gap) and the digest of exactly what it received.
+        ...(clarifications && clarifications.items.length ? { reviewClarifications: { digest: clarifications.digest, gapIds: clarifications.items.map((i) => i.gapId) } } : {}),
         runtime: { ok: outcome.ok, failure: outcome.failure, model: outcome.init?.model ?? null, costUsd: outcome.result?.totalCostUsd ?? null },
         issues: validation?.issues ?? [], review: validation?.review ?? outcome.result?.structuredOutput ?? null,
       });

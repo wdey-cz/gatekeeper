@@ -88,7 +88,7 @@ const cancelledResults = (planSha: string): PlaywrightResults => resultsFor(plan
 type RunMode = 'completed' | 'cancelled' | 'failed' | 'refuse';
 type GenMode = 'generated' | 'reused' | 'failed' | 'cancelled' | 'refuse';
 
-async function setup(o: { signIn?: boolean; story?: 'complete' | 'needs-data'; render?: () => Promise<Buffer>; jobActive?: () => boolean | 'plan' | 'execute' } = {}) {
+async function setup(o: { signIn?: boolean; story?: 'complete' | 'needs-data'; render?: () => Promise<Buffer>; jobActive?: () => boolean | 'plan' | 'execute'; staleClarifications?: string } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'gk-pwexec-'));
   const dir = path.join(root, String(STORY), RUN, 'execute', EXEC);
   mkdirSync(dir, { recursive: true });
@@ -134,7 +134,7 @@ async function setup(o: { signIn?: boolean; story?: 'complete' | 'needs-data'; r
   };
   const rendered: string[] = [];
   const reporter = new ExecutionPlaywrightReportService(config, { render: o.render ?? (async () => { rendered.push('pdf'); return FAKE_PDF; }), product: { name: 'Gatekeeper', description: 'Agentic QA', version: '0.1.0' } });
-  const stories = { read: () => ({ status: o.story ?? 'complete', execution_story: { environment: 'devtest' } }) as never };
+  const stories = { read: () => ({ status: o.story ?? 'complete', execution_story: { environment: 'devtest' }, ...(o.staleClarifications ? { clarifications: { context: null, status: { items: 1, gapIds: ['GAP-A-01'], stale: true, changedGapIds: ['GAP-A-01'], reason: o.staleClarifications } } } : {}) }) as never };
   const signIn = o.signIn ?? true;
   const service = new ExecutionPlaywrightExecuteService(config, stories, generator as never, runner as never, reporter, {
     browserConfig: () => ({ autoSignIn: signIn ? {} : null, autoSignInProblems: signIn ? [] : ['SSO_AUTO_SIGNIN must be true', 'SSO_PASSWORD is not set'] }) as never,
@@ -185,6 +185,14 @@ describe('Execute readiness and refusals', () => {
     await rejects(off.run(), 'invalid-state', /Automated sign-in is required/);
     assert.deepEqual([e.calls, off.calls], [[], []], 'no service was called');
     assert.deepEqual(files(e.dir).filter((n) => n !== 'plan.md' && n !== 'execution_plan.json' && n !== 'playwright-state.json'), []);
+  });
+
+  it('is not ready, and refuses to start, when Review answers changed after the execution story was made', async () => {
+    const reason = 'Review answers changed after this execution story was made (GAP-A-01); make the execution story again.';
+    const e = await setup({ staleClarifications: reason });
+    assert.deepEqual(e.service.readiness(IDS), { ready: false, note: reason });
+    await rejects(e.run(), 'invalid-state', /Review answers changed/);
+    assert.deepEqual(e.calls, [], 'nothing was generated or run');
   });
 });
 

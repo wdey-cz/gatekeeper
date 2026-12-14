@@ -154,6 +154,8 @@ const Bodies = {
   // GateKeeper V2 (Stage 3): an explicit choice to give a run the project reference library and/or the staged run-only
   // resources. Absent or both false: the run behaves exactly as before (per-story resources only).
   jobInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional() }).strict(),
+  /** Generate only: an explicit earlier run whose Review answers the new run uses as clarifications. Absent: none (never implied). */
+  generateInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional(), clarificationsFrom: z.string().regex(/^[0-9TZ]+-[0-9a-f]{6}$/).optional() }).strict(),
   rev: z.object({ expectedRevision: Rev }).strict(),
   edit: z.object({ expectedRevision: Rev, expectedCaseRevision: z.number().int().positive(), content: z.record(z.string(), z.unknown()) }).strict(),
   add: z.object({ expectedRevision: Rev, content: z.record(z.string(), z.unknown()) }).strict(),
@@ -843,13 +845,16 @@ export function createApp(deps: ServerDeps) {
     res.status(202).json(job);
   });
   api.post('/jobs/generate', (req, res) => {
-    const jb = body(Bodies.jobInput, req);
+    const jb = body(Bodies.generateInput, req);
     const input = resolveOrThrow(jb.input);
+    // The chosen run must be a completed, usable run of this story: checked now, read again (and frozen) when the run's fetch stage runs.
+    const from = jb.clarificationsFrom;
+    if (from) executeReview.agentContext(input.storyId, from);
     const job = jobs.submit({ kind: 'generate', storyId: input.storyId }, async (ctx) => {
       const libraryResources = await referenceResources(input.storyId, ['analysis', 'generation', 'review'], jb.resources);
-      const request = { input: jb.input, resources: { ...(jb.resources?.library !== undefined ? { library: jb.resources.library } : {}), ...(jb.resources?.runOnly !== undefined ? { runOnly: jb.resources.runOnly } : {}) } };
+      const request = { input: jb.input, resources: { ...(jb.resources?.library !== undefined ? { library: jb.resources.library } : {}), ...(jb.resources?.runOnly !== undefined ? { runOnly: jb.resources.runOnly } : {}) }, ...(from ? { clarificationsFrom: from } : {}) };
       // The run exists as soon as the job starts (its ID is shown while the stages work); a stage failure keeps everything done so far.
-      const r = await generateForStory(input, config, 'generate', { ...pipelineJobDeps(ctx), request, ...(libraryResources ? { libraryResources } : {}) });
+      const r = await generateForStory(input, config, 'generate', { ...pipelineJobDeps(ctx), request, ...(libraryResources ? { libraryResources } : {}), ...(from ? { clarifications: () => executeReview.agentContext(input.storyId, from) } : {}) });
       // Only a run whose five stages all completed is complete; one with open findings stays reviewable (incomplete, CLI exit code 3).
       return generateJobOutcome(r);
     });
@@ -858,6 +863,7 @@ export function createApp(deps: ServerDeps) {
   registerPipelineRoutes({
     api, config, jobs, storyParam, runParam, jobDeps: pipelineJobDeps,
     resourcesFor: (storyId, request) => referenceResources(storyId, ['analysis', 'generation', 'review'], request),
+    clarificationsFor: (storyId, sourceRunId) => () => executeReview.agentContext(storyId, sourceRunId),
   });
   // Review redesign (Stage R1): gaps and required test data of one completed run. Test case approvals stay in the workspace routes above.
   registerReviewRoutes({
@@ -927,7 +933,7 @@ export function createApp(deps: ServerDeps) {
     // Checked before queueing so a stale page gets an immediate 409 instead of a failed job (re-checked by the service).
     if (current.revision !== b.expectedRevision) throw new StaleRevisionError(`Workspace changed since you loaded it (expected revision ${b.expectedRevision}, current ${current.revision}).`, b.expectedRevision, current.revision);
     const job = jobs.submit({ kind: 'review', storyId, runId }, async (ctx) => {
-      const reviewer = new WorkspaceService(config, { now: deps.now, run: jobRunner(ctx), executable: deps.claudeExecutable });
+      const reviewer = new WorkspaceService(config, { now: deps.now, run: jobRunner(ctx), executable: deps.claudeExecutable, clarifications: (s, r) => executeReview.agentContext(s, r) });
       const r = await reviewer.runAdditionalReview(storyId, runId, { actor, expectedRevision: b.expectedRevision });
       return { state: r.status === 'complete' ? 'completed' : runStatusToJob('failed', r.outcome.failure?.kind), runId, result: { reviewId: r.reviewId, status: r.status, findings: r.findings.length }, error: r.status === 'complete' ? null : r.outcome.failure?.message ?? `review ${r.status}` };
     });

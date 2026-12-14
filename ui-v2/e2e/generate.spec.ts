@@ -110,6 +110,26 @@ test('Generate: layout, validation, the information note and the idle pipeline',
   await shot(page, 'generate-idle');
 });
 
+test('Review answers of an earlier run are used only when a person chooses that run, and the choice is sent with the request', async ({ page }) => {
+  await signIn(page);
+  await checkStory(page, '1001');
+  const field = page.getByLabel('Review answers');
+  await expect(field).toHaveValue('');
+  await expect(field.locator('option').first()).toHaveText("Don't use earlier answers");
+  await expect(page.getByTestId('answers-from-hint')).toHaveCount(0);
+  const bodies: Array<Record<string, unknown>> = [];
+  await page.route('**/api/jobs/generate', (route) => { bodies.push(route.request().postDataJSON()); return json(route, { error: 'Stopped by the test.' }, 409); });
+  await page.getByRole('button', { name: 'Generate test plan' }).click();
+  await expect.poll(() => bodies.length).toBe(1);
+  expect(bodies[0]).not.toHaveProperty('clarificationsFrom');
+  await field.selectOption(RUN_A);
+  await expect(page.getByTestId('answers-from-hint')).toContainText(/answered clarification|no answered clarifications yet/);
+  await shot(page, 'generate-review-answers');
+  await page.getByRole('button', { name: 'Generate test plan' }).click();
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(bodies[1].clarificationsFrom).toBe(RUN_A);
+});
+
 test('the story title appears from a read-only lookup even before any run exists, and its absence is never an error', async ({ page }) => {
   await signIn(page);
   let lookups = 0;

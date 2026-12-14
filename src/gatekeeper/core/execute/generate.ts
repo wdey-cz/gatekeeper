@@ -6,12 +6,13 @@ import { fileSha256, sha256 } from '../publish/store';
 import { decisionOf, type WorkingCase, type WorkspaceService } from '../publish/workspace';
 import { textProblems } from '../resources/checks';
 import type { ReviewService } from '../review/service';
+import type { ClarificationContext } from '../review/clarifications';
 import { resolveClaudeExecutable } from '../runtime/executable';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { applicationKnowledge, promptProjectContext } from '../../projects/context';
 import { playwrightGeneratePrompt, playwrightGenerateSystemPrompt } from './prompt';
 import { EXECUTE_SCHEMA_VERSION, PlaywrightGenerationOutput, playwrightGenerationJsonSchema, SPEC_PATH, type ExecuteState, type GenerationManifest } from './schema';
-import type { PlanProgress } from './service';
+import { planClarifications, type PlanProgress } from './service';
 import { ExecuteError, ExecuteStore } from './store';
 
 /**
@@ -218,7 +219,7 @@ export class PlaywrightGenerateService {
    * approved; plan.md, the revision file and the approval must agree on one hash; and the approved cases must be exactly the revisions and
    * hashes the plan was made and approved for.
    */
-  preflight(storyId: number, runId: string): { state: ExecuteState; planText: string; cases: WorkingCase[] } {
+  preflight(storyId: number, runId: string): { state: ExecuteState; planText: string; cases: WorkingCase[]; clarifications: ClarificationContext } {
     this.review.executeInputs(storyId, runId); // the run exists and is usable by this project
     const state = this.store.readState(storyId, runId);
     if (!state) throw new ExecuteError('not-found', 'No plan has been started for this run.');
@@ -234,7 +235,9 @@ export class PlaywrightGenerateService {
     const current = cases.map((c) => `${c.localCaseId}:${c.revision}:${c.contentHash}`).sort();
     const bound = state.cases.map((c) => `${c.localCaseId}:${c.revision}:${c.contentHash}`).sort();
     if (current.length === 0 || current.length !== bound.length || current.some((v, i) => v !== bound[i])) throw new ExecuteError('invalid-state', 'The approved test cases changed after the plan was approved. Plan and approve again.');
-    return { state, planText, cases };
+    const clarifications = planClarifications(this.review, state);
+    if (clarifications.stale) throw new ExecuteError('invalid-state', clarifications.reason ?? 'Review answers changed after the plan was made. Plan and approve again.');
+    return { state, planText, cases, clarifications: clarifications.context };
   }
 
   async generate(input: { storyId: number; runId: string; actor: string; progress: PlanProgress }): Promise<GenerateOutcome> {
@@ -289,7 +292,7 @@ export class PlaywrightGenerateService {
       const outcome = await (this.deps.run ?? runClaude)({
         executable: this.deps.executable ?? resolveClaudeExecutable(this.config.claudePath),
         cwd: this.config.repoRoot,
-        prompt: playwrightGeneratePrompt(skillPath, storyId, { context, plan: pre.planText, approvedCases, testData, automationInventory: { pageObjects, notes: ['Page Object hosts are not listed on purpose: addresses come from the environment variables.'] }, conventions, project: promptProjectContext(project, 'planning') }),
+        prompt: playwrightGeneratePrompt(skillPath, storyId, { context, plan: pre.planText, approvedCases, testData, automationInventory: { pageObjects, notes: ['Page Object hosts are not listed on purpose: addresses come from the environment variables.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: pre.clarifications }),
         appendSystemPrompt: playwrightGenerateSystemPrompt(storyId, runId, pre.state.environment ?? '', ids, project.id, approved.planRevision, approved.planSha256),
         jsonSchema: playwrightGenerationJsonSchema(),
         model: this.config.model,

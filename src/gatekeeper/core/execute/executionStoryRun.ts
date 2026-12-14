@@ -17,6 +17,7 @@ import { lockProfile, startBrowserServer, type BrowserServerOptions, type Runnin
 import type { GatekeeperConfig } from '../config';
 import { suppliedToken, maskSupplied } from '../execution/supplied';
 import { dataBlock, skillPrompt } from '../prompt';
+import { executionClarificationsBlock } from '../review/clarifications';
 import { assertRunId, assertStoryId, readJsonIfExists, within, writeJsonAtomic } from '../publish/store';
 import { chromiumPdf, type PdfRenderer } from '../report/pdf';
 import { BROWSER_TOOL_PREFIX, runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
@@ -200,10 +201,11 @@ export class ExecutionStoryRunService {
     return within(this.config.artifactRoot, String(storyId), runId, EXECUTE_DIR, executionId, EXECUTION_LOG);
   }
 
-  /** Refusals before a job starts: the story must be saved (complete) and every non-credential data item supplied. Returns the story. */
+  /** Refusals before a job starts: the story must be saved (complete), every non-credential data item supplied, and its Review answers current. Returns the story. */
   preflight(storyId: number, runId: string, executionId: string): StoryView {
     const story = this.stories.read(storyId, runId, executionId);
     if (story.status !== 'complete') throw new ExecuteError('invalid-state', 'This execution story is not saved yet: supply its missing test data first.');
+    if (story.clarifications?.status.stale) throw new ExecuteError('invalid-state', story.clarifications.status.reason ?? 'Review answers changed after this execution story was made; create it again.');
     this.stories.environment();
     return story;
   }
@@ -278,6 +280,8 @@ export class ExecutionStoryRunService {
       // ---- 1: the saved story (hash-checked by the service) and the log file. Nothing is regenerated or changed.
       progress.stage(runStage(1, RUN_STEPS[0]));
       story = this.preflight(storyId, runId, executionId);
+      // The Review answers the story was made with (verified current by preflight): the session receives exactly these.
+      const clarificationBlock = executionClarificationsBlock(story.clarifications?.context).join('\n').trim();
       mkdirSync(path.dirname(file), { recursive: true });
       // Every run starts with a fresh, empty log: the previous run's log is replaced (not kept), only now that the story is verified and the run
       // really starts. The empty file is written beside the log and renamed over it, so a failure leaves the earlier log whole.
@@ -290,6 +294,7 @@ export class ExecutionStoryRunService {
       log(START_LINE);
       log(`Execution story "${story.execution_story.title}": ${story.execution_story.instructions.length} instructions, ${story.test_cases_covered.length} test cases.`);
       log(`Environment: ${story.execution_story.environment}. Browser: Microsoft Edge. Sign-in: automatic.`);
+      if (story.clarifications?.context?.items.length) log(`Review clarifications given to the session: ${story.clarifications.context.items.map((i) => i.gapId).join(', ')}.`);
       log('Data policy: only the supplied test data of this story may be created, changed or deleted; everything else is read-only. Restoration is not implemented: changed or deleted records may not be recoverable.');
       const environment = this.stories.environment();
       const items = story.test_data_required.filter((d) => d.kind === 'identifier' && d.status === 'supplied' && d.value);
@@ -450,6 +455,7 @@ export class ExecutionStoryRunService {
             dataBlock('TEST_DATA', story.test_data_required.filter((d) => d.kind === 'identifier').map((d) => ({ name: d.name, description: d.description, test_case_ids: d.test_case_ids, use: 'record identifier or search value: type it into the application\'s search field; never a URL, never a navigation target', token: d.status === 'supplied' ? suppliedToken(d.name) : null, ...(plainOf.has(d.name) ? { plainIdToken: suppliedToken(plainIdName(d.name)), plainIdLabel: plainOf.get(d.name)!.label } : {}), ...sharedFields(d.name, plainOf.has(d.name), shared) }))),
             dataBlock('PROJECT', promptProjectContext(project, 'execution')),
             dataBlock('APPLICATION_KNOWLEDGE', applicationKnowledge(project)),
+            ...(clarificationBlock ? [clarificationBlock] : []),
           ].join('\n\n'),
           schema: storyRunReportJsonSchema(),
           maxToolCalls: maxCalls,

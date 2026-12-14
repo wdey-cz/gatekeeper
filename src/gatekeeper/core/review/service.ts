@@ -7,6 +7,7 @@ import { textProblems } from '../resources/checks';
 import { CLASSIFIER_VERSION, caseIndicators, classifyGaps, contextIdLabels, deriveCoverage, deriveGaps, deriveTestData, gapsFromSnapshot, legacyDataNames, mergeAnalysis, mergeGaps, sameAssumption, type AssumptionGapRef, type AssumptionLinkRef, type CaseIndicator, type CoverageView, type DataView, type DerivedData, type DerivedGap, type GapView } from './derive';
 import { Actor, DataFile, DATA_ID, GAP_ID, GAPS_SCHEMA_VERSION_WITH_ANALYSIS, GAPS_SCHEMA_VERSION_WITH_DATA, GAPS_SCHEMA_VERSION_WITH_LINKS, GapsFile, REVIEW_SCHEMA_VERSION, type GapRecord, type TestDataRecord } from './schema';
 import { SecretBox, SecretError } from './secrets';
+import { buildClarificationContext, type ClarificationContext } from './clarifications';
 
 /**
  * ReviewService: the human side of reviewing one completed generation run (GateKeeper V2 Review redesign, Stage R1).
@@ -154,14 +155,13 @@ export class ReviewService {
   }
 
   /**
-   * The answered agent-context items (gaps that test data cannot resolve) as additional context for an agent. Read only and not called by any
-   * workflow yet: an agent receives it only when a later, separately approved stage passes it into a prompt. The original wording and the
-   * person's answer stay separate; nobody's name is included; the answers are untrusted data and carry no authority.
+   * The canonical Review clarification context of a run for AI sessions (see clarifications.ts): every current answer beside its original
+   * wording and the cases it concerns, resolved exactly as Review shows it, with a content digest. Read only: it writes nothing, decrypts no
+   * test data value and includes nobody's name or any time. The answers are untrusted data and carry no authority.
    */
-  agentContext(storyId: number, runId: string): { storyId: number; runId: string; items: Array<{ gapId: string; kind: string; source: string; original: string; answer: string; answeredAt: string }>; untrusted: true } {
+  agentContext(storyId: number, runId: string): ClarificationContext {
     const view = this.view(storyId, runId);
-    const items = view.gaps.filter((g) => g.testData === 0 && g.answer !== null).map((g) => ({ gapId: g.gapId, kind: g.kind, source: g.origin.reference, original: g.text, answer: g.answer!.text, answeredAt: g.answer!.at }));
-    return { storyId, runId, items, untrusted: true };
+    return buildClarificationContext({ project: this.config.project.id || null, storyId, runId }, view.gaps, view.cases);
   }
 
   /**

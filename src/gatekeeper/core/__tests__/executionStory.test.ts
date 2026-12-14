@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { EXECUTION_ID, ExecutionStoryService, PLAN_FILE, checkDataValue, forgetStoryDrafts, validateStory, type StoryOutput } from '../execute/executionStory';
+import { CLARIFICATIONS_FILE, EXECUTION_ID, ExecutionStoryService, PLAN_FILE, checkDataValue, forgetStoryDrafts, validateStory, type StoryOutput } from '../execute/executionStory';
+import { ExecutionStoryRunService } from '../execute/executionStoryRun';
 import { ExecuteError, ExecuteStore } from '../execute/store';
 import { loadRun } from '../publish/runs';
 import { WorkspaceService } from '../publish/workspace';
@@ -48,7 +49,7 @@ async function setup(o: { approve?: string[]; run?: (r: ClaudeRunRequest) => Pro
   const progress = (signal?: AbortSignal) => ({ ...(signal ? { signal } : {}), stage: (s: string) => stages.push(s), log: () => undefined });
   const runDir = path.join(config.artifactRoot, String(STORY), RUN_A);
   const reqs = (id: string): string[] => workspaces.read(STORY, RUN_A)!.cases.find((c) => c.localCaseId === id)!.case.requirementIds;
-  return { config, service, workspaces, requests, stages, progress, runDir, reqs, dir: path.join(runDir, 'execute') };
+  return { config, service, workspaces, review, requests, stages, progress, runDir, reqs, dir: path.join(runDir, 'execute') };
 }
 
 const instr = (order: number, ids: string[], reqs: string[], extra: Record<string, unknown> = {}) => ({ order, instruction: `Do step ${order} in the browser`, expected_result: `Result ${order} is shown`, test_case_ids: ids, requirement_ids: reqs, data_refs: [], ...extra });
@@ -174,6 +175,53 @@ describe('Create Execution Story: generation and the single artifact', () => {
     const ok = await setup();
     assert.equal(ok.service.preflight(STORY, RUN_A).approved, 2);
     assert.deepEqual(ok.service.overview(STORY, RUN_A), { approvedCases: 2, stories: [] });
+  });
+});
+
+describe('Create Execution Story: Review clarifications', () => {
+  /** A gap of the run that applies to the approved cases (general, or naming TC-001). */
+  const applicable = (t: Awaited<ReturnType<typeof setup>>) => t.review.view(STORY, RUN_A).gaps.find((g) => g.affectedCaseIds.length === 0 || g.affectedCaseIds.includes('TC-001'))!;
+  const answer = async (t: Awaited<ReturnType<typeof setup>>, gapId: string, text: string) => {
+    await t.review.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: t.review.view(STORY, RUN_A).gapsRevision, gapId, answer: text });
+  };
+
+  it('makes the story with the answers that apply, records them beside it, and is stale (and refused) once they change', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t)) });
+    const gapId = applicable(t).gapId;
+    await answer(t, gapId, 'Confirmed by the owner.');
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.equal(r.state, 'complete', JSON.stringify(r));
+    assert.match(t.requests[0].prompt, /REVIEW_CLARIFICATIONS/);
+    assert.ok(t.requests[0].prompt.includes('Confirmed by the owner.'));
+    assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)).sort(), [CLARIFICATIONS_FILE, PLAN_FILE].sort());
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'))).sort(), FIVE, 'the story file keeps its five fields');
+    const runner = new ExecutionStoryRunService(t.config, t.service);
+    let s = t.service.read(STORY, RUN_A, r.executionId!);
+    assert.equal(s.clarifications!.status.stale, false);
+    assert.ok(s.clarifications!.status.gapIds.includes(gapId));
+    assert.equal(runner.preflight(STORY, RUN_A, r.executionId!).executionId, r.executionId);
+
+    await answer(t, gapId, 'Changed by the owner.');
+    s = t.service.read(STORY, RUN_A, r.executionId!);
+    assert.equal(s.clarifications!.status.stale, true);
+    assert.deepEqual(s.clarifications!.status.changedGapIds, [gapId]);
+    assert.equal(s.clarifications!.context!.items.find((i) => i.gapId === gapId)!.answer, 'Confirmed by the owner.', 'the record keeps what the story was made with');
+    assert.throws(() => runner.preflight(STORY, RUN_A, r.executionId!), (e) => e instanceof ExecuteError && e.code === 'invalid-state' && e.message.includes(gapId));
+    await answer(t, gapId, 'Confirmed by the owner.');
+    assert.equal(t.service.read(STORY, RUN_A, r.executionId!).clarifications!.status.stale, false, 'the same answer again is current');
+  });
+
+  it('a story made without answers writes no record and is stale once an answer applies', async () => {
+    let t!: Awaited<ReturnType<typeof setup>>;
+    t = await setup({ run: async () => outcome(story(t)) });
+    const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+    assert.doesNotMatch(t.requests[0].prompt, /REVIEW_CLARIFICATIONS/);
+    assert.equal(t.service.read(STORY, RUN_A, r.executionId!).clarifications!.status.stale, false);
+    await answer(t, applicable(t).gapId, 'Confirmed by the owner.');
+    const s = t.service.read(STORY, RUN_A, r.executionId!).clarifications!.status;
+    assert.equal(s.stale, true);
+    assert.match(s.reason ?? '', /made without them/);
   });
 });
 

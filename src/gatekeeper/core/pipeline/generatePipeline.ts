@@ -29,6 +29,7 @@ import { CURRENT_COVERAGE_RULES, validateTestDesign, type TestDesignValidation }
 import type { ValidationIssue } from '../validation/refs';
 import { sumCalls, sumUsage } from './accounting';
 import { AnswerError, annotateQuestions, answersBlock, bindAnswers } from './questions';
+import { designClarificationsBlock, type ClarificationContext } from '../review/clarifications';
 import { PipelineRunStore, PipelineStoreError, type LogLine } from './runStore';
 import type { RunRecord, RunRequest, StageId } from './stages';
 import { PIPELINE_STAGES } from './stages';
@@ -83,6 +84,11 @@ export interface GenerateRunDeps extends AnalyzeDeps {
   request?: RunRequest;
   /** Literal secrets that must never be written to the run folder. */
   secrets?: () => readonly string[];
+  /**
+   * Reads the Review clarifications of the earlier run named in the request (`clarificationsFrom`). Called once, when fetch runs; the result
+   * is frozen in the fetch output. Absent: the run uses no clarifications.
+   */
+  clarifications?: () => ClarificationContext;
 }
 
 /** The label announced for the deterministic mapping step that follows test generation. */
@@ -168,6 +174,14 @@ async function execFetch(c: Ctx): Promise<StageOk> {
   } catch (error) {
     throw new StageFailure('resources', error instanceof Error ? error.message : String(error), { rethrow: error instanceof ResourceError ? error : undefined });
   }
+  // The chosen run's Review answers are read once, before any session, and frozen with the fetched story.
+  let clarifications: ClarificationContext | undefined;
+  if (c.deps.clarifications) {
+    try { clarifications = c.deps.clarifications(); } catch (error) {
+      throw new StageFailure('clarifications', `The Review clarifications of the chosen run cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (clarifications.source.storyId !== storyId || clarifications.source.runId === runId) throw new StageFailure('clarifications', 'The chosen clarifications are not from an earlier run of this story.');
+  }
   const outcome = await c.run({
     executable: executableOf(c),
     executablePrefixArgs: c.deps.executablePrefixArgs,
@@ -190,8 +204,8 @@ async function execFetch(c: Ctx): Promise<StageOk> {
   if (wrongProject) throw new StageFailure('ado-project-mismatch', wrongProject, { tokens: use.tokens, llmCalls: use.llmCalls, rethrow: new AdoProjectError('mismatch', wrongProject) });
   if (!dossier.completeness.rootFetched) throw new StageFailure('story-not-retrieved', `Story ${storyId} could not be read from Azure DevOps (see the logs). Nothing else was started.`, { tokens: use.tokens, llmCalls: use.llmCalls, logs: [runtimeLog('Fetch', outcome)] });
   await c.store.recordAdoProject(storyId, runId, input.project);
-  const data: FetchData = { dossier, retrievalNotes: fetchNotes(outcome.result?.structuredOutput), resources: { snapshot } };
-  return { data, tokens: use.tokens, llmCalls: use.llmCalls, logs: [runtimeLog('Fetch', outcome), { message: `${dossier.items.length} item(s); ${dossier.toolCalls.length} Azure DevOps tool call(s); complete: ${dossier.completeness.complete ? 'yes' : 'no'}` }] };
+  const data: FetchData = { dossier, retrievalNotes: fetchNotes(outcome.result?.structuredOutput), resources: { snapshot }, ...(clarifications ? { clarifications } : {}) };
+  return { data, tokens: use.tokens, llmCalls: use.llmCalls, logs: [runtimeLog('Fetch', outcome), { message: `${dossier.items.length} item(s); ${dossier.toolCalls.length} Azure DevOps tool call(s); complete: ${dossier.completeness.complete ? 'yes' : 'no'}` }, ...(clarifications ? [{ message: `${clarifications.items.length} Review clarification(s) frozen from run ${clarifications.source.runId}` }] : [])] };
 }
 
 function readFetch(c: Ctx): FetchData {
@@ -209,7 +223,7 @@ async function execPlan(c: Ctx, answers: BoundAnswer[]): Promise<StageOk> {
     executable: executableOf(c),
     executablePrefixArgs: c.deps.executablePrefixArgs,
     cwd: config.repoRoot,
-    prompt: planPrompt(skillSibling(config, 'gatekeeper-plan'), storyId, pack, promptProjectContext(config.project, 'analysis'), evidence, answersBlock(answers)),
+    prompt: planPrompt(skillSibling(config, 'gatekeeper-plan'), storyId, pack, promptProjectContext(config.project, 'analysis'), evidence, [...answersBlock(answers), ...designClarificationsBlock(fetched.clarifications)]),
     appendSystemPrompt: planSystemPrompt(storyId, dossier.rootRevision, config.project.displayName, answers.length > 0) + (evidence.length ? `\n${RESOURCE_SYSTEM_LINE}` : ''),
     jsonSchema: analysisJsonSchema(),
     model: config.model,
@@ -297,7 +311,7 @@ async function execGeneration(c: Ctx): Promise<StageOk> {
   const snapshot: ResourceSnapshot | null = fetched.resources.snapshot ? { ...fetched.resources.snapshot, ...(lib.retrieval ? { retrieval: lib.retrieval } : {}) } : null;
   const designEvidence = resourcePromptBlock(evidenceEntries(snapshot, 'generation'));
   const evidenceLine = designEvidence.length ? `\n${RESOURCE_SYSTEM_LINE}` : '';
-  const clarifications = answersBlock(plan.answers);
+  const clarifications = [...answersBlock(plan.answers), ...designClarificationsBlock(fetched.clarifications)];
   const executable = executableOf(c);
   const outcomes: ClaudeRunOutcome[] = [];
   const logs: LogLine[] = [];

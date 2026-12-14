@@ -846,6 +846,51 @@ describe('QA workspace server: Claude jobs, progress and cancellation', () => {
     assert.equal(reviewer.requests[0].toolProfile ?? 'none', 'none', 'the reviewer is tool-less');
   });
 
+  /** Answers the first gap of a run's Review through the route and returns its ID. */
+  const answerFirstGap = async (s: S, runId: string, text: string): Promise<string> => {
+    const view = await s.ok('GET', `/api/stories/${STORY}/runs/${runId}/review`);
+    const gapId = view.gaps[0].gapId as string;
+    await s.ok('POST', `/api/stories/${STORY}/runs/${runId}/review/gaps/${gapId}/answer`, { expectedRevision: view.gapsRevision, answer: text });
+    return gapId;
+  };
+
+  it('gives the additional review the run\'s current Review answers and records which ones', async () => {
+    const reviewer = scripted(outcome(validReview([majorFinding])));
+    const s = await start({ run: reviewer.run });
+    await workspace(s, RUN_A, { review: validReview() });
+    const gapId = await answerFirstGap(s, RUN_A, 'Confirmed with the story owner.');
+    const v = await s.ok('GET', `${runBase}/workspace`);
+    const done = await s.waitJob((await s.ok('POST', `${runBase}/workspace/review`, { expectedRevision: v.workspace.revision })).jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    const prompt = String(reviewer.requests[0].prompt);
+    assert.match(prompt, /REVIEW_CLARIFICATIONS/);
+    assert.ok(prompt.includes('Confirmed with the story owner.'));
+    assert.match(prompt, /are the cases of this run/);
+    const record = JSON.parse(readFileSync(path.join(s.config.artifactRoot, String(STORY), 'workspaces', RUN_A, 'reviews', 'AR1.json'), 'utf8'));
+    assert.deepEqual(record.reviewClarifications.gapIds, [gapId]);
+  });
+
+  it('generates with the Review answers of an explicitly chosen earlier run, and refuses a run that cannot supply them', async () => {
+    const s = await start({ run: scripted(outcome(validAnalysis(), { ado: true }), outcome(validDesign()), outcome(validReview())).run });
+    await workspace(s, RUN_A);
+    const gapId = await answerFirstGap(s, RUN_A, 'Confirmed with the story owner.');
+    const summary = await s.ok('GET', `${runBase}/review/clarifications`);
+    assert.deepEqual({ ...summary, digest: undefined }, { storyId: STORY, runId: RUN_A, items: 1, gapIds: [gapId], digest: undefined });
+    assert.match(summary.digest, /^[0-9a-f]{64}$/);
+    for (const bad of [{ clarificationsFrom: '20990101T000000Z-ffffff', status: [404, 409] }, { clarificationsFrom: 'not-a-run', status: [400] }]) {
+      const r = await s.raw('POST', '/api/jobs/generate', { input: String(STORY), clarificationsFrom: bad.clarificationsFrom });
+      assert.ok(bad.status.includes(r.status), `${bad.clarificationsFrom}: ${r.status} ${r.text}`);
+    }
+    assert.equal((await s.raw('POST', '/api/jobs/analyze', { input: String(STORY), clarificationsFrom: RUN_A })).status, 400, 'only generation takes answers');
+    const before = s.claude.requests.length;
+    const done = await s.waitJob((await s.ok('POST', '/api/jobs/generate', { input: String(STORY), clarificationsFrom: RUN_A })).jobId);
+    assert.ok(done.runId && done.runId !== RUN_A && done.state !== 'failed', JSON.stringify(done));
+    const sessions = s.claude.requests.slice(before);
+    for (const req of sessions.filter((r) => r.session?.stage !== 'RequirementDiscovery')) assert.ok(String(req.prompt).includes('Confirmed with the story owner.'), String(req.session?.stage));
+    assert.equal((await s.ok('GET', `/api/stories/${STORY}/runs/${done.runId}/pipeline`)).clarificationsFrom, RUN_A);
+    assert.equal(JSON.parse(readFileSync(path.join(s.config.artifactRoot, String(STORY), done.runId, 'run.json'), 'utf8')).request.clarificationsFrom, RUN_A);
+  });
+
   it('streams progress over server-sent events, refuses duplicates, queues one at a time and cancels', async () => {
     const sl = slow(['mcp__ado__wit_work_item']);
     const s = await start({ run: sl.run });

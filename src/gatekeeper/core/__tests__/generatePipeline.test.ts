@@ -11,6 +11,7 @@ import { loadConfig } from '../config';
 import { PipelineStoreError } from '../pipeline/runStore';
 import { AnswerError } from '../pipeline/questions';
 import { retryGenerateRun, startGenerateRun, TRACEABILITY_STAGE_LABEL, type GenerateResult } from '../pipeline/generatePipeline';
+import { clarificationContextOf } from '../review/clarifications';
 import { listRuns, loadRun, RunLoadError } from '../publish/runs';
 import type { ClaudeRunOutcome, ClaudeRunRequest } from '../runtime/claude';
 import { majorFinding, validDesign, validReview } from './fixtures/design';
@@ -138,6 +139,56 @@ describe('Generate pipeline: a run and its stages', () => {
     assert.equal(record.llmCalls.attemptsCounted, 3, 'the fetch and the two deterministic stages know their calls; the three unreported sessions are not counted');
     // A deterministic stage knows it made no model call (zero); a session that reported nothing is null.
     assert.equal(attemptsOf(runDirOf(cfg, r), 'traceability')[0].llmCalls, 0);
+  });
+});
+
+describe('Generate pipeline: Review clarifications of an earlier run', () => {
+  const SOURCE = '20260101T000000Z-aaaaaa';
+  const ANSWER = 'The widget is reachable from the main navigation only.';
+  const ctx = (storyId = STORY, runId = SOURCE) => clarificationContextOf({ project: null, storyId, runId }, [
+    { gapId: 'GAP-A-01', kind: 'assumption', raisedBy: 'analysis.assumptions[0]', original: 'The widget is reachable.', answer: ANSWER, testData: false, requirementIds: [], cases: [{ localCaseId: 'TC-001', dependency: 'The widget is reachable.', via: 'words' }], scope: 'cases' },
+  ]);
+  const promptOf = (req: ClaudeRunRequest) => String(req.prompt);
+
+  it('freezes the chosen run\'s answers in the fetch output and gives them to the plan, design and review sessions; a retry uses the frozen copy', async () => {
+    const cfg = config();
+    let reads = 0;
+    const f = fake({ fetch: [fetchOk()], plan: [planOk()], design: [outcome(null, { ok: false })] });
+    const r = await startGenerateRun(input, cfg, 'generate', deps(f.run, { clarifications: () => { reads += 1; return ctx(); } }));
+    assert.equal(r.stoppedAt, 'test_generation');
+    assert.equal(reads, 1, 'read once, when fetch runs');
+    const frozen = stageData(runDirOf(cfg, r), 'fetch').clarifications;
+    assert.equal(frozen.digest, ctx().digest);
+    assert.equal(frozen.source.runId, SOURCE);
+    assert.ok(!promptOf(f.calls[0]).includes(ANSWER), 'the fetch session does not use them');
+    for (const req of f.calls.slice(1)) assert.match(promptOf(req), /REVIEW_CLARIFICATIONS/, String(req.session?.stage));
+    assert.ok(promptOf(f.calls[1]).includes(ANSWER) && promptOf(f.calls[1]).includes('The widget is reachable.'), 'the plan session sees the original and the answer');
+
+    const again = fake({ design: [designOk()], review: [reviewOk()] });
+    const done = await retryGenerateRun(STORY, r.runId!, cfg, 'generate', deps(again.run, { clarifications: () => { throw new Error('must not be read again'); } }));
+    assert.equal(done.status, 'complete', done.statusReasons.join('; '));
+    assert.deepEqual(again.calls.map((c) => c.session?.stage), ['TestGeneration', 'TestReview']);
+    for (const req of again.calls) assert.ok(promptOf(req).includes(ANSWER), `${req.session?.stage} receives the frozen answer`);
+  });
+
+  it('without a chosen run the prompts and the fetch output are unchanged', async () => {
+    const cfg = config();
+    const f = fake({ fetch: [fetchOk()], plan: [planOk()], design: [designOk()], review: [reviewOk()] });
+    const r = await startGenerateRun(input, cfg, 'generate', deps(f.run));
+    assert.equal(r.status, 'complete');
+    assert.equal('clarifications' in stageData(runDirOf(cfg, r), 'fetch'), false);
+    for (const req of f.calls) assert.doesNotMatch(promptOf(req), /REVIEW_CLARIFICATIONS/);
+  });
+
+  it('stops at fetch, before any session, when the answers cannot be read or belong to another story', async () => {
+    for (const load of [() => { throw new Error('run not found'); }, () => ctx(2002)]) {
+      const cfg = config();
+      const f = fake({});
+      const r = await startGenerateRun(input, cfg, 'generate', deps(f.run, { clarifications: load }));
+      assert.equal(r.stoppedAt, 'fetch');
+      assert.equal(attemptsOf(runDirOf(cfg, r), 'fetch')[0].error.code, 'clarifications');
+      assert.equal(f.calls.length, 0, 'no session ran');
+    }
   });
 });
 

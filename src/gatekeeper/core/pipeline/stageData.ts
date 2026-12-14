@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { CURRENT_COVERAGE_RULES } from '../validation/testDesign';
 import { ResourceSnapshot } from '../resources/schema';
+import { ClarificationContext } from '../review/clarifications';
 import { Analysis, SourceRef } from '../schemas/analysis';
 import { Dossier, type WorkItemSnapshot } from '../schemas/dossier';
 import { Review } from '../schemas/review';
@@ -29,6 +30,11 @@ export const FetchData = z.object({
   retrievalNotes: z.array(z.string().max(2000)).max(200),
   /** The supplementary resources frozen for this run (null: none applied). Every later stage uses exactly this copy. */
   resources: z.object({ snapshot: ResourceSnapshot.nullable() }).strict(),
+  /**
+   * The Review clarifications of the earlier run a person chose for this run (absent: none chosen). Frozen here, before any session uses
+   * them, so the plan, design, repair and review sessions and every retry receive exactly this copy.
+   */
+  clarifications: ClarificationContext.optional(),
 }).strict();
 export type FetchData = z.infer<typeof FetchData>;
 

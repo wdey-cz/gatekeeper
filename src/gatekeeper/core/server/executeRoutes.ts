@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { GatekeeperConfig } from '../config';
 import { environmentChoices } from '../../projects/context';
 import type { PlaywrightPlanService } from '../execute/service';
+import { planClarifications } from '../execute/service';
 import type { PlaywrightGenerateService } from '../execute/generate';
 import type { PlaywrightRunService } from '../execute/run';
 import { EXECUTION_ID, type ExecutionStoryService } from '../execute/executionStory';
@@ -224,6 +225,8 @@ export function registerExecuteRoutes(d: ExecuteRouteDeps): void {
     });
     res.json({
       storyId, runId, state, generations, runs, cases: inputs.cases, testData: inputs.testData,
+      // Whether the Review answers that apply to the plan's cases still match the ones it was made with (no answer text).
+      clarifications: state && state.cases.length ? (({ context: _context, ...status }) => status)(planClarifications(d.review, state)) : null,
       environments: environmentChoices(d.config.project).filter((e) => e.selectable).map((e) => ({ key: e.key, label: e.label })),
       attempts: attempts.reverse(), revisions,
       plan: latest !== null && text !== null ? { revision: latest, markdown: text, sha256: sha256(text) } : null,

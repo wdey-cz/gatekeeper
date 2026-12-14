@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { get, type Job, type LibraryView, type PipelineRunRow, type PipelineView, type StageName } from '../api';
+import { get, type ClarificationSummary, type Job, type LibraryView, type PipelineRunRow, type PipelineView, type StageName } from '../api';
 import { Notice } from '../components';
 import { TestResources } from '../TestResources';
 import { storyIdOf, urlProjectOf, useApp } from '../state';
@@ -133,9 +133,19 @@ export function Generate() {
   const [stoppedRuns, setStoppedRuns] = useState<PipelineRunRow[]>([]);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  // An explicit earlier run whose Review answers the new run uses; empty: none (the default, never chosen for the person).
+  const [answersFrom, setAnswersFrom] = useState('');
+  const [answersInfo, setAnswersInfo] = useState<ClarificationSummary | null>(null);
 
   useEffect(() => { get<LibraryView>('/api/library').then(setLib).catch(() => setLib(null)); }, [a.tick]);
-  useEffect(() => { setSelected([]); }, [resolved?.storyId]);
+  useEffect(() => { setSelected([]); setAnswersFrom(''); }, [resolved?.storyId]);
+  useEffect(() => {
+    setAnswersInfo(null);
+    if (!answersFrom || resolved?.storyId == null) return;
+    let dead = false;
+    get<ClarificationSummary>(`/api/stories/${resolved.storyId}/runs/${encodeURIComponent(answersFrom)}/review/clarifications`).then((s) => { if (!dead) setAnswersInfo(s); }).catch(() => { if (!dead) setAnswersInfo({ items: -1, gapIds: [] }); });
+    return () => { dead = true; };
+  }, [answersFrom, resolved?.storyId]);
 
   const jobRunId = a.job && a.job.kind === 'generate' ? a.job.runId : null;
   const jobBusy = a.job?.state === 'queued' || a.job?.state === 'running';
@@ -181,8 +191,10 @@ export function Generate() {
     const r = checked ?? await a.resolveStory();
     if (!r) return;
     const resources = { ...(useLib && libCount ? { library: true } : {}), ...(selected.length ? { runOnly: selected } : {}) };
-    await a.startJob('generate', { input: r.input, ...(Object.keys(resources).length ? { resources } : {}) });
+    const from = answersFrom && r.storyId === resolved?.storyId ? answersFrom : '';
+    await a.startJob('generate', { input: r.input, ...(Object.keys(resources).length ? { resources } : {}), ...(from ? { clarificationsFrom: from } : {}) });
   };
+  const answerRuns = checked ? a.runs.filter((r) => r.hasDesign) : [];
 
   return (
     <div className="page">
@@ -229,6 +241,24 @@ export function Generate() {
               <label className="check lib-check"><input type="checkbox" checked={useLib && !!libCount} onChange={(e) => setUseLib(e.target.checked)} disabled={!libCount || running} />
                 Also use approved project references <span className="muted small">{libCount ? `(${libCount})` : '(none approved yet)'}</span> <button type="button" className="link" onClick={() => a.go('resources')}>Manage</button></label>
             </div>
+
+            {answerRuns.length > 0 && (
+              <div className="field" data-testid="answers-from">
+                <label className="field-label" htmlFor="answers-from">Review answers <span className="optional">Optional</span></label>
+                <select id="answers-from" value={answersFrom} disabled={running} onChange={(e) => setAnswersFrom(e.target.value)}>
+                  <option value="">Don't use earlier answers</option>
+                  {answerRuns.map((r) => <option key={r.runId} value={r.runId}>Run {r.runId} · {r.testCases} case{r.testCases === 1 ? '' : 's'}</option>)}
+                </select>
+                {answersFrom && (
+                  <p className="hint" data-testid="answers-from-hint">
+                    {answersInfo === null ? 'Checking…'
+                      : answersInfo.items < 0 ? 'The answers of this run cannot be read.'
+                        : answersInfo.items === 0 ? 'This run has no answered clarifications yet.'
+                          : `${answersInfo.items} answered clarification${answersInfo.items === 1 ? '' : 's'} (${answersInfo.gapIds.join(', ')}) will guide analysis, test design and review. They are frozen when the run starts.`}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
           <div className="form-foot">
             <span className="muted small">{running ? 'Inputs are locked while the pipeline runs.' : ''}</span>
@@ -265,6 +295,7 @@ export function Generate() {
             <>
               <h2 className="small-h">This run did not finish</h2>
               <p className="muted">Everything that finished is kept. Retrying continues from {stopped.failure ? STAGE_PLAIN[stopped.failure.stage] : 'where it stopped'}{stopped.stages.find((x) => x.stage === 'fetch')?.status === 'completed' ? ' and does not read the story again' : ''}. These test cases are not available in Review until the run completes.</p>
+              {stopped.clarificationsFrom && <p className="muted small">Uses the Review answers of run {stopped.clarificationsFrom}.</p>}
               <div><button className="primary" disabled={jobBusy || !stopped.canRetry} onClick={() => void a.retryRun(stopped.runId)}>Retry</button></div>
             </>
           )}

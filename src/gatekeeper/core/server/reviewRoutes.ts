@@ -49,6 +49,12 @@ export function registerReviewRoutes(d: ReviewRouteDeps): void {
   api.get('/review/stories', (_req, res) => { res.json({ stories: listReviewStories(config.artifactRoot, d.listingService, (s, r) => new WorkspaceService(config).read(s, r)) }); });
   api.get(base, async (req, res) => { const { storyId, runId } = target(req); res.json(await service.open(storyId, runId)); });
   api.get(`${base}/audit`, (req, res) => { const { storyId, runId } = target(req); res.json(service.audit(storyId, runId)); });
+  // What a new generation run would receive from this run's Review answers: the count and the gaps (the answers themselves are in the view).
+  api.get(`${base}/clarifications`, (req, res) => {
+    const { storyId, runId } = target(req);
+    const ctx = service.agentContext(storyId, runId);
+    res.json({ storyId, runId, items: ctx.items.length, gapIds: ctx.items.map((i) => i.gapId), digest: ctx.digest });
+  });
 
   api.post(`${base}/gaps/:gapId/answer`, async (req, res) => {
     const { storyId, runId } = target(req);

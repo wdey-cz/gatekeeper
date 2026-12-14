@@ -687,6 +687,30 @@ describe('Execute workflow E4: generating Playwright specifications from the app
   }
   const gens = (dir: string) => (existsSync(path.join(dir, 'generated')) ? readdirSync(path.join(dir, 'generated')) : []);
 
+  it('binds the Review answers that apply to the planned cases: planner and generator receive them, and a change refuses approval and generation', async () => {
+    const sc = scripted(outcome(planOf(['TC-001', 'TC-002'])));
+    const s = await e2Setup({ run: sc.run });
+    const gapId = s.review.view(STORY, RUN_A).gaps.find((g) => g.affectedCaseIds.length === 0 || g.affectedCaseIds.includes('TC-001'))!.gapId;
+    const answer = (text: string) => s.review.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: s.review.view(STORY, RUN_A).gapsRevision, gapId, answer: text });
+    await answer('Confirmed by the owner.');
+    assert.equal((await run(s)).status, 'succeeded');
+    assert.ok(sc.requests[0].prompt.includes('Confirmed by the owner.'), 'the planner receives the answer');
+    const st = s.store.readState(STORY, RUN_A)!;
+    assert.deepEqual(st.clarifications!.items.map((i) => i.gapId), [gapId], 'the plan binds the digest, never the text');
+    assert.ok(!JSON.stringify(st).includes('Confirmed by the owner.'));
+    const approve = () => s.service.approve({ storyId: STORY, runId: RUN_A, expectedRevision: s.store.readState(STORY, RUN_A)!.revision, planRevision: 1, typedName: 'Pat', actor: 'alice' });
+    await answer('Changed by the owner.');
+    await assert.rejects(approve(), (e) => e instanceof ExecuteError && e.code === 'invalid-state' && e.message.includes(gapId));
+    await answer('Confirmed by the owner.');
+    const approved = await approve();
+    const genRequests: ClaudeRunRequest[] = [];
+    const generator = new PlaywrightGenerateService(s.config, s.review, s.workspaces, { now: () => new Date('2026-12-13T12:00:00.000Z'), executable: 'unused', run: async (req) => { genRequests.push(req); return outcome(goodOutput(approved.planSha256)); } });
+    assert.equal((await generator.generate({ storyId: STORY, runId: RUN_A, actor: 'alice', progress: s.progress() })).status, 'succeeded');
+    assert.ok(genRequests[0].prompt.includes('Confirmed by the owner.'), 'the generator receives the same answer');
+    await answer('Changed by the owner.');
+    assert.throws(() => generator.preflight(STORY, RUN_A), (e) => e instanceof ExecuteError && /Review answers changed/.test(e.message), 'generation and every run (which checks the same) are refused');
+  });
+
   it('stores a verified generation with its files and the validated one-to-many mapping, and runs nothing', async () => {
     const t = await approvedRun({ next: (_r, sha) => outcome(goodOutput(sha)) });
     const browserCallsBefore = t.s.browser.calls.length;

@@ -138,6 +138,7 @@ export interface ExecutionStoryView {
   execution_story: { environment: string; title: string; summary: string; instructions: Array<{ order: number; instruction: string; expected_result: string; test_case_ids: string[]; requirement_ids: string[]; data_refs: string[] }> };
   test_cases_covered: Array<{ test_case_id: string; title: string; requirement_ids: string[]; instruction_orders: number[] }>;
   test_data_required: StoryDataItem[];
+  clarifications?: { context: { items: Array<{ gapId: string }> } | null; status: StoryClarificationStatus };
 }
 
 /** Execute: the lines of `execution.log` (latest run of the story) from a line number; `next` is where the next poll continues. */
@@ -272,7 +273,13 @@ export interface OpenQuestion { questionId: string; question: string; why: strin
 export interface PipelineView {
   runId: string; storyId: number; status: 'pending' | 'running' | 'completed' | 'failed' | 'needs_input'; currentStage: StageName | null;
   stages: StageView[]; failure: { stage: StageName; code: string; message: string } | null; questions: OpenQuestion[]; canRetry: boolean;
+  /** The earlier run whose Review answers this run uses (null: none). */
+  clarificationsFrom?: string | null;
 }
+/** What a run's Review answers would give a new generation run: the count and the gaps (-1: they cannot be read). */
+export interface ClarificationSummary { items: number; gapIds: string[] }
+/** Whether the Review answers an execution story was made with still match Review (computed by the backend). */
+export interface StoryClarificationStatus { items: number; gapIds: string[]; stale: boolean; changedGapIds: string[]; reason: string | null }
 export interface PipelineRunRow { runId: string; runStatus?: string | null; status?: string | null }
 export interface AnswerInput { questionId: string; answer: string }
 

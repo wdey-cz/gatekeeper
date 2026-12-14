@@ -239,6 +239,7 @@ export class ExecutionPlaywrightPlanService {
   async prepare(ids: StoryIds): Promise<void> {
     const story = this.stories.read(ids.storyId, ids.runId, ids.executionId); // verifies the run and the saved story
     if (story.status !== 'complete') throw new ExecuteError('invalid-state', 'The execution story is not saved yet. Enter the missing test data first.');
+    if (story.clarifications?.status.stale) throw new ExecuteError('invalid-state', story.clarifications.status.reason ?? 'Review answers changed after the execution story was made; create it again.');
     if (this.stories.approvedCases(ids.storyId, ids.runId).length === 0) throw new ExecuteError('invalid-state', 'There are no approved test cases in this run.');
     const active = this.activeJob(ids);
     if (active) throw new ExecuteError('invalid-state', activeJobMessage(active));
@@ -318,6 +319,7 @@ export class ExecutionPlaywrightPlanService {
       say('Reading execution story');
       const story = this.stories.read(ids.storyId, ids.runId, ids.executionId);
       if (story.status !== 'complete') throw new StepFailure('story', 'The execution story is not saved yet.');
+      if (story.clarifications?.status.stale) throw new StepFailure('stale', story.clarifications.status.reason ?? 'Review answers changed after the execution story was made; create it again.');
       values = story.test_data_required.filter((d) => d.status === 'supplied' && d.value).map((d) => ({ name: d.name, value: d.value as string }));
       const environment = story.execution_story.environment;
       if (environment !== this.stories.environment()) throw new StepFailure('environment', 'The execution story names an environment that cannot be planned against.');
@@ -378,7 +380,7 @@ export class ExecutionPlaywrightPlanService {
         },
         blocks: (applications) => deepRedact({
           context: { storyId: ids.storyId, generationRunId: ids.runId, executionId: ids.executionId, environment, browser: project.browserChannel, exploration: 'interactive', applications },
-          approvedCases, testData, project: promptProjectContext(project, 'planning'), applicationKnowledge: applicationKnowledge(project), executionStory,
+          approvedCases, testData, project: promptProjectContext(project, 'planning'), applicationKnowledge: applicationKnowledge(project), executionStory, clarifications: story.clarifications?.context ?? null,
         }, values),
       });
 

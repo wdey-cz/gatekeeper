@@ -37,6 +37,11 @@ export const ExecuteState = z.object({
   cases: z.array(BoundCase).max(500),
   /** SHA-256 over the test data names, descriptions and supplied status given to the planner (never values). */
   dataDigestSha256: Sha256.nullable(),
+  /**
+   * The Review clarifications the plan was made with (digest and one hash per answered gap; never the text). Absent in records written before
+   * they were used: such a plan is stale once an answered clarification applies to its cases.
+   */
+  clarifications: z.object({ digest: Sha256, items: z.array(z.object({ gapId: z.string().regex(/^GAP-[QUCADFW]-\d{2,3}$/), sha256: Sha256 }).strict()).max(500) }).strict().nullable().optional(),
   latestGeneration: z.string().regex(/^G\d{3}$/).nullable(),
   /** The newest Playwright execution run (runs/X001); absent in records written before Stage E5. */
   latestRun: z.string().regex(/^X\d{3}$/).nullable().optional(),
