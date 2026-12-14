@@ -15,12 +15,14 @@ export const REVIEW_SCHEMA_VERSION = '1.0';
 export const GAPS_SCHEMA_VERSION_WITH_DATA = '1.1';
 /** Schema 1.2 adds the one-time snapshot of every derived gap, its test-data classification and the consolidated data requirements. */
 export const GAPS_SCHEMA_VERSION_WITH_ANALYSIS = '1.2';
+/** Schema 1.3 adds the links a person made from a case's assumption dependency to an assumption gap. */
+export const GAPS_SCHEMA_VERSION_WITH_LINKS = '1.3';
 
 export const Actor = z.string().regex(/^[\w .@'-]{1,100}$/, 'actor must be 1-100 letters, digits, spaces or . @ \' -');
 const Iso = z.string().min(10).max(40);
 const ProjectId = z.string().regex(/^[a-z][a-z0-9-]{1,30}[a-z0-9]$/);
 
-export const GAP_ID = /^GAP-[QUCAFW]-\d{2,3}$/;
+export const GAP_ID = /^GAP-[QUCADFW]-\d{2,3}$/;
 export const DATA_ID = /^TD-\d{3}$/;
 
 export const GapStatus = z.enum(['open', 'answered', 'resolved', 'reopened']);
@@ -119,8 +121,19 @@ export const DataRequirement = z.object({
 }).strict();
 export type DataRequirement = z.infer<typeof DataRequirement>;
 
+/** A person's link of one case's assumption dependency to an assumption gap (schema 1.3). */
+export const AssumptionLink = z.object({
+  localCaseId: CaseId,
+  /** The dependency as the case states it (matched with the same-words rule). */
+  dependency: z.string().min(1).max(5000),
+  gapId: z.string().regex(GAP_ID),
+  by: Actor,
+  at: Iso,
+}).strict();
+export type AssumptionLink = z.infer<typeof AssumptionLink>;
+
 export const GapsFile = z.object({
-  schemaVersion: z.enum([REVIEW_SCHEMA_VERSION, GAPS_SCHEMA_VERSION_WITH_DATA, GAPS_SCHEMA_VERSION_WITH_ANALYSIS]),
+  schemaVersion: z.enum([REVIEW_SCHEMA_VERSION, GAPS_SCHEMA_VERSION_WITH_DATA, GAPS_SCHEMA_VERSION_WITH_ANALYSIS, GAPS_SCHEMA_VERSION_WITH_LINKS]),
   project: ProjectId.optional(),
   storyId: z.number().int().positive(),
   runId: z.string(),
@@ -134,6 +147,11 @@ export const GapsFile = z.object({
   classification: z.object({ version: z.number().int().positive(), derivedAt: Iso }).strict().optional(),
   derivedGaps: z.array(GapSnapshot).max(1000).optional(),
   dataRequirements: z.array(DataRequirement).max(500).optional(),
+  /**
+   * Schema 1.3: a person's links from one case's assumption dependency (its wording, as the case states it) to an assumption gap. A link
+   * takes precedence over matching by words; removing it restores the matching. Linking and unlinking are in the audit log.
+   */
+  assumptionLinks: z.array(AssumptionLink).max(1000).optional(),
 }).strict();
 export type GapsFile = z.infer<typeof GapsFile>;
 

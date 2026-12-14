@@ -295,3 +295,8 @@ a:hover { color: var(--gk-navy); }
 .assumption .over { color: var(--bad); font-weight: 600; }
 .assumption-warnings { margin: .3rem 0 0; padding-left: 1.1rem; }
 .assumption-warnings li { margin-bottom: .25rem; overflow-wrap: anywhere; }
+
+.assumption-links { margin: 0; padding-left: 1.1rem; }
+.assumption-links li { margin-bottom: .2rem; overflow-wrap: anywhere; }
+.dependency-link .row { margin-top: .3rem; }
+.dependency-link select { max-width: 100%; }

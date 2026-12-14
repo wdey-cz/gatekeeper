@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { CaseIndicatorView, CoverageData, CoverageRowView, GapView, ReviewView } from '../api';
 import { Badge, Notice } from '../components';
-import { AssumptionAnswer } from './AssumptionAnswer';
+import { AssumptionAnswer, isCaseAssumption } from './AssumptionAnswer';
 
 /**
  * Requirement coverage (Review redesign, Stages R5 and R7). Rows come from the stored requirement-to-case map and nothing is
@@ -9,9 +9,11 @@ import { AssumptionAnswer } from './AssumptionAnswer';
  * Three states with different meanings and different follow-up: Covered (a reliable mapping exists), Not confirmed (a mapping exists but
  * needs confirming) and Uncovered (nothing is mapped). Not confirmed is never drawn or labelled as Uncovered.
  *
- * Assumptions (GAP-A gaps) can be answered here. An assumption is shown under every requirement whose linked test cases depend on it (the
- * cases the gap names, or whose current content the backend matched to it): an inferred association through those cases, never a claim that
- * the requirement raised the assumption. Assumptions that reach no row are listed below the table. Answers never change the coverage status.
+ * Assumptions (analysis assumptions GAP-A and case assumptions GAP-D, which the cases raised) can be answered here. An assumption is shown
+ * under every requirement whose linked test cases depend on it, as the backend resolved each case's dependencies (a person's link, else the
+ * same words): an inferred association through those cases, never a claim that the requirement raised the assumption. Analysis assumptions
+ * that reach no row are listed below the table; a case assumption no case resolves to any more (every case was linked elsewhere) is not shown.
+ * Answers and links never change the coverage status.
  */
 
 type Filter = 'all' | 'uncovered' | 'not-confirmed';
@@ -65,21 +67,28 @@ export const assumptionAnchor = (where: string, gapId: string): string => `assum
 
 export function ReviewCoverage({ coverage, assumptions }: { coverage: CoverageData; assumptions?: AssumptionContext }) {
   const [filter, setFilter] = useState<Filter>('all');
-  const gaps = useMemo(() => (assumptions?.gaps ?? []).filter((g) => g.kind === 'assumption'), [assumptions?.gaps]);
-  // The cases of each assumption gap: those the gap names, plus those whose current content the backend matched to it.
+  // The cases of each assumption gap, exactly as the backend resolved every case's dependencies (links first, then the same words).
   const casesOf = useMemo(() => {
-    const m = new Map(gaps.map((g) => [g.gapId, new Set(g.affectedCaseIds)]));
-    for (const c of assumptions?.cases ?? []) for (const a of c.assumptions) if (a.gapId && m.has(a.gapId)) m.get(a.gapId)!.add(c.localCaseId);
+    const m = new Map<string, Set<string>>();
+    for (const c of assumptions?.cases ?? []) for (const a of c.assumptions) if (a.gapId) m.set(a.gapId, (m.get(a.gapId) ?? new Set()).add(c.localCaseId));
     return m;
-  }, [gaps, assumptions?.cases]);
-  const underRow = (r: CoverageRowView): GapView[] => gaps.filter((g) => r.cases.some((c) => casesOf.get(g.gapId)!.has(c.localCaseId)));
+  }, [assumptions?.cases]);
+  // A case assumption that no case resolves to any more has been replaced by links; it is not offered for answering.
+  const gaps = useMemo(() => (assumptions?.gaps ?? []).filter((g) => g.kind === 'assumption' && (!isCaseAssumption(g) || casesOf.has(g.gapId))), [assumptions?.gaps, casesOf]);
+  // Links people made, per gap, so they can be removed where the assumption is shown.
+  const linksOf = useMemo(() => {
+    const m = new Map<string, Array<{ localCaseId: string; text: string; by: string }>>();
+    for (const c of assumptions?.cases ?? []) for (const a of c.assumptions) if (a.linked) m.set(a.linked.gapId, [...(m.get(a.linked.gapId) ?? []), { localCaseId: c.localCaseId, text: a.text, by: a.linked.by }]);
+    return m;
+  }, [assumptions?.cases]);
+  const underRow = (r: CoverageRowView): GapView[] => gaps.filter((g) => r.cases.some((c) => casesOf.get(g.gapId)?.has(c.localCaseId)));
   const unlinked = coverage.available ? gaps.filter((g) => !coverage.rows.some((r) => underRow(r).includes(g))) : gaps;
   // The first place a focused gap is shown: a row in table order, else the unlinked list.
   const focusRow = assumptions?.focus ? coverage.rows.find((r) => underRow(r).some((g) => g.gapId === assumptions.focus!.gapId)) ?? null : null;
   useEffect(() => { if (assumptions?.focus && focusRow && filter !== 'all' && !(focusRow.inScope && focusRow.status === filter)) setFilter('all'); }, [assumptions?.focus?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
   const control = (g: GapView, where: string, focused: boolean) => assumptions && (
     <AssumptionAnswer key={`${where}-${g.gapId}`} gap={g} base={assumptions.base} revision={assumptions.revision} onView={assumptions.onView} onReload={assumptions.onReload}
-      anchor={assumptionAnchor(where, g.gapId)} focusNonce={focused ? assumptions.focus!.nonce : undefined} />
+      anchor={assumptionAnchor(where, g.gapId)} focusNonce={focused ? assumptions.focus!.nonce : undefined} links={linksOf.get(g.gapId) ?? []} />
   );
   if (!coverage.available) {
     return (
@@ -139,7 +148,7 @@ function UnlinkedAssumptions({ children }: { children: ReactNode }) {
   return (
     <section className="stack" data-testid="unlinked-assumptions" aria-label="Assumptions not linked to a requirement">
       <h3 className="small-h">Assumptions not linked to a requirement</h3>
-      <p className="hint">No test case linked to a requirement above depends on these assumptions, so they appear under no requirement. They can still be answered.</p>
+      <p className="hint">No test case linked to a requirement above depends on these assumptions, so they appear under no requirement. They can still be answered. When a case relies on one of them in other words, link that case's dependency to it from the case (Test cases).</p>
       {children}
     </section>
   );

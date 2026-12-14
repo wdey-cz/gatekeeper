@@ -5,14 +5,24 @@ import { Badge, errorText, Notice } from '../components';
 /** The most characters one answer can have (the Review answer route's own limit). */
 export const MAX_ANSWER = 1000;
 
+/** A case assumption (`GAP-D`): raised by the generated cases, not by the requirement analysis. */
+export const isCaseAssumption = (g: Pick<GapView, 'gapId'>): boolean => g.gapId.startsWith('GAP-D-');
+
+/** Removes a person's link of one case's dependency (shared by the assumption control and the case warning). */
+export async function removeLink(base: string, revision: number, localCaseId: string, dependency: string): Promise<ReviewView> {
+  return request<ReviewView>('DELETE', `${base}/assumption-links`, { expectedRevision: revision, localCaseId, dependency });
+}
+
 /**
  * One analysis assumption (a GAP-A gap) with its answer, answerable in place. Every instance of the same gap reads the one shared Review
  * view of the page, so an answer saved, replaced or cleared here shows everywhere at once. The answer is a reviewer clarification: it never
  * edits a test case, an approval or the requirement coverage. A stale revision is refused by the server; the view is then reloaded and the
  * person's unsaved text is kept, so a newer answer is never overwritten unseen.
  */
-export function AssumptionAnswer({ gap, base, revision, onView, onReload, anchor, focusNonce }: {
+export function AssumptionAnswer({ gap, base, revision, onView, onReload, anchor, focusNonce, links = [] }: {
   gap: GapView; base: string; revision: number; onView: (v: ReviewView) => void; onReload: () => Promise<void>; anchor: string; focusNonce?: number;
+  /** Case dependencies a person linked to this assumption (in other words than its own). */
+  links?: Array<{ localCaseId: string; text: string; by: string }>;
 }) {
   const answered = gap.answer !== null;
   const [editing, setEditing] = useState(false);
@@ -52,6 +62,10 @@ export function AssumptionAnswer({ gap, base, revision, onView, onReload, anchor
       setConfirmClear(false); setEditing(false); setDraft('');
     } catch (e) { await failed(e); } finally { setBusy(false); }
   };
+  const unlink = async (localCaseId: string, text: string): Promise<void> => {
+    setBusy(true); setErr(null);
+    try { onView(await removeLink(base, revision, localCaseId, text)); } catch (e) { await failed(e); } finally { setBusy(false); }
+  };
   const text = draft.trim();
   const tooLong = draft.length > MAX_ANSWER;
 
@@ -60,8 +74,19 @@ export function AssumptionAnswer({ gap, base, revision, onView, onReload, anchor
       <div className="assumption-head">
         <span className="mono small">{gap.gapId}</span>
         <Badge kind={answered ? 'ok' : 'warn'}>{answered ? 'Answered' : 'Unanswered'}</Badge>
+        <span className="muted small">{isCaseAssumption(gap) ? 'Case assumption: raised by the test cases, not in the requirement analysis' : 'Analysis assumption'}</span>
       </div>
       <div className="assumption-text"><span className="lbl">Assumption</span>{gap.text}</div>
+      {links.length > 0 && (
+        <ul className="assumption-links small" data-testid="assumption-links">
+          {links.map((l) => (
+            <li key={`${l.localCaseId}-${l.text}`}>
+              <span className="mono">{l.localCaseId}</span> relies on it as “{l.text}” <span className="muted">(linked by {l.by})</span>{' '}
+              <button className="small secondary" disabled={busy} onClick={() => void unlink(l.localCaseId, l.text)}>Remove link</button>
+            </li>
+          ))}
+        </ul>
+      )}
       {answered && !editing && (
         <div className="assumption-answer" data-testid="assumption-answer">
           <div><span className="lbl">Answer</span>{gap.answer!.text}</div>

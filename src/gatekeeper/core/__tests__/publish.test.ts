@@ -1529,7 +1529,8 @@ describe('publication: assumption answers recorded in Review', () => {
     const review = new ReviewService(h.config, { assertRunUsable: (s, r) => { h.workspaces.loadRun(s, r); }, readWorkspace: (s, r) => h.workspaces.read(s, r) });
     const answer = async (gapId: string, text: string) => review.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: review.view(STORY, RUN_A).gapsRevision, gapId, answer: text });
     const clear = async (gapId: string) => review.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: review.view(STORY, RUN_A).gapsRevision, gapId });
-    return { h, answer, clear };
+    const link = async (localCaseId: string, dependency: string, gapId: string) => review.linkAssumption(STORY, RUN_A, { actor: ACTOR, expectedRevision: review.view(STORY, RUN_A).gapsRevision, localCaseId, dependency, gapId });
+    return { h, answer, clear, link };
   };
   const description = (plan: { cases: Array<{ localCaseId: string; create: { input: Record<string, unknown> } | null }> }, id: string): string =>
     String((plan.cases.find((c) => c.localCaseId === id)!.create!.input.fields as Array<{ name: string; value: unknown }>).find((f) => f.name === 'System.Description')!.value);
@@ -1543,7 +1544,7 @@ describe('publication: assumption answers recorded in Review', () => {
     assert.match(tc1, /<p><b>Assumptions and clarifications:<\/b><\/p><ul><li><b>Assumption:<\/b> The widget page is reachable for a signed-in user\.<br><b>Answer:<\/b> Yes, from the main navigation\.<\/li>/);
     assert.match(tc1, /<b>Assumption:<\/b> {3}widgets RENDER {3}within two seconds\. <br><b>Answer:<\/b> Unanswered\./, 'the original wording is kept');
     assert.ok(!tc1.includes('Test data exists.') && !tc1.includes('Depends on assumptions'), 'only this case\'s assumptions');
-    assert.match(description(plan, 'TC-005'), /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> No matching analysis assumption\./);
+    assert.match(description(plan, 'TC-005'), /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> Unanswered\./, 'a case assumption is written like an analysis assumption');
     assert.ok(!description(plan, 'TC-003').includes('Assumption'), 'a case without assumptions has no such section');
     const byId = (id: string) => plan.cases.find((c) => c.localCaseId === id)!;
     assert.match(byId('TC-001').assumptionsSha256 ?? '', /^[0-9a-f]{64}$/);
@@ -1607,6 +1608,18 @@ describe('publication: assumption answers recorded in Review', () => {
     h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR });
     await answer('GAP-A-03', 'Within two seconds.');
     await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'stale');
+    assert.equal(h.writer.sessions.length, 0);
+  });
+  it('a person\'s link decides which answer a new case\'s description carries, and linking after the preview makes it stale', async () => {
+    const { h, answer, link } = await setupAnswers(['TC-005']);
+    const dependency = 'The size threshold for a large widget is not stated.';
+    await answer('GAP-A-01', 'The owner seeds the data.');
+    const plan = await approvedPlan(h);
+    assert.match(description(plan, 'TC-005'), /not stated\.<br><b>Answer:<\/b> Unanswered\./);
+    await link('TC-005', dependency, 'GAP-A-01');
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'stale');
+    const again = await approvedPlan(h);
+    assert.match(description(again, 'TC-005'), /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> The owner seeds the data\./);
     assert.equal(h.writer.sessions.length, 0);
   });
 });

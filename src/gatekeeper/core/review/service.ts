@@ -4,8 +4,8 @@ import { FetchData, PlanData, TestGenerationData } from '../pipeline/stageData';
 import { StaleRevisionError, StoreError, appendAudit, assertRunId, assertStoryId, readAudit, readJsonIfExists, withLock, within, writeJsonAtomic } from '../publish/store';
 import { decisionOf, isPublicationOnlyFinding, type DecisionStatus, type Workspace } from '../publish/workspace';
 import { textProblems } from '../resources/checks';
-import { CLASSIFIER_VERSION, caseIndicators, classifyGaps, contextIdLabels, deriveCoverage, deriveGaps, deriveTestData, gapsFromSnapshot, legacyDataNames, mergeAnalysis, mergeGaps, type AssumptionGapRef, type CaseIndicator, type CoverageView, type DataView, type DerivedData, type DerivedGap, type GapView } from './derive';
-import { Actor, DataFile, DATA_ID, GAP_ID, GAPS_SCHEMA_VERSION_WITH_ANALYSIS, GAPS_SCHEMA_VERSION_WITH_DATA, GapsFile, REVIEW_SCHEMA_VERSION, type GapRecord, type TestDataRecord } from './schema';
+import { CLASSIFIER_VERSION, caseIndicators, classifyGaps, contextIdLabels, deriveCoverage, deriveGaps, deriveTestData, gapsFromSnapshot, legacyDataNames, mergeAnalysis, mergeGaps, sameAssumption, type AssumptionGapRef, type AssumptionLinkRef, type CaseIndicator, type CoverageView, type DataView, type DerivedData, type DerivedGap, type GapView } from './derive';
+import { Actor, DataFile, DATA_ID, GAP_ID, GAPS_SCHEMA_VERSION_WITH_ANALYSIS, GAPS_SCHEMA_VERSION_WITH_DATA, GAPS_SCHEMA_VERSION_WITH_LINKS, GapsFile, REVIEW_SCHEMA_VERSION, type GapRecord, type TestDataRecord } from './schema';
 import { SecretBox, SecretError } from './secrets';
 
 /**
@@ -143,7 +143,7 @@ export class ReviewService {
       file.derivedGaps = merged.derivedGaps;
       file.dataRequirements = merged.dataRequirements;
       file.classification = { version: CLASSIFIER_VERSION, derivedAt: at };
-      file.schemaVersion = GAPS_SCHEMA_VERSION_WITH_ANALYSIS;
+      file.schemaVersion = file.assumptionLinks?.length ? GAPS_SCHEMA_VERSION_WITH_LINKS : GAPS_SCHEMA_VERSION_WITH_ANALYSIS;
       file.revision = (existing?.revision ?? 0) + 1;
       file.updatedAt = at;
       GapsFile.parse(file);
@@ -210,13 +210,15 @@ export class ReviewService {
   private readGaps(storyId: number, runId: string): GapsFile | null { return this.readRecord(this.gapsPath(storyId, runId), GapsFile, storyId, runId, 'gaps.json'); }
 
   /**
-   * The run's analysis assumptions with their current answers, for publication, export and the QA report. Read only: it writes nothing and
-   * decrypts no test data value. Throws ReviewError when the run or its review record cannot be read.
+   * The run's assumption gaps (analysis and case assumptions) with their current answers, and the links people made, for publication,
+   * export and the QA report. Read only: it writes nothing and decrypts no test data value. Throws ReviewError when the run or its review
+   * record cannot be read.
    */
-  assumptionGaps(storyId: number, runId: string): AssumptionGapRef[] {
+  assumptionContext(storyId: number, runId: string): { gaps: AssumptionGapRef[]; links: AssumptionLinkRef[] } {
     const gapsFile = this.readGaps(storyId, runId);
     const run = this.withSnapshot(this.runData(storyId, runId), gapsFile);
-    return mergeGaps(run.gaps, gapsFile, null).gaps.filter((g) => g.kind === 'assumption').map((g) => ({ gapId: g.gapId, kind: g.kind, text: g.text, answer: g.answer }));
+    const gaps = mergeGaps(run.gaps, gapsFile, null).gaps.filter((g) => g.kind === 'assumption').map((g) => ({ gapId: g.gapId, kind: g.kind, text: g.text, answer: g.answer }));
+    return { gaps, links: (gapsFile?.assumptionLinks ?? []).map((l) => ({ ...l })) };
   }
 
   private readRecord<T extends { storyId: number; runId: string; project?: string | undefined }>(file: string, schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false } }, storyId: number, runId: string, label: string): T | null {
@@ -279,7 +281,7 @@ export class ReviewService {
     const supplied = data.filter((d) => d.valueState === 'supplied').length;
     return {
       storyId, runId, gapsRevision: gapsFile?.revision ?? 0,
-      gaps: merged.gaps, cases: caseIndicators(run.design, data, merged.gaps, (workspace?.cases ?? []).map((c) => ({ localCaseId: c.localCaseId, assumptionDependencies: c.case.assumptionDependencies }))), testData: data, publicationOnlyFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId), contextIdLabels: run.contextLabels, earlierNotes, coverage: deriveCoverage(run.analysis, run.requirementMap, merged.gaps, { cases: run.design.testCases, hiddenFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId) }),
+      gaps: merged.gaps, cases: caseIndicators(run.design, data, merged.gaps, (workspace?.cases ?? []).map((c) => ({ localCaseId: c.localCaseId, assumptionDependencies: c.case.assumptionDependencies })), gapsFile?.assumptionLinks ?? []), testData: data, publicationOnlyFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId), contextIdLabels: run.contextLabels, earlierNotes, coverage: deriveCoverage(run.analysis, run.requirementMap, merged.gaps, { cases: run.design.testCases, hiddenFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId) }),
       counts: { requiredData: data.length, suppliedData: supplied, unresolved: data.length - supplied, cases: run.design.testCases.length },
       problems,
     };
@@ -366,13 +368,18 @@ export class ReviewService {
     const run = this.withSnapshot(this.runData(storyId, runId), this.readGaps(storyId, runId));
     const gap = run.gaps.find((g) => g.gapId === c.gapId);
     if (!gap) throw new ReviewError('not-found', `Gap ${c.gapId} is not in this run.`);
+    return this.writeGaps(storyId, runId, c, action, (file, at) => fn(file, gap, at));
+  }
+
+  /** One revisioned, locked, atomic and audited change of gaps.json. A thrown error leaves the file as it was. */
+  private async writeGaps(storyId: number, runId: string, c: { actor: string; expectedRevision: number }, action: string, fn: (file: GapsFile, at: string) => Record<string, unknown>): Promise<ReviewView> {
     await withLock(this.dir(storyId, runId), () => {
       const existing = this.readGaps(storyId, runId);
       const current = existing?.revision ?? 0;
       if (current !== c.expectedRevision) throw new StaleRevisionError(`The gaps changed since you loaded them (expected revision ${c.expectedRevision}, current ${current}). Reload and apply your change again.`, c.expectedRevision, current);
       const at = this.now().toISOString();
       const file: GapsFile = existing ?? { schemaVersion: REVIEW_SCHEMA_VERSION, ...(this.config.project.id ? { project: this.config.project.id } : {}), storyId, runId, revision: 0, createdAt: at, updatedAt: at, gaps: [] };
-      const details = fn(file, gap, at);
+      const details = fn(file, at);
       file.revision = current + 1;
       file.updatedAt = at;
       GapsFile.parse(file);
@@ -380,6 +387,55 @@ export class ReviewService {
       appendAudit(this.auditPath(storyId, runId), { at, actor: c.actor, action, workspaceRevision: file.revision, details });
     });
     return this.view(storyId, runId);
+  }
+
+  // ------------------------------------------------------------------------------------------------ assumption links
+
+  /** The case's current assumption dependency with these words (the review workspace's copy when one exists), or a refusal. */
+  private dependencyOf(storyId: number, runId: string, run: RunData, localCaseId: string, dependency: string): string {
+    if (!/^TC-\d{3}$/.test(localCaseId)) throw new ReviewError('invalid-input', 'Invalid test case ID.');
+    const wc = this.deps.readWorkspace(storyId, runId)?.cases.find((c) => c.localCaseId === localCaseId);
+    const deps = wc ? wc.case.assumptionDependencies : run.design.testCases.find((c) => c.localCaseId === localCaseId)?.assumptionDependencies;
+    if (!deps) throw new ReviewError('not-found', `Test case ${localCaseId} is not in this run.`);
+    const text = deps.find((d) => sameAssumption(d, dependency));
+    if (text === undefined) throw new ReviewError('not-found', `${localCaseId} has no assumption dependency with these words.`);
+    return text;
+  }
+
+  /**
+   * Links one case's assumption dependency to an assumption gap of the run (an analysis assumption or a case assumption): from then on the
+   * dependency is answered, shown and published with that gap. It replaces an earlier link of the same dependency. A person's decision,
+   * stored in gaps.json and audited; it never changes the case, its approval or the requirement coverage. Nothing is matched automatically.
+   */
+  async linkAssumption(storyId: number, runId: string, c: { actor: string; expectedRevision: number; localCaseId: string; dependency: string; gapId: string }): Promise<ReviewView> {
+    this.checkActor(c.actor);
+    if (!GAP_ID.test(c.gapId)) throw new ReviewError('invalid-input', 'Invalid gap ID.');
+    const run = this.withSnapshot(this.runData(storyId, runId), this.readGaps(storyId, runId));
+    const gap = run.gaps.find((g) => g.gapId === c.gapId);
+    if (!gap) throw new ReviewError('not-found', `Gap ${c.gapId} is not in this run.`);
+    if (gap.kind !== 'assumption') throw new ReviewError('invalid-input', `${c.gapId} is not an assumption; a dependency can only be linked to an assumption.`);
+    const text = this.dependencyOf(storyId, runId, run, c.localCaseId, c.dependency);
+    return this.writeGaps(storyId, runId, c, 'assumption-linked', (file, at) => {
+      const links = (file.assumptionLinks ?? []).filter((l) => !(l.localCaseId === c.localCaseId && sameAssumption(l.dependency, text)));
+      const previous = (file.assumptionLinks ?? []).find((l) => l.localCaseId === c.localCaseId && sameAssumption(l.dependency, text))?.gapId ?? null;
+      if (previous === c.gapId) throw new ReviewError('invalid-state', `This dependency of ${c.localCaseId} is already linked to ${c.gapId}.`);
+      links.push({ localCaseId: c.localCaseId, dependency: text, gapId: c.gapId, by: c.actor, at });
+      file.assumptionLinks = links;
+      file.schemaVersion = GAPS_SCHEMA_VERSION_WITH_LINKS;
+      return { localCaseId: c.localCaseId, gapId: c.gapId, previousGapId: previous };
+    });
+  }
+
+  /** Removes a person's link of one case's assumption dependency; the dependency is matched by its words again. */
+  async unlinkAssumption(storyId: number, runId: string, c: { actor: string; expectedRevision: number; localCaseId: string; dependency: string }): Promise<ReviewView> {
+    this.checkActor(c.actor);
+    if (!/^TC-\d{3}$/.test(c.localCaseId)) throw new ReviewError('invalid-input', 'Invalid test case ID.');
+    return this.writeGaps(storyId, runId, c, 'assumption-unlinked', (file) => {
+      const link = (file.assumptionLinks ?? []).find((l) => l.localCaseId === c.localCaseId && sameAssumption(l.dependency, c.dependency));
+      if (!link) throw new ReviewError('invalid-state', `This dependency of ${c.localCaseId} has no link to remove.`);
+      file.assumptionLinks = (file.assumptionLinks ?? []).filter((l) => l !== link);
+      return { localCaseId: c.localCaseId, gapId: link.gapId };
+    });
   }
 
   // ------------------------------------------------------------------------------------------------ required test data
@@ -422,7 +478,7 @@ export class ReviewService {
       const action = value === null ? 'scope-changed' : hadValue ? 'value-replaced' : 'value-set';
       r.history.push({ action, caseIds, by: c.actor, at });
       file.testData = list;
-      file.schemaVersion = file.classification ? GAPS_SCHEMA_VERSION_WITH_ANALYSIS : GAPS_SCHEMA_VERSION_WITH_DATA;
+      file.schemaVersion = file.assumptionLinks?.length ? GAPS_SCHEMA_VERSION_WITH_LINKS : file.classification ? GAPS_SCHEMA_VERSION_WITH_ANALYSIS : GAPS_SCHEMA_VERSION_WITH_DATA;
       file.revision = current + 1;
       file.updatedAt = at;
       GapsFile.parse(file);

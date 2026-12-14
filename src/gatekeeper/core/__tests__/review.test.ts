@@ -39,7 +39,8 @@ describe('Review: gaps are derived from the run, never invented', () => {
   it('lists the plan unknowns and assumptions and the review findings, with honest links and severities', () => {
     const { service } = setup();
     const v = service.view(STORY, RUN_A);
-    assert.deepEqual(v.gaps.map((g) => g.gapId), ['GAP-U-01', 'GAP-A-01', 'GAP-F-01', 'GAP-F-02']);
+    assert.deepEqual(v.gaps.map((g) => g.gapId), ['GAP-U-01', 'GAP-A-01', 'GAP-D-01', 'GAP-F-01', 'GAP-F-02']);
+    assert.deepEqual([gap(v, 'GAP-D-01').kind, gap(v, 'GAP-D-01').affectedCaseIds, gap(v, 'GAP-D-01').origin.stage], ['assumption', ['TC-005'], 'test_generation'], 'a case dependency that repeats no analysis assumption is a case assumption');
     assert.equal(gap(v, 'GAP-U-01').linksKnown, false, 'an unknown names no cases, so none are claimed');
     assert.deepEqual(gap(v, 'GAP-U-01').affectedCaseIds, []);
     assert.equal(gap(v, 'GAP-U-01').severity, 'unrated');
@@ -49,7 +50,7 @@ describe('Review: gaps are derived from the run, never invented', () => {
     assert.deepEqual(gap(v, 'GAP-F-02').relatedTargetIds, ['REQ-002']);
     assert.ok(v.gaps.every((g) => g.status === 'open' && g.answer === null));
     assert.equal(v.gapsRevision, 0);
-    assert.equal(v.gaps.length, 4);
+    assert.equal(v.gaps.length, 5);
     assert.equal(v.counts.unresolved, 0, 'gaps are not test data: the story list counts only missing required test data');
   });
 
@@ -468,7 +469,7 @@ describe('Review: requirement coverage comes from the stored map, never recalcul
     assert.deepEqual(row('SCN-02').pendingGapIds, ['GAP-F-01'], 'a finding names SCN-02');
     assert.deepEqual(row('REQ-002').pendingGapIds, ['GAP-F-02'], 'a major finding names REQ-002');
     assert.equal(row('SCN-02').uncertain, true, 'the pipeline marks it uncertain; that is passed on, not hidden');
-    assert.equal(v.coverage.unlinkedUnresolvedGaps, 2, 'the unknown and the assumption name no requirement, so they are counted, not placed');
+    assert.equal(v.coverage.unlinkedUnresolvedGaps, 3, 'the unknown and the two assumptions name no requirement, so they are counted, not placed');
   });
 
   it('a resolved gap leaves the pending column, and an answered one does not', async () => {
@@ -651,7 +652,7 @@ describe('Review: every gap is preserved and classified (Stage R8)', () => {
     const f = read();
     assert.equal(f.schemaVersion, '1.2');
     assert.equal(f.revision, 1);
-    assert.equal(f.classification.version, 1);
+    assert.equal(f.classification.version, 2);
     assert.deepEqual(f.derivedGaps.map((g: any) => g.gapId), derived, 'no gap is dropped');
     assert.equal(f.derivedGaps.find((g: any) => g.gapId === 'GAP-F-03').text, dataGap.description, 'original wording is untouched');
     const flag = (id: string) => f.derivedGaps.find((g: any) => g.gapId === id)['test-data'];
@@ -708,7 +709,7 @@ describe('Review: every gap is preserved and classified (Stage R8)', () => {
     writeFileSync(file, JSON.stringify(older, null, 2));
     const after = await service.open(STORY, RUN_A);
     const f = read();
-    assert.equal(f.classification.version, 1);
+    assert.equal(f.classification.version, 2);
     assert.equal(f.revision, before.revision + 1);
     assert.deepEqual(f.derivedGaps, before.derivedGaps, 'no gap is added twice or changed');
     assert.deepEqual(f.dataRequirements, before.dataRequirements, 'no requirement is added twice or renumbered');
@@ -835,12 +836,12 @@ describe('Review: related gaps and what remains for a requirement that is not co
     const row = (v: ReturnType<typeof service.view>) => v.coverage.rows.find((r) => r.requirementId === 'REQ-003')!;
     const before = row(service.view(STORY, RUN_A));
     assert.equal(before.status, 'not-confirmed');
-    assert.deepEqual(before.gaps.map((g) => [g.gapId, g.gapStatus]), [['GAP-F-09', 'open']]);
+    assert.deepEqual(before.gaps.map((g) => [g.gapId, g.gapStatus]), [['GAP-D-01', 'open'], ['GAP-F-09', 'open']], 'TC-005 relies on a case assumption');
     assert.equal(before.statusUnchangedBecause, null);
     const v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-F-09', answer: 'Checked with the owner.' });
     const after = row(v);
     assert.equal(after.status, 'not-confirmed', 'the answer does not make it covered');
-    assert.deepEqual(after.gaps.map((g) => [g.gapId, g.gapStatus]), [['GAP-F-09', 'answered']]);
+    assert.deepEqual(after.gaps.map((g) => [g.gapId, g.gapStatus]), [['GAP-D-01', 'open'], ['GAP-F-09', 'answered']]);
     assert.ok(after.statusUnchangedBecause && after.statusUnchangedBecause.length > 0);
     assert.deepEqual(v.coverage.summary, service.view(STORY, RUN_A).coverage.summary);
     // The original gap, the answer and the audit are kept as they were.
@@ -868,19 +869,20 @@ const approveAll = async (workspaces: WorkspaceService, ids: string[]) => {
 };
 
 describe('Review: assumptions answered from Requirement coverage', () => {
-  it('lists each case\'s assumption dependencies with the analysis assumption they repeat, by the existing normalized rule', () => {
+  it('lists each case\'s assumption dependencies with the assumption they repeat, by the existing normalized rule, and makes the rest case assumptions', () => {
     const { service } = assumptionRun();
     const v = service.view(STORY, RUN_A);
     assert.deepEqual(v.gaps.filter((g) => g.kind === 'assumption').map((g) => [g.gapId, g.text, g.affectedCaseIds]), [
       ['GAP-A-01', 'Test data exists.', []],
       ['GAP-A-02', ASSUMPTION_REACHABLE, ['TC-001', 'TC-004']],
       ['GAP-A-03', ASSUMPTION_RENDER, ['TC-001']],
+      ['GAP-D-01', 'The size threshold for a large widget is not stated.', ['TC-005']],
     ]);
     assert.deepEqual(caseAssumptions(v, 'TC-001'), [
-      { text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: false },
-      { text: '  widgets RENDER   within two seconds. ', gapId: 'GAP-A-03', answered: false },
+      { text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: false, linked: null },
+      { text: '  widgets RENDER   within two seconds. ', gapId: 'GAP-A-03', answered: false, linked: null },
     ], 'the original wording is kept; case and spacing do not matter for the match');
-    assert.deepEqual(caseAssumptions(v, 'TC-005'), [{ text: 'The size threshold for a large widget is not stated.', gapId: null, answered: false }], 'an unmatched dependency has no gap and is never answered');
+    assert.deepEqual(caseAssumptions(v, 'TC-005'), [{ text: 'The size threshold for a large widget is not stated.', gapId: 'GAP-D-01', answered: false, linked: null }], 'a dependency that repeats no analysis assumption is a case assumption of its own, answerable like the others');
     assert.deepEqual(caseAssumptions(v, 'TC-002'), []);
   });
 
@@ -888,7 +890,7 @@ describe('Review: assumptions answered from Requirement coverage', () => {
     const { service } = assumptionRun();
     const v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-02', answer: 'Yes, from the main navigation.' });
     assert.deepEqual(caseAssumptions(v, 'TC-001').map((a: any) => [a.gapId, a.answered]), [['GAP-A-02', true], ['GAP-A-03', false]]);
-    assert.deepEqual(caseAssumptions(v, 'TC-004'), [{ text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: true }], 'one shared record');
+    assert.deepEqual(caseAssumptions(v, 'TC-004'), [{ text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: true, linked: null }], 'one shared record');
     assert.equal((caseAssumptions(v, 'TC-005')[0] as any).answered, false);
   });
 
@@ -955,15 +957,58 @@ describe('Review: assumptions answered from Requirement coverage', () => {
     const c = w.cases.find((x) => x.localCaseId === 'TC-002')!;
     await workspaces.editCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: w.revision, localCaseId: 'TC-002', expectedCaseRevision: c.revision, content: { ...c.case, assumptionDependencies: [ASSUMPTION_RENDER] } });
     const v = service.view(STORY, RUN_A);
-    assert.deepEqual(caseAssumptions(v, 'TC-002'), [{ text: ASSUMPTION_RENDER, gapId: 'GAP-A-03', answered: false }]);
+    assert.deepEqual(caseAssumptions(v, 'TC-002'), [{ text: ASSUMPTION_RENDER, gapId: 'GAP-A-03', answered: false, linked: null }]);
     assert.deepEqual(v.cases.map((x) => x.localCaseId), ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']);
   });
 
   it('gives publication the assumptions and current answers without writing or decrypting anything', async () => {
     const { service, config } = assumptionRun();
-    assert.deepEqual(service.assumptionGaps(STORY, RUN_A).map((g) => [g.gapId, g.answer]), [['GAP-A-01', null], ['GAP-A-02', null], ['GAP-A-03', null]]);
+    assert.deepEqual(service.assumptionContext(STORY, RUN_A).gaps.map((g) => [g.gapId, g.answer]), [['GAP-A-01', null], ['GAP-A-02', null], ['GAP-A-03', null], ['GAP-D-01', null]]);
     assert.equal(existsSync(path.join(config.artifactRoot, String(STORY), RUN_A, 'review')), false, 'reading writes nothing');
     await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-01', answer: 'Seeded by the owner.' });
-    assert.equal(service.assumptionGaps(STORY, RUN_A)[0].answer?.text, 'Seeded by the owner.');
+    assert.equal(service.assumptionContext(STORY, RUN_A).gaps[0].answer?.text, 'Seeded by the owner.');
+  });
+  it('a person links a dependency worded differently to an assumption: it is answered, shown and published with that assumption, and the link can be removed', async () => {
+    const { service, workspaces, config } = assumptionRun();
+    await approveAll(workspaces, ['TC-001', 'TC-005']);
+    const cases = () => workspaces.require(STORY, RUN_A).cases.map((c) => [c.localCaseId, c.revision, c.contentHash, c.state]);
+    const wsBefore = cases();
+    const dependency = 'The size threshold for a large widget is not stated.';
+    let v = service.view(STORY, RUN_A);
+    const coverage = v.coverage;
+    v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, gapId: 'GAP-A-01', answer: 'The owner seeds the data.' });
+    v = await service.linkAssumption(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency, gapId: 'GAP-A-01' });
+    assert.deepEqual(caseAssumptions(v, 'TC-005'), [{ text: dependency, gapId: 'GAP-A-01', answered: true, linked: { gapId: 'GAP-A-01', by: ACTOR, at: (caseAssumptions(v, 'TC-005')[0] as any).linked.at } }]);
+    assert.ok(!v.cases.some((c) => c.assumptions.some((a) => a.gapId === 'GAP-D-01')), 'no case resolves to the case assumption any more');
+    assert.deepEqual(v.coverage, coverage, 'a link never changes the coverage');
+    assert.deepEqual(cases(), wsBefore, 'nor the case, its revision or its approval');
+    const file = JSON.parse(readFileSync(path.join(config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json'), 'utf8'));
+    assert.equal(file.schemaVersion, '1.3');
+    assert.deepEqual(file.assumptionLinks.map((l: any) => [l.localCaseId, l.dependency, l.gapId, l.by]), [['TC-005', dependency, 'GAP-A-01', ACTOR]]);
+    const ctx = service.assumptionContext(STORY, RUN_A);
+    assert.deepEqual(ctx.links.map((l) => [l.localCaseId, l.gapId]), [['TC-005', 'GAP-A-01']], 'publication, export and the report read the same link');
+    // Relinking replaces the link; the same link again is refused.
+    await assert.rejects(service.linkAssumption(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency, gapId: 'GAP-A-01' }), (e: unknown) => e instanceof ReviewError && e.code === 'invalid-state');
+    v = await service.linkAssumption(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency: '  the SIZE threshold for a large widget is not stated.', gapId: 'GAP-A-03' });
+    assert.equal((caseAssumptions(v, 'TC-005')[0] as any).gapId, 'GAP-A-03', 'the same words name the same dependency');
+    v = await service.unlinkAssumption(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency });
+    assert.deepEqual(caseAssumptions(v, 'TC-005'), [{ text: dependency, gapId: 'GAP-D-01', answered: false, linked: null }], 'without the link the words decide again');
+    assert.deepEqual(service.audit(STORY, RUN_A).entries.filter((e) => e.action.startsWith('assumption-')).map((e) => [e.action, (e.details as any).gapId]), [['assumption-linked', 'GAP-A-01'], ['assumption-linked', 'GAP-A-03'], ['assumption-unlinked', 'GAP-A-03']]);
+    assert.deepEqual(cases(), wsBefore);
+  });
+
+  it('refuses links to anything but an assumption of the run, to a dependency the case does not have, without a link to remove, or on a stale revision', async () => {
+    const { service, config } = assumptionRun();
+    const v = service.view(STORY, RUN_A);
+    const dependency = 'The size threshold for a large widget is not stated.';
+    const link = (o: Record<string, unknown>) => service.linkAssumption(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency, gapId: 'GAP-A-01', ...o } as any);
+    await assert.rejects(link({ gapId: 'GAP-U-01' }), (e: unknown) => e instanceof ReviewError && e.code === 'invalid-input');
+    await assert.rejects(link({ gapId: 'GAP-A-77' }), (e: unknown) => e instanceof ReviewError && e.code === 'not-found');
+    await assert.rejects(link({ gapId: 'not-a-gap' }), (e: unknown) => e instanceof ReviewError && e.code === 'invalid-input');
+    await assert.rejects(link({ localCaseId: 'TC-099' }), (e: unknown) => e instanceof ReviewError && e.code === 'not-found');
+    await assert.rejects(link({ localCaseId: 'TC-003' }), (e: unknown) => e instanceof ReviewError && e.code === 'not-found', 'TC-003 has no such dependency');
+    await assert.rejects(link({ expectedRevision: v.gapsRevision + 5 }), StaleRevisionError);
+    await assert.rejects(service.unlinkAssumption(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency }), (e: unknown) => e instanceof ReviewError && e.code === 'invalid-state');
+    assert.equal(existsSync(path.join(config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json')), false, 'nothing refused was written');
   });
 });

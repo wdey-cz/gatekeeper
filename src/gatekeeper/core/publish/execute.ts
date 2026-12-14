@@ -6,7 +6,7 @@ import type { TestManagementConfig } from '../../../utils/ado/testManagementConf
 import { parseTestSteps } from '../ado/steps';
 import type { GatekeeperConfig } from '../config';
 import { INVERSE_REL, MCP_LINK_TYPE, workItemIdFromUrl } from './adoFormat';
-import { assumptionNotesReader, assumptionNotesSha256, readAssumptionGaps } from './assumptions';
+import { assumptionNotesReader, assumptionNotesSha256, readAssumptionContext } from './assumptions';
 import type { AdoTargetSelection, AdoTargetService } from './adoTarget';
 import type { McpOperation, McpOperationOutcome, McpWriter } from './mcpWriter';
 import { assertWorkspaceMatchesPlan, LINK_TOOL, PlanCase, PublicationError, type PublicationApproval, type PublicationPlan, type PublicationPlanner } from './plan';
@@ -166,12 +166,12 @@ export class PublicationExecutor {
     if (bound.length) {
       let notesOf: ReturnType<typeof assumptionNotesReader>;
       try {
-        const gaps = readAssumptionGaps(this.d.config, workspaces, storyId, plan.generationRunId);
-        notesOf = assumptionNotesReader(() => gaps);
+        const ctx = readAssumptionContext(this.d.config, workspaces, storyId, plan.generationRunId);
+        notesOf = assumptionNotesReader(() => ctx);
       } catch (error) {
         throw new PublicationError('blocked', `The assumption answers recorded in Review cannot be read, so the planned descriptions cannot be checked: ${(error as Error).message}`);
       }
-      const changed = bound.filter((pc) => assumptionNotesSha256(notesOf(ws.cases.find((c) => c.localCaseId === pc.localCaseId)!.case.assumptionDependencies)) !== pc.assumptionsSha256).map((pc) => pc.localCaseId);
+      const changed = bound.filter((pc) => assumptionNotesSha256(notesOf(pc.localCaseId, ws.cases.find((c) => c.localCaseId === pc.localCaseId)!.case.assumptionDependencies)) !== pc.assumptionsSha256).map((pc) => pc.localCaseId);
       if (changed.length) throw new PublicationError('stale', `Assumption answers recorded in Review changed after the preview for ${changed.join(', ')}, so the planned descriptions are out of date. Create and approve a new preview.`, { cases: changed });
     }
     if (!simplified) for (const f of blockingGlobalFindings(ws)) throw new PublicationError('blocked', `Global finding ${f.findingId} is unresolved.`);

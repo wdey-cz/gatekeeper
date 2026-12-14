@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { get, post, put, runUrl, type CoverageClass, type Finding, type PipelineRunRow, type ReviewStoryEntry, type ReviewView, type WorkingCase, type WorkspaceView } from '../api';
+import { ApiError, get, post, put, request, runUrl, type CoverageClass, type Finding, type PipelineRunRow, type ReviewStoryEntry, type ReviewView, type WorkingCase, type WorkspaceView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
 import { StoryPicker, useStoryList, useStoryPick, when } from './StoryPicker';
 import { DecisionHistory } from './ReviewCaseExtras';
 import { ReviewCoverage } from './ReviewCoverage';
+import { isCaseAssumption, removeLink } from './AssumptionAnswer';
 
 type Sub = 'cases' | 'coverage';
 type Filter = 'all' | 'open' | 'approved' | 'rejected';
@@ -94,7 +95,7 @@ function Editor({ ws, wc, onDone }: { ws: WS; wc: WorkingCase; onDone: () => voi
   );
 }
 
-function CaseDetail({ ws, wc, review, onAnswer }: { ws: WS; wc: WorkingCase; review: ReviewView | null; onAnswer: (gapId: string) => void }) {
+function CaseDetail({ ws, wc, review, onAnswer, ops }: { ws: WS; wc: WorkingCase; review: ReviewView | null; onAnswer: (gapId: string) => void; ops: AssumptionOps | null }) {
   const view = ws.view!;
   const [editing, setEditing] = useState(false);
   const [reason, setReason] = useState('');
@@ -126,7 +127,7 @@ function CaseDetail({ ws, wc, review, onAnswer }: { ws: WS; wc: WorkingCase; rev
       {c.testData.length > 0 && <div><strong>Test data</strong><ul>{c.testData.map((t, i) => <li key={i}>{t.name}{t.description ? `: ${t.description}` : ''}</li>)}</ul></div>}
       <div><strong>Steps and expected results</strong><Steps c={c} /></div>
       {c.blockers.length > 0 && <Notice kind="warn">Blockers: {c.blockers.join('; ')}</Notice>}
-      <AssumptionWarning wc={wc} review={review} onAnswer={onAnswer} />
+      <AssumptionWarning wc={wc} review={review} onAnswer={onAnswer} ops={ops} />
       {wc.exclusion && <Notice kind="bad">Rejected: {wc.exclusion.reason}</Notice>}
       {wc.publication && <Notice kind={wc.publication.status === 'published' ? 'info' : 'warn'}>Publication: {wc.publication.status}{wc.publication.adoTestCaseId ? ` (ADO case ${wc.publication.adoTestCaseId})` : ''}</Notice>}
       {findings.length > 0 && <Notice kind="warn">Open major findings (resolve them above the list): {findings.map((f) => f.description).join(' · ')}</Notice>}
@@ -153,15 +154,19 @@ function CaseDetail({ ws, wc, review, onAnswer }: { ws: WS; wc: WorkingCase; rev
 
 interface ExportSummary { included: string[]; skipped: Array<{ localCaseId: string; reason: string }>; notApproved: number }
 
+/** What a case warning needs to link a dependency to an assumption (the Review page's shared view and its base URL). */
+export interface AssumptionOps { base: string; onView: (v: ReviewView) => void; onReload: () => Promise<void> }
+
 /**
- * The case's outstanding assumptions: dependencies whose analysis assumption has no answer yet, and dependencies that match no analysis
- * assumption (they cannot be answered). An answered assumption is hidden here only: the case content keeps every dependency, and its
- * approval and the requirement coverage are unchanged. Until the Review view is loaded, every dependency is shown.
+ * The case's outstanding assumptions: dependencies whose assumption has no answer yet, and dependencies that resolve to no assumption. An
+ * answered assumption is hidden here only: the case content keeps every dependency, and its approval and the requirement coverage are
+ * unchanged. A person can link a dependency to an assumption written in other words (or remove such a link); nothing is matched
+ * automatically. Until the Review view is loaded, every dependency is shown.
  */
-function AssumptionWarning({ wc, review, onAnswer }: { wc: WorkingCase; review: ReviewView | null; onAnswer: (gapId: string) => void }) {
+function AssumptionWarning({ wc, review, onAnswer, ops }: { wc: WorkingCase; review: ReviewView | null; onAnswer: (gapId: string) => void; ops: AssumptionOps | null }) {
   const deps = wc.case.assumptionDependencies;
   const known = review?.cases.find((x) => x.localCaseId === wc.localCaseId)?.assumptions;
-  const outstanding = known ? known.filter((a) => !a.answered) : deps.map((text) => ({ text, gapId: undefined as string | null | undefined, answered: false }));
+  const outstanding = known ? known.filter((a) => !a.answered) : deps.map((text) => ({ text, gapId: undefined as string | null | undefined, answered: false, linked: null }));
   if (deps.length === 0 || outstanding.length === 0) return null;
   return (
     <Notice kind="warn">
@@ -172,12 +177,51 @@ function AssumptionWarning({ wc, review, onAnswer }: { wc: WorkingCase; review: 
             <li key={`${i}-${a.text}`} data-testid="case-assumption" data-matched={a.gapId ? 'yes' : a.gapId === null ? 'no' : 'unknown'}>
               {a.text}{' '}
               {a.gapId ? <button className="small secondary" onClick={() => onAnswer(a.gapId!)}>Answer under Requirement coverage</button>
-                : a.gapId === null ? <span className="small">(No matching analysis assumption. Cannot be answered here.)</span> : null}
+                : a.gapId === null ? <span className="small">(No matching assumption. Link it to an assumption to answer it.)</span> : null}
+              {review && ops && a.gapId !== undefined && <DependencyLink caseId={wc.localCaseId} text={a.text} current={a.gapId} linked={a.linked} review={review} ops={ops} />}
             </li>
           ))}
         </ul>
       </div>
     </Notice>
+  );
+}
+
+const shortText = (s: string, n = 90): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+/**
+ * Links one case dependency to an assumption gap (analysis assumptions first, then case assumptions), or removes a person's link. The
+ * server checks the revision; a stale view is reloaded and the person chooses again.
+ */
+function DependencyLink({ caseId, text, current, linked, review, ops }: { caseId: string; text: string; current: string | null; linked: { gapId: string; by: string } | null; review: ReviewView; ops: AssumptionOps }) {
+  const [open, setOpen] = useState(false);
+  const [choice, setChoice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const options = review.gaps.filter((g) => g.kind === 'assumption' && g.gapId !== current).sort((a, b) => Number(isCaseAssumption(a)) - Number(isCaseAssumption(b)));
+  const act = async (fn: () => Promise<ReviewView>): Promise<void> => {
+    setBusy(true); setErr(null);
+    try { ops.onView(await fn()); setOpen(false); setChoice(''); } catch (e) {
+      setErr(errorText(e));
+      if (e instanceof ApiError && e.code === 'stale') await ops.onReload();
+    } finally { setBusy(false); }
+  };
+  return (
+    <span className="dependency-link" data-testid="dependency-link">
+      {linked && <span className="small"> Linked to {linked.gapId} by {linked.by}. <button className="small secondary" disabled={busy} onClick={() => void act(() => removeLink(ops.base, review.gapsRevision, caseId, text))}>Remove link</button></span>}
+      {!open && options.length > 0 && <> <button className="small secondary" disabled={busy} onClick={() => setOpen(true)}>Link to an assumption</button></>}
+      {open && (
+        <span className="row">
+          <select aria-label={`Assumption for ${caseId}: ${shortText(text, 40)}`} value={choice} onChange={(e) => setChoice(e.target.value)}>
+            <option value="">Choose the assumption this case relies on…</option>
+            {options.map((g) => <option key={g.gapId} value={g.gapId}>{g.gapId} · {shortText(g.text)}</option>)}
+          </select>
+          <button className="small" disabled={busy || !choice} onClick={() => void act(() => request<ReviewView>('POST', `${ops.base}/assumption-links`, { expectedRevision: review.gapsRevision, localCaseId: caseId, dependency: text, gapId: choice }))}>Link</button>
+          <button className="small secondary" disabled={busy} onClick={() => { setOpen(false); setChoice(''); }}>Cancel</button>
+        </span>
+      )}
+      {err && <Notice kind="bad">{err}</Notice>}
+    </span>
   );
 }
 
@@ -217,7 +261,7 @@ function ExportCases({ storyId, runId, revision }: { storyId: number; runId: str
   );
 }
 
-function Cases({ ws, review, sel, setSel, onAnswer }: { ws: WS; review: ReviewView | null; sel: string | null; setSel: (id: string | null) => void; onAnswer: (gapId: string) => void }) {
+function Cases({ ws, review, sel, setSel, onAnswer, ops }: { ws: WS; review: ReviewView | null; sel: string | null; setSel: (id: string | null) => void; onAnswer: (gapId: string) => void; ops: AssumptionOps | null }) {
   const view = ws.view!;
   const [filter, setFilter] = useState<Filter>('all');
   const [checked, setChecked] = useState<Set<string>>(new Set());
@@ -318,7 +362,7 @@ function Cases({ ws, review, sel, setSel, onAnswer }: { ws: WS; review: ReviewVi
             );
           })}
         </div>
-        <div className="panel detail">{current ? <CaseDetail key={`${current.localCaseId}@${current.revision}`} ws={ws} wc={current} review={review} onAnswer={onAnswer} /> : <p className="muted">Select a test case.</p>}</div>
+        <div className="panel detail">{current ? <CaseDetail key={`${current.localCaseId}@${current.revision}`} ws={ws} wc={current} review={review} onAnswer={onAnswer} ops={ops} /> : <p className="muted">Select a test case.</p>}</div>
       </div>
     </div>
   );
@@ -443,7 +487,7 @@ export function Review() {
               <button key={id} className={`tab${sub === id ? ' active' : ''}`} aria-current={sub === id ? 'page' : undefined} onClick={() => { setFocus(null); setSub(id); }}>{l}</button>
             ))}
           </nav>
-          {sub === 'cases' && <Cases ws={ws} review={summary} sel={selCase} setSel={setSelCase} onAnswer={answerAssumption} />}
+          {sub === 'cases' && <Cases ws={ws} review={summary} sel={selCase} setSel={setSelCase} onAnswer={answerAssumption} ops={reviewBase ? { base: reviewBase, onView: setSummary, onReload: reloadSummary } : null} />}
           {sub === 'coverage' && (summary && reviewBase
             ? <ReviewCoverage coverage={summary.coverage} assumptions={{ gaps: summary.gaps, cases: summary.cases, revision: summary.gapsRevision, base: reviewBase, onView: setSummary, onReload: reloadSummary, focus }} />
             : <p className="hint">Loading coverage…</p>)}

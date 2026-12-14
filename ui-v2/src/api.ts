@@ -305,8 +305,8 @@ export interface GapView {
   createdAt: string | null; updatedAt: string | null;
 }
 export type DataReadinessName = 'none' | 'blocked' | 'ready';
-/** One assumption dependency of a case: the analysis assumption it repeats (null: none, it cannot be answered) and whether that has an answer now. */
-export interface CaseAssumptionView { text: string; gapId: string | null; answered: boolean }
+/** One assumption dependency of a case: the assumption gap it resolves to (null: none, it cannot be answered), whether that has an answer now, and a person's link if one decides it. */
+export interface CaseAssumptionView { text: string; gapId: string | null; answered: boolean; linked: { gapId: string; by: string; at: string } | null }
 export interface CaseIndicatorView { localCaseId: string; dataReadiness: DataReadinessName; requiredDataIds: string[]; missingDataIds: string[]; assumptions: CaseAssumptionView[] }
 /** Playwright Tests workflow (Execute). Test data appears as names, descriptions and supplied status only; no value is ever part of it. */
 export interface PlannerAttemptView {

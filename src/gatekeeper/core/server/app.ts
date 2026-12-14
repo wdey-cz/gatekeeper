@@ -45,7 +45,7 @@ import { AdoTargetError, AdoTargetService } from '../publish/adoTarget';
 import { PublicationError, PublicationPlanner, readStoredPlan } from '../publish/plan';
 import { RegistryStore } from '../publish/registry';
 import { buildAdoExport } from '../publish/adoExport';
-import { assumptionNotesReader, readAssumptionGaps } from '../publish/assumptions';
+import { assumptionNotesReader, readAssumptionContext } from '../publish/assumptions';
 import { listRuns, listStories, loadRun as loadStoredRun, readRunView, RunLoadError } from '../publish/runs';
 import { assertPublicationId, assertRunId, assertStoryId, hashOf, PUBLICATION_ID, RUN_ID, StaleRevisionError, StoreError } from '../publish/store';
 import { defaultActor, ResolutionKind, WorkspaceError, WorkspaceService } from '../publish/workspace';
@@ -709,7 +709,7 @@ export function createApp(deps: ServerDeps) {
     res.json(readTraceabilityView(config.artifactRoot, storyId, runId));
   });
   // The export summary describes the import profile (the V2 download), so it applies the same assumption-answer rule.
-  const exportAssumptions = (storyId: number, runId: string) => assumptionNotesReader(() => readAssumptionGaps(config, workspaces, storyId, runId));
+  const exportAssumptions = (storyId: number, runId: string) => assumptionNotesReader(() => readAssumptionContext(config, workspaces, storyId, runId));
   api.get('/stories/:storyId/runs/:runId/workspace/export', (req, res) => {
     const { storyId, runId } = run(req);
     const { csv: _csv, ...summary } = buildAdoExport(workspaces.require(storyId, runId).cases, { assumptions: exportAssumptions(storyId, runId) });

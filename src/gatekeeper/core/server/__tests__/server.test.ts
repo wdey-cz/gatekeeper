@@ -2295,7 +2295,7 @@ describe('Review routes: gaps and required test data of one completed run', () =
     const stories = await s.ok('GET', '/api/review/stories');
     assert.deepEqual(stories.stories.map((x: Json) => [x.storyId, x.runs.map((r: Json) => r.runId)]), [[STORY, [RUN_A]]]);
     const v = await s.ok('GET', base);
-    assert.deepEqual(v.gaps.map((g: Json) => g.gapId), ['GAP-U-01', 'GAP-A-01', 'GAP-F-01', 'GAP-F-02']);
+    assert.deepEqual(v.gaps.map((g: Json) => g.gapId), ['GAP-U-01', 'GAP-A-01', 'GAP-D-01', 'GAP-F-01', 'GAP-F-02']);
     assert.equal(v.gapsRevision, 1, 'the first open stores the classification');
     assert.ok(v.gaps.every((g: Json) => g.testData === 0 && Array.isArray(g.testDataIds)), 'none of these gaps is resolved by test data');
     assert.ok(v.cases.every((c: Json) => c.dataReadiness === 'none'), 'these cases need no execution-blocking data');
@@ -3512,7 +3512,7 @@ describe('Review routes: assumption answers (answer, clear) and the export of an
     writeRun(s.config, RUN_A, assumptionRunOptions());
     writeRun(s.config, RUN_B, assumptionRunOptions());
     let v = await s.ok('GET', base);
-    assert.deepEqual(assumptionsOf(v, 'TC-004'), [{ text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: false }]);
+    assert.deepEqual(assumptionsOf(v, 'TC-004'), [{ text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: false, linked: null }]);
     v = await s.ok('POST', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: v.gapsRevision, answer: 'Yes, from the main navigation.' });
     assert.equal(assumptionsOf(v, 'TC-001')[0].answered, true);
     assert.equal(assumptionsOf(v, 'TC-004')[0].answered, true);
@@ -3550,7 +3550,7 @@ describe('Review routes: assumption answers (answer, clear) and the export of an
     const coverageBefore = v.coverage;
     let csv = (await s.raw('GET', `${runBase}/workspace/export.csv?profile=import`)).text;
     assert.match(csv, /<b>Assumption:<\/b> The widget page is reachable for a signed-in user\.<br><b>Answer:<\/b> Unanswered\./);
-    assert.match(csv, /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> No matching analysis assumption\./);
+    assert.match(csv, /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> Unanswered\./, 'a case assumption is answerable too');
     assert.ok(!csv.includes('Test data exists.'), 'an assumption no exported case depends on is not written');
     v = await s.ok('POST', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: v.gapsRevision, answer: 'Yes, from the main navigation.' });
     assert.deepEqual(v.coverage, coverageBefore, 'coverage is unchanged by an answer');
@@ -3564,6 +3564,35 @@ describe('Review routes: assumption answers (answer, clear) and the export of an
     const summary = await s.ok('GET', `${runBase}/workspace/export`);
     assert.deepEqual(summary.included, ['TC-005']);
     assert.match(summary.skipped.find((x: Json) => x.localCaseId === 'TC-001').reason, /assumption answer.*TC-004/);
+    assert.equal(s.fake.requests.length, 0, 'no ADO request');
+  });
+  it('links a case dependency to an assumption and removes the link: strict bodies, revision check, scope, audit, and the import export follows the link', async () => {
+    const s = await start();
+    let w = await workspace(s, RUN_A, assumptionRunOptions());
+    w = await approveCase(s, w, 'TC-005');
+    const dependency = 'The size threshold for a large widget is not stated.';
+    let v = await s.ok('GET', base);
+    v = await s.ok('POST', `${base}/gaps/GAP-A-01/answer`, { expectedRevision: v.gapsRevision, answer: 'The owner seeds the data.' });
+    const rev = v.gapsRevision;
+    for (const b of [{ expectedRevision: rev, localCaseId: 'TC-005', dependency }, { expectedRevision: rev, localCaseId: 'TC-5', dependency, gapId: 'GAP-A-01' }, { expectedRevision: rev, localCaseId: 'TC-005', dependency, gapId: 'GAP-A-01', extra: 1 }]) {
+      assert.equal((await s.raw('POST', `${base}/assumption-links`, b)).status, 400, JSON.stringify(b));
+    }
+    assert.equal((await s.raw('POST', `${base}/assumption-links`, { expectedRevision: rev, localCaseId: 'TC-005', dependency, gapId: 'GAP-U-01' })).status, 400, 'only an assumption');
+    assert.equal((await s.raw('POST', `${base}/assumption-links`, { expectedRevision: rev, localCaseId: 'TC-003', dependency, gapId: 'GAP-A-01' })).status, 404, 'not a dependency of that case');
+    assert.equal((await s.raw('POST', `${base}/assumption-links`, { expectedRevision: rev - 1, localCaseId: 'TC-005', dependency, gapId: 'GAP-A-01' })).json?.code, 'stale');
+    assert.equal((await s.raw('POST', `${base}/assumption-links`, { expectedRevision: rev, localCaseId: 'TC-005', dependency, gapId: 'GAP-A-01' }, { csrf: false })).status, 403);
+    v = await s.ok('POST', `${base}/assumption-links`, { expectedRevision: rev, localCaseId: 'TC-005', dependency, gapId: 'GAP-A-01' });
+    const tc5 = v.cases.find((c: Json) => c.localCaseId === 'TC-005').assumptions[0];
+    assert.deepEqual([tc5.gapId, tc5.answered, tc5.linked.gapId, tc5.linked.by], ['GAP-A-01', true, 'GAP-A-01', ACTOR]);
+    const csv = (await s.raw('GET', `${runBase}/workspace/export.csv?profile=import`)).text;
+    assert.match(csv, /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> The owner seeds the data\./, 'the export follows the link');
+    assert.equal((await s.raw('DELETE', `${base}/assumption-links`, { expectedRevision: v.gapsRevision, localCaseId: 'TC-005' })).status, 400);
+    v = await s.ok('DELETE', `${base}/assumption-links`, { expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency });
+    assert.equal(v.cases.find((c: Json) => c.localCaseId === 'TC-005').assumptions[0].gapId, 'GAP-D-01');
+    assert.equal((await s.raw('DELETE', `${base}/assumption-links`, { expectedRevision: v.gapsRevision, localCaseId: 'TC-005', dependency })).status, 409, 'no link to remove');
+    const audit = await s.ok('GET', `${base}/audit`);
+    assert.equal(audit.chainValid, true);
+    assert.deepEqual(audit.entries.filter((e: Json) => e.action.startsWith('assumption-')).map((e: Json) => e.action), ['assumption-linked', 'assumption-unlinked']);
     assert.equal(s.fake.requests.length, 0, 'no ADO request');
   });
 });

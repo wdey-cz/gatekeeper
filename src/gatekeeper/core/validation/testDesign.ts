@@ -2,6 +2,7 @@ import type { Analysis } from '../schemas/analysis';
 import type { Dossier } from '../schemas/dossier';
 import { TestDesign, type CoverageClaim, type TestCase } from '../schemas/testDesign';
 import { coverageTargets } from '../generate/sourcePack';
+import { sameAssumption } from '../review/derive';
 import { hasErrors, sourceRefChecker, zodIssues, type ValidationIssue } from './refs';
 
 export interface TestDesignValidation {
@@ -206,6 +207,10 @@ export function validateTestDesign(raw: unknown, ctx: TestDesignContext): TestDe
 
     if (rootProduct && norm(c.product) !== norm(rootProduct)) warn(where, `Product "${c.product}" differs from the story product "${rootProduct}".`);
     if (isAssumptionDependent(c) && c.priority === 1) warn(where, 'Assumption-dependent candidate has priority 1.');
+    // Review links an answer to a case only through the exact wording (or a person's link), so a reworded analysis assumption is reported.
+    c.assumptionDependencies.forEach((d, i) => {
+      if (!analysis.assumptions.some((a) => sameAssumption(a.text, d))) warn(`${where}.assumptionDependencies[${i}]`, `Assumption "${d.length > 120 ? `${d.slice(0, 117)}...` : d}" does not repeat an analysis assumption word for word. Review lists it as a case assumption of its own; when it is an analysis assumption, copy that assumption's exact text.`);
+    });
 
     const title = norm(c.title);
     if (titles.has(title)) warn(where, `Same title as ${titles.get(title)}.`);

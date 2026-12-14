@@ -480,7 +480,7 @@ describe('report: assumption answers recorded in Review', () => {
     if (m.design.state !== 'available') return;
     const of = (id: string) => m.design.state === 'available' ? m.design.value.cases.find((c) => c.localCaseId === id)!.assumptions : [];
     assert.deepEqual(of('TC-001'), ['The widget page is reachable for a signed-in user. (Answer: Yes, from the main navigation.)', 'widgets RENDER   within two seconds. (Answer: Unanswered.)']);
-    assert.deepEqual(of('TC-005'), ['The size threshold for a large widget is not stated. (Answer: No matching analysis assumption.)']);
+    assert.deepEqual(of('TC-005'), ['The size threshold for a large widget is not stated. (Answer: Unanswered.)']);
     assert.deepEqual(of('TC-002'), []);
     assert.match(text(renderReportHtml(m)), /reachable for a signed-in user\. \(Answer: Yes, from the main navigation\.\)/);
     // A damaged Review record: the report is still produced, the assumptions are listed as written and the problem is named.

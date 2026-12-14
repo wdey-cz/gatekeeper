@@ -255,7 +255,7 @@ const ORIGIN = `http://127.0.0.1:${process.env.SM1_E2E_PORT ?? 5320}`;
 const LONG_ANSWER = `Confirmed with the product owner: ${'the signed-in reviewer reaches the widget page from the main navigation without any extra permission '.repeat(4)}ReallyLongUnbrokenIdentifierWithoutSpaces_${'x'.repeat(80)}.`;
 type ReviewD = {
   gapsRevision: number; gaps: Array<{ gapId: string; kind: string; affectedCaseIds: string[]; answer: { text: string } | null }>;
-  cases: Array<{ localCaseId: string; assumptions: Array<{ text: string; gapId: string | null; answered: boolean }> }>;
+  cases: Array<{ localCaseId: string; assumptions: Array<{ text: string; gapId: string | null; answered: boolean; linked: { gapId: string } | null }> }>;
   coverage: { rows: Array<{ requirementId: string; status: string; cases: Array<{ localCaseId: string }> }> };
 };
 const reviewD = async (page: Page) => (await (await page.request.get(`${API_D}/review`)).json()) as ReviewD;
@@ -269,6 +269,12 @@ async function apiAnswer(page: Page, gapId: string, text: string | null): Promis
     : await page.request.post(`${API_D}/review/gaps/${gapId}/answer`, { headers, data: { expectedRevision: v.gapsRevision, answer: text } });
   expect(r.status(), await r.text()).toBe(200);
 }
+/** Removes a person's link of one case dependency through the API. */
+async function apiUnlink(page: Page, localCaseId: string, dependency: string): Promise<void> {
+  const v = await reviewD(page);
+  const r = await page.request.delete(`${API_D}/review/assumption-links`, { headers: await writeHeaders(page), data: { expectedRevision: v.gapsRevision, localCaseId, dependency } });
+  expect(r.status(), await r.text()).toBe(200);
+}
 const workspaceD = async (page: Page) => ((await (await page.request.get(`${API_D}/workspace`)).json()) as { workspace: { cases: Array<{ localCaseId: string; state: string; revision: number; contentHash: string }> } | null }).workspace;
 const sections = (page: Page) => page.getByRole('navigation', { name: 'Review sections' });
 const caseItem = (page: Page, id: string) => page.locator('[data-testid=case-list] .item', { hasText: id });
@@ -278,6 +284,7 @@ const shots = (page: Page, name: string) => page.screenshot({ path: `test-result
 async function openD(page: Page, tab: 'Test cases' | 'Requirement coverage'): Promise<void> {
   await signIn(page);
   for (const g of (await reviewD(page)).gaps.filter((x) => x.kind === 'assumption' && x.answer)) await apiAnswer(page, g.gapId, null);
+  for (const c of (await reviewD(page)).cases) for (const a of c.assumptions) if (a.linked) await apiUnlink(page, c.localCaseId, a.text);
   await nav(page, 'Review');
   await page.getByTestId('review-story-1001').getByRole('button', { name: 'Review' }).click();
   await page.getByRole('combobox', { name: 'Run' }).selectOption(RUN_D);
@@ -294,7 +301,8 @@ test('assumptions appear under each requirement whose linked cases depend on the
   const v = await reviewD(page);
   const cov = page.getByTestId('coverage');
   const gaps = v.gaps.filter((g) => g.kind === 'assumption');
-  const casesOf = new Map(gaps.map((g) => [g.gapId, new Set([...g.affectedCaseIds, ...v.cases.filter((c) => c.assumptions.some((a) => a.gapId === g.gapId)).map((c) => c.localCaseId)])]));
+  // As the backend resolved each case's dependencies (no links exist at this point, so by the same words).
+  const casesOf = new Map(gaps.map((g) => [g.gapId, new Set(v.cases.filter((c) => c.assumptions.some((a) => a.gapId === g.gapId)).map((c) => c.localCaseId))]));
   const expectedOf = (r: ReviewD['coverage']['rows'][number]) => gaps.filter((g) => r.cases.some((c) => casesOf.get(g.gapId)!.has(c.localCaseId))).map((g) => g.gapId);
   for (const r of v.coverage.rows) {
     const row = cov.locator(`tr[data-target="${r.requirementId}"]`);
@@ -310,6 +318,10 @@ test('assumptions appear under each requirement whose linked cases depend on the
   await expect(unlinked.locator('[data-gap]')).toHaveCount(1);
   await expect(unlinked.getByTestId('assumption-GAP-A-01')).toContainText('Test data exists.');
   await expect(cov.getByText('Answering this assumption does not change requirement coverage or test case content.').first()).toBeVisible();
+  // TC-005's dependency repeats no analysis assumption: it is a case assumption of its own, under TC-005's requirement, labelled as such.
+  const d1 = cov.locator('tbody [data-gap="GAP-D-01"]');
+  await expect(d1).toHaveCount(1);
+  await expect(d1).toContainText('Case assumption: raised by the test cases, not in the requirement analysis');
   await shots(page, '1-coverage-unanswered');
 });
 
@@ -350,8 +362,7 @@ test('saving an answer updates every place it is shown and removes only that ass
   await expect(page.getByTestId('case-assumptions')).toHaveCount(0); // its only assumption is answered
   await selectCase(page, 'TC-005');
   await expect(page.getByTestId('case-assumptions')).toContainText('The size threshold for a large widget is not stated.');
-  await expect(page.getByTestId('case-assumptions')).toContainText('No matching analysis assumption. Cannot be answered here.');
-  await expect(page.getByTestId('case-assumptions').getByRole('button')).toHaveCount(0);
+  await expect(page.getByTestId('case-assumptions').getByRole('button', { name: 'Answer under Requirement coverage' })).toBeVisible(); // a case assumption is answerable too
   await expect(caseItem(page, 'TC-001')).toContainText('Approved');
   expect((await workspaceD(page))!.cases.map((c) => [c.localCaseId, c.state, c.revision, c.contentHash])).toEqual(wsBefore);
 });
@@ -431,4 +442,45 @@ test('"Answer under Requirement coverage" on a test case opens the assumption an
   await expect(focused).toHaveCount(1);
   await expect(focused).toBeInViewport();
   await shots(page, '5-navigated');
+});
+
+test('a dependency worded differently is linked to an assumption from the test case, moves under its requirement, and the link can be removed', async ({ page }) => {
+  await openD(page, 'Test cases');
+  await selectCase(page, 'TC-005');
+  const warn = page.getByTestId('case-assumptions');
+  await warn.getByRole('button', { name: 'Link to an assumption' }).click();
+  const choose = warn.getByRole('combobox', { name: /Assumption for TC-005/ });
+  const options = await choose.locator('option').allTextContents();
+  expect(options.slice(1).every((o) => /^GAP-[AD]-\d+ · /.test(o))).toBe(true);
+  expect(options.findIndex((o) => o.startsWith('GAP-A-')), 'analysis assumptions are offered first').toBe(1);
+  await choose.selectOption('GAP-A-01');
+  await shots(page, '6-link-choose');
+  await warn.getByRole('button', { name: 'Link', exact: true }).click();
+  await expect(warn).toContainText('Linked to GAP-A-01 by');
+  const tc5 = (await reviewD(page)).cases.find((c) => c.localCaseId === 'TC-005')!.assumptions[0];
+  expect([tc5.gapId, tc5.linked?.gapId]).toEqual(['GAP-A-01', 'GAP-A-01']);
+  // Coverage: GAP-A-01 now sits under TC-005's requirement with the link shown; the replaced case assumption is gone and nothing is unlinked.
+  await sections(page).getByRole('button', { name: 'Requirement coverage' }).click();
+  const cov = page.getByTestId('coverage');
+  const statuses = await rowStatuses(page);
+  const a1 = cov.locator('tbody [data-gap="GAP-A-01"]');
+  await expect(a1).toHaveCount(1);
+  await expect(a1.getByTestId('assumption-links')).toContainText('TC-005 relies on it as');
+  await expect(cov.locator('[data-gap="GAP-D-01"]')).toHaveCount(0);
+  await expect(page.getByTestId('unlinked-assumptions')).toHaveCount(0);
+  // Answering it there clears TC-005's warning.
+  await a1.getByRole('textbox').fill('The owner seeds the widget data.');
+  await a1.getByRole('button', { name: 'Save answer' }).click();
+  await expect(a1).toHaveAttribute('data-answered', 'yes');
+  await shots(page, '7-linked-answered');
+  await sections(page).getByRole('button', { name: /^Test cases/ }).click();
+  await expect(page.getByTestId('case-assumptions')).toHaveCount(0);
+  // Removing the link (from the assumption) restores the case assumption and the warning.
+  await sections(page).getByRole('button', { name: 'Requirement coverage' }).click();
+  await cov.locator('tbody [data-gap="GAP-A-01"]').getByRole('button', { name: 'Remove link' }).click();
+  await expect(cov.locator('tbody [data-gap="GAP-D-01"]')).toHaveCount(1);
+  await expect(page.getByTestId('unlinked-assumptions').getByTestId('assumption-GAP-A-01')).toBeVisible();
+  expect(await rowStatuses(page)).toEqual(statuses);
+  await sections(page).getByRole('button', { name: /^Test cases/ }).click();
+  await expect(page.getByTestId('case-assumptions')).toContainText('The size threshold for a large widget is not stated.');
 });

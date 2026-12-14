@@ -29,6 +29,8 @@ const Revision = z.number().int().min(0).max(1_000_000);
 const Bodies = {
   answer: z.object({ expectedRevision: Revision, answer: z.string().min(1).max(1000) }).strict(),
   clear: z.object({ expectedRevision: Revision }).strict(),
+  link: z.object({ expectedRevision: Revision, localCaseId: z.string().regex(/^TC-\d{3}$/), dependency: z.string().min(1).max(5000), gapId: z.string().max(20) }).strict(),
+  unlink: z.object({ expectedRevision: Revision, localCaseId: z.string().regex(/^TC-\d{3}$/), dependency: z.string().min(1).max(5000) }).strict(),
   resolve: z.object({ expectedRevision: Revision, note: z.string().max(500).nullable().optional() }).strict(),
   reopen: z.object({ expectedRevision: Revision, reason: z.string().min(1).max(500) }).strict(),
   // The value is accepted as given (credentials included) and is never echoed back, logged or audited. Absent value: only the case selection changes.
@@ -58,6 +60,17 @@ export function registerReviewRoutes(d: ReviewRouteDeps): void {
     const { storyId, runId } = target(req);
     const b = Bodies.clear.parse(req.body ?? {});
     res.json(await service.clearAnswer(storyId, runId, { actor, expectedRevision: b.expectedRevision, gapId: gapParam(req.params.gapId) }));
+  });
+  // A person links one case's assumption dependency to an assumption gap, or removes that link. Same scope, revision check and audit.
+  api.post(`${base}/assumption-links`, async (req, res) => {
+    const { storyId, runId } = target(req);
+    const b = Bodies.link.parse(req.body ?? {});
+    res.json(await service.linkAssumption(storyId, runId, { actor, expectedRevision: b.expectedRevision, localCaseId: b.localCaseId, dependency: b.dependency, gapId: gapParam(b.gapId) }));
+  });
+  api.delete(`${base}/assumption-links`, async (req, res) => {
+    const { storyId, runId } = target(req);
+    const b = Bodies.unlink.parse(req.body ?? {});
+    res.json(await service.unlinkAssumption(storyId, runId, { actor, expectedRevision: b.expectedRevision, localCaseId: b.localCaseId, dependency: b.dependency }));
   });
   api.post(`${base}/gaps/:gapId/resolve`, async (req, res) => {
     const { storyId, runId } = target(req);

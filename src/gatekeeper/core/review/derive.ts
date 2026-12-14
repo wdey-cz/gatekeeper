@@ -57,23 +57,36 @@ export const sameAssumption = (a: string, b: string): boolean => norm(a) === nor
 /** An assumption gap as the readers of its answer need it (never a copy that is stored anywhere). */
 export type AssumptionGapRef = Pick<DerivedGap, 'gapId' | 'kind' | 'text'> & { answer: { text: string; by: string; at: string } | null };
 
+/** A person's link of one case's assumption dependency (its wording) to an assumption gap. It takes precedence over matching by words. */
+export interface AssumptionLinkRef { localCaseId: string; dependency: string; gapId: string; by: string; at: string }
+
 /**
- * One assumption dependency of one case, with the analysis assumption it repeats and that assumption's current answer. `gapId` is null
- * when no analysis assumption has the same words; such a dependency cannot be answered and is never treated as answered. When several
- * analysis assumptions have the same words, the first one (in gap order) is used.
+ * One assumption dependency of one case, with the assumption gap it resolves to and that gap's current answer. A dependency resolves to:
+ * the gap a person linked it to; else the first assumption gap with the same words (analysis assumptions `GAP-A` come before the case
+ * assumptions `GAP-D` the generated cases raised); else nothing (`gapId` null: it cannot be answered and is never treated as answered).
  */
 export interface AssumptionNote { text: string; gapId: string | null; answer: string | null }
 
-export function assumptionNotes(dependencies: readonly string[], gaps: ReadonlyArray<Pick<AssumptionGapRef, 'gapId' | 'kind' | 'text' | 'answer'>>): AssumptionNote[] {
+export function assumptionNotes(dependencies: readonly string[], gaps: ReadonlyArray<Pick<AssumptionGapRef, 'gapId' | 'kind' | 'text' | 'answer'>>, links: ReadonlyArray<Pick<AssumptionLinkRef, 'dependency' | 'gapId'>> = []): AssumptionNote[] {
   const assumptions = gaps.filter((g) => g.kind === 'assumption');
   return dependencies.map((text) => {
-    const g = assumptions.find((a) => sameAssumption(a.text, text)) ?? null;
+    const link = links.find((l) => sameAssumption(l.dependency, text));
+    const g = (link ? assumptions.find((a) => a.gapId === link.gapId) : undefined) ?? assumptions.find((a) => sameAssumption(a.text, text)) ?? null;
     return { text, gapId: g?.gapId ?? null, answer: g?.answer?.text ?? null };
   });
 }
 
+/** The gap a person linked this dependency to, if that link applies (its gap still exists). */
+export const linkOf = (text: string, gaps: ReadonlyArray<Pick<AssumptionGapRef, 'gapId' | 'kind'>>, links: readonly AssumptionLinkRef[]): AssumptionLinkRef | null => {
+  const link = links.find((l) => sameAssumption(l.dependency, text)) ?? null;
+  return link && gaps.some((g) => g.kind === 'assumption' && g.gapId === link.gapId) ? link : null;
+};
+
 /** The words publication, export and the QA report use for a note's answer state. */
 export const assumptionAnswerText = (n: AssumptionNote): string => (n.gapId === null ? 'No matching analysis assumption.' : n.answer ?? 'Unanswered.');
+
+/** The classification of a case assumption gap (`GAP-D`): raised by the generated cases, not by the requirement analysis. */
+export const CASE_ASSUMPTION = 'case-assumption';
 
 export function deriveGaps(input: DeriveInput): DerivedGap[] {
   const { analysis, design, review } = input;
@@ -104,6 +117,19 @@ export function deriveGaps(input: DeriveInput): DerivedGap[] {
       severity: 'unrated', severitySource: 'not-rated', relatedTargetIds: [], affectedCaseIds: cases, linksKnown: cases.length > 0, sourceRefs: a.sourceRefs, classification: a.classification, findingId: null, pipelineAnswer: null,
     });
   });
+  // Case assumptions: the assumption dependencies of the generated cases that repeat no analysis assumption, one gap per distinct wording
+  // (the same words rule). They are answerable like analysis assumptions; a person can also link a dependency to another assumption.
+  const caseOnly = new Map<string, { text: string; cases: string[] }>();
+  for (const c of design.testCases) for (const d of c.assumptionDependencies) {
+    if (d.trim() === '' || analysis.assumptions.some((a) => sameAssumption(a.text, d))) continue;
+    const e = caseOnly.get(norm(d)) ?? { text: d, cases: [] };
+    if (!e.cases.includes(c.localCaseId)) e.cases.push(c.localCaseId);
+    caseOnly.set(norm(d), e);
+  }
+  [...caseOnly.values()].forEach((e, i) => out.push({
+    gapId: `GAP-D-${pad(i + 1)}`, kind: 'assumption', origin: { stage: 'test_generation', reference: `design.testCases ${e.cases.join(', ')} assumptionDependencies` }, text: e.text, why: null, suggestion: null,
+    severity: 'unrated', severitySource: 'not-rated', relatedTargetIds: [], affectedCaseIds: e.cases, linksKnown: true, sourceRefs: [], classification: CASE_ASSUMPTION, findingId: null, pipelineAnswer: null,
+  }));
   for (const f of review.findings) {
     const digits = /(\d+)$/.exec(f.findingId)?.[1] ?? '0';
     const cases = f.testCaseIds.filter((id) => caseIds.has(id));
@@ -178,20 +204,26 @@ export interface CaseIndicator {
   assumptions: CaseAssumption[];
 }
 
-export interface CaseAssumption { text: string; gapId: string | null; answered: boolean }
+export interface CaseAssumption { text: string; gapId: string | null; answered: boolean; linked: { gapId: string; by: string; at: string } | null }
 
 /**
  * Data readiness and assumption state per case. A case's assumption dependencies come from its current content: the review workspace's copy
- * (`workspaceCases`) when one exists, else the generated case. Cases only the workspace has (added by hand) are listed after the generated ones,
- * with no required data.
+ * (`workspaceCases`) when one exists, else the generated case. A person's links (`links`) take precedence over matching by words. Cases only
+ * the workspace has (added by hand) are listed after the generated ones, with no required data.
  */
 export function caseIndicators(
   design: TestDesign, data: ReadonlyArray<Pick<DataView, 'dataId' | 'relatedCaseIds' | 'valueState' | 'appliesTo'>>,
   gaps: ReadonlyArray<Pick<AssumptionGapRef, 'gapId' | 'kind' | 'text' | 'answer'>> = [], workspaceCases: ReadonlyArray<{ localCaseId: string; assumptionDependencies: string[] }> = [],
+  links: readonly AssumptionLinkRef[] = [],
 ): CaseIndicator[] {
   const current = new Map(workspaceCases.map((c) => [c.localCaseId, c.assumptionDependencies]));
-  const assumptionsOf = (id: string, fallback: readonly string[]): CaseAssumption[] =>
-    assumptionNotes(current.get(id) ?? fallback, gaps).map((n) => ({ text: n.text, gapId: n.gapId, answered: n.gapId !== null && n.answer !== null }));
+  const assumptionsOf = (id: string, fallback: readonly string[]): CaseAssumption[] => {
+    const mine = links.filter((l) => l.localCaseId === id);
+    return assumptionNotes(current.get(id) ?? fallback, gaps, mine).map((n) => {
+      const link = linkOf(n.text, gaps, mine);
+      return { text: n.text, gapId: n.gapId, answered: n.gapId !== null && n.answer !== null, linked: link ? { gapId: link.gapId, by: link.by, at: link.at } : null };
+    });
+  };
   const generated = design.testCases.map((c): CaseIndicator => {
     const mine = data.filter((d) => d.relatedCaseIds.includes(c.localCaseId));
     const missing = mine.filter((d) => !(d.valueState === 'supplied' && d.appliesTo.includes(c.localCaseId)));
@@ -318,8 +350,11 @@ export function deriveTestData(design: TestDesign): DerivedData[] {
 
 // ------------------------------------------------------------------------------------------------ gap classification
 
-/** Bump when the classification rules change: the next Review load then re-analyses (merging, never overwriting) and records the new version. */
-export const CLASSIFIER_VERSION = 1;
+/**
+ * Bump when the classification rules change: the next Review load then re-analyses (merging, never overwriting) and records the new version.
+ * 2: case assumptions (`GAP-D`) are derived from dependencies that repeat no analysis assumption.
+ */
+export const CLASSIFIER_VERSION = 2;
 
 /** Wording that says a gap is about data a person could supply (an account, a login, a record ID). Without it a gap is never test data. */
 const DATA_CUE = /\b(id|identifier|account|log-?in|username|credential|password|record|existing|supplied|provide[d]?|valid|test data)\b/i;

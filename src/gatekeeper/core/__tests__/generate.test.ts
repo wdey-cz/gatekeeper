@@ -55,6 +55,15 @@ describe('validateTestDesign', () => {
     assert.equal(r.valid, true, errors(r));
   });
 
+  it('warns when an assumption dependency does not repeat an analysis assumption word for word, and stays valid', () => {
+    const d = validDesign();
+    cases(d)[0].assumptionDependencies = ['  test DATA   exists. '];
+    const r = validate(d);
+    assert.equal(r.valid, true, errors(r));
+    assert.doesNotMatch(warnings(r), /Assumption " {2}test DATA/, 'the same words (case and spacing aside) are no reason to warn');
+    assert.match(warnings(r), /Assumption "The size threshold for a large widget is not stated\." does not repeat an analysis assumption word for word/, 'a reworded or new assumption is reported');
+  });
+
   it('rejects invalid output with schema errors', () => {
     const bad = validDesign();
     cases(bad)[0].status = 'Passed';

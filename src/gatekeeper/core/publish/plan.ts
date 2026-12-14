@@ -5,7 +5,7 @@ import type { TestManagementConfig } from '../../../utils/ado/testManagementConf
 import { parseTestSteps } from '../ado/steps';
 import { ADO_TOOL_PREFIX, type GatekeeperConfig } from '../config';
 import { buildDescriptionHtml, buildStepsXml, INVERSE_REL, MCP_LINK_TYPE, workItemIdFromUrl } from './adoFormat';
-import { assumptionNotesReader, assumptionNotesSha256, readAssumptionGaps } from './assumptions';
+import { assumptionNotesReader, assumptionNotesSha256, readAssumptionContext } from './assumptions';
 import type { AssumptionNote } from '../review/derive';
 import { checkRecordProject, ProjectBindingError } from '../../projects/context';
 import { CONVENTION_FIELDS } from './conventions';
@@ -330,7 +330,7 @@ export class PublicationPlanner {
     const omittedFields = new Map<string, Set<string>>();
     const omit = (field: string, why: string): void => { omittedFields.set(field, (omittedFields.get(field) ?? new Set()).add(why)); };
     // The assumption answers recorded in Review, written into each new case's description. Read once, only when a new case depends on an assumption.
-    const notesOf = assumptionNotesReader(() => readAssumptionGaps(config, workspaces, input.storyId, runId));
+    const notesOf = assumptionNotesReader(() => readAssumptionContext(config, workspaces, input.storyId, runId));
     const caseNotes = new Map<string, AssumptionNote[]>();
 
     for (const wc of [...approvedCases, ...ws.cases.filter((c) => c.state === 'Published')]) {
@@ -380,7 +380,7 @@ export class PublicationPlanner {
         if (c.title.length > 255) block('field-invalid', `${wc.localCaseId}: the title exceeds 255 characters.`, wc.localCaseId);
         blockLocalReferences(wc.localCaseId, localCaseReferences(c, 'create'), 'create');
         let notes: AssumptionNote[];
-        try { notes = notesOf(c.assumptionDependencies); } catch (error) {
+        try { notes = notesOf(wc.localCaseId, c.assumptionDependencies); } catch (error) {
           block('assumption-answers', `${wc.localCaseId}: the assumption answers recorded in Review cannot be read, so its description cannot be built: ${(error as Error).message}`, wc.localCaseId);
           continue;
         }
