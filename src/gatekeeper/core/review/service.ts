@@ -4,7 +4,7 @@ import { FetchData, PlanData, TestGenerationData } from '../pipeline/stageData';
 import { StaleRevisionError, StoreError, appendAudit, assertRunId, assertStoryId, readAudit, readJsonIfExists, withLock, within, writeJsonAtomic } from '../publish/store';
 import { decisionOf, isPublicationOnlyFinding, type DecisionStatus, type Workspace } from '../publish/workspace';
 import { textProblems } from '../resources/checks';
-import { CLASSIFIER_VERSION, caseIndicators, classifyGaps, contextIdLabels, deriveCoverage, deriveGaps, deriveTestData, gapsFromSnapshot, legacyDataNames, mergeAnalysis, mergeGaps, type CaseIndicator, type CoverageView, type DataView, type DerivedData, type DerivedGap, type GapView } from './derive';
+import { CLASSIFIER_VERSION, caseIndicators, classifyGaps, contextIdLabels, deriveCoverage, deriveGaps, deriveTestData, gapsFromSnapshot, legacyDataNames, mergeAnalysis, mergeGaps, type AssumptionGapRef, type CaseIndicator, type CoverageView, type DataView, type DerivedData, type DerivedGap, type GapView } from './derive';
 import { Actor, DataFile, DATA_ID, GAP_ID, GAPS_SCHEMA_VERSION_WITH_ANALYSIS, GAPS_SCHEMA_VERSION_WITH_DATA, GapsFile, REVIEW_SCHEMA_VERSION, type GapRecord, type TestDataRecord } from './schema';
 import { SecretBox, SecretError } from './secrets';
 
@@ -209,6 +209,16 @@ export class ReviewService {
 
   private readGaps(storyId: number, runId: string): GapsFile | null { return this.readRecord(this.gapsPath(storyId, runId), GapsFile, storyId, runId, 'gaps.json'); }
 
+  /**
+   * The run's analysis assumptions with their current answers, for publication, export and the QA report. Read only: it writes nothing and
+   * decrypts no test data value. Throws ReviewError when the run or its review record cannot be read.
+   */
+  assumptionGaps(storyId: number, runId: string): AssumptionGapRef[] {
+    const gapsFile = this.readGaps(storyId, runId);
+    const run = this.withSnapshot(this.runData(storyId, runId), gapsFile);
+    return mergeGaps(run.gaps, gapsFile, null).gaps.filter((g) => g.kind === 'assumption').map((g) => ({ gapId: g.gapId, kind: g.kind, text: g.text, answer: g.answer }));
+  }
+
   private readRecord<T extends { storyId: number; runId: string; project?: string | undefined }>(file: string, schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false } }, storyId: number, runId: string, label: string): T | null {
     let raw: unknown;
     try { raw = readJsonIfExists(file); } catch { throw new ReviewError('invalid-state', `The review record ${label} cannot be read; it is not changed or repaired.`); }
@@ -269,7 +279,7 @@ export class ReviewService {
     const supplied = data.filter((d) => d.valueState === 'supplied').length;
     return {
       storyId, runId, gapsRevision: gapsFile?.revision ?? 0,
-      gaps: merged.gaps, cases: caseIndicators(run.design, data), testData: data, publicationOnlyFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId), contextIdLabels: run.contextLabels, earlierNotes, coverage: deriveCoverage(run.analysis, run.requirementMap, merged.gaps, { cases: run.design.testCases, hiddenFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId) }),
+      gaps: merged.gaps, cases: caseIndicators(run.design, data, merged.gaps, (workspace?.cases ?? []).map((c) => ({ localCaseId: c.localCaseId, assumptionDependencies: c.case.assumptionDependencies }))), testData: data, publicationOnlyFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId), contextIdLabels: run.contextLabels, earlierNotes, coverage: deriveCoverage(run.analysis, run.requirementMap, merged.gaps, { cases: run.design.testCases, hiddenFindingIds: (workspace?.findings ?? []).filter(isPublicationOnlyFinding).map((f) => f.findingId) }),
       counts: { requiredData: data.length, suppliedData: supplied, unresolved: data.length - supplied, cases: run.design.testCases.length },
       problems,
     };
@@ -291,6 +301,23 @@ export class ReviewService {
       record.answer = { text, by: c.actor, at };
       this.setStatus(record, status, c.actor, at, record.status === 'resolved' ? 'The answer changed after the gap was resolved.' : null);
       return { gapId: gap.gapId, status, answerLength: text.length, replacedAnswer: record.answerHistory.length > 0 };
+    });
+  }
+
+  /**
+   * Removes the current answer of a gap: the answer moves to the answer history, the gap is open (unanswered) again, and the change is
+   * recorded in the status history and the audit log. The gap itself, every earlier answer, the test cases, their approvals and the
+   * requirement coverage are unchanged. A gap without an answer is refused.
+   */
+  async clearAnswer(storyId: number, runId: string, c: { actor: string; expectedRevision: number; gapId: string }): Promise<ReviewView> {
+    return this.changeGaps(storyId, runId, c, 'gap-answer-cleared', (file, gap, at) => {
+      const record = file.gaps.find((g) => g.gapId === gap.gapId);
+      if (!record?.answer) throw new ReviewError('invalid-state', `${gap.gapId} has no answer to clear.`);
+      const previous = record.status;
+      record.answerHistory.push(record.answer);
+      record.answer = null;
+      this.setStatus(record, 'open', c.actor, at, 'The answer was cleared.');
+      return { gapId: gap.gapId, status: 'open', previousStatus: previous, answersInHistory: record.answerHistory.length };
     });
   }
 

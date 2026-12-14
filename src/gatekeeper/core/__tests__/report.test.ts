@@ -22,6 +22,8 @@ import { chromiumPdf } from '../report/pdf';
 import { countPdfPages, REPORT_ID, ReportRecord, ReportService } from '../report/service';
 import { attempt, caseResult, rpSetup, type RpEnv } from './fixtures/resultPublication';
 import { fakeRenderer, reportSetup, writeRecordedCoverage, writeTwoAttempts } from './fixtures/report';
+import { assumptionRunOptions } from './fixtures/design';
+import { ReviewService } from '../review/service';
 import { ACTOR, adoTargetsOf, newRepo, PublishFake, RUN_A, RUN_B, selectTarget, STORY, writeRun, type Json } from './fixtures/publishFakes';
 
 const NOW = new Date('2026-12-09T20:30:00.000Z');
@@ -462,5 +464,29 @@ describe('report: isolation and storage', () => {
     assert.ok(bad.findings.some((f) => f.artifactType === 'qa-report' && f.status === 'FAIL' && /does not match its recorded SHA-256/.test(f.explanation)));
     assert.deepEqual(tree(path.dirname(r.file)), changed, 'the inspector wrote nothing');
     assert.notDeepEqual(before, changed);
+  });
+});
+
+describe('report: assumption answers recorded in Review', () => {
+  it('lists each case\'s assumptions with their answer state in the existing Assumptions section, and still reports when Review cannot be read', async () => {
+    const { config } = newRepo();
+    writeRun(config, RUN_A, assumptionRunOptions());
+    const review = new ReviewService(config, { assertRunUsable: () => {}, readWorkspace: () => null });
+    await review.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-02', answer: 'Yes, from the main navigation.' });
+    const before = tree(config.artifactRoot);
+    const m = collect(config, { storyId: STORY, runId: RUN_A });
+    assert.deepEqual(tree(config.artifactRoot), before, 'collecting writes nothing');
+    assert.equal(m.design.state, 'available');
+    if (m.design.state !== 'available') return;
+    const of = (id: string) => m.design.state === 'available' ? m.design.value.cases.find((c) => c.localCaseId === id)!.assumptions : [];
+    assert.deepEqual(of('TC-001'), ['The widget page is reachable for a signed-in user. (Answer: Yes, from the main navigation.)', 'widgets RENDER   within two seconds. (Answer: Unanswered.)']);
+    assert.deepEqual(of('TC-005'), ['The size threshold for a large widget is not stated. (Answer: No matching analysis assumption.)']);
+    assert.deepEqual(of('TC-002'), []);
+    assert.match(text(renderReportHtml(m)), /reachable for a signed-in user\. \(Answer: Yes, from the main navigation\.\)/);
+    // A damaged Review record: the report is still produced, the assumptions are listed as written and the problem is named.
+    writeFileSync(path.join(config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json'), '{"damaged":true}');
+    const d = collect(config, { storyId: STORY, runId: RUN_A });
+    assert.ok(d.design.state === 'available' && d.design.value.cases.find((c) => c.localCaseId === 'TC-001')!.assumptions[0] === 'The widget page is reachable for a signed-in user.');
+    assert.ok(d.issues.some((i) => /assumption answers recorded in Review cannot be read/.test(i)), JSON.stringify(d.issues));
   });
 });

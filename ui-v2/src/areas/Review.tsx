@@ -94,7 +94,7 @@ function Editor({ ws, wc, onDone }: { ws: WS; wc: WorkingCase; onDone: () => voi
   );
 }
 
-function CaseDetail({ ws, wc, review }: { ws: WS; wc: WorkingCase; review: ReviewView | null }) {
+function CaseDetail({ ws, wc, review, onAnswer }: { ws: WS; wc: WorkingCase; review: ReviewView | null; onAnswer: (gapId: string) => void }) {
   const view = ws.view!;
   const [editing, setEditing] = useState(false);
   const [reason, setReason] = useState('');
@@ -126,7 +126,7 @@ function CaseDetail({ ws, wc, review }: { ws: WS; wc: WorkingCase; review: Revie
       {c.testData.length > 0 && <div><strong>Test data</strong><ul>{c.testData.map((t, i) => <li key={i}>{t.name}{t.description ? `: ${t.description}` : ''}</li>)}</ul></div>}
       <div><strong>Steps and expected results</strong><Steps c={c} /></div>
       {c.blockers.length > 0 && <Notice kind="warn">Blockers: {c.blockers.join('; ')}</Notice>}
-      {c.assumptionDependencies.length > 0 && <Notice kind="warn">Depends on assumptions: {c.assumptionDependencies.join('; ')}</Notice>}
+      <AssumptionWarning wc={wc} review={review} onAnswer={onAnswer} />
       {wc.exclusion && <Notice kind="bad">Rejected: {wc.exclusion.reason}</Notice>}
       {wc.publication && <Notice kind={wc.publication.status === 'published' ? 'info' : 'warn'}>Publication: {wc.publication.status}{wc.publication.adoTestCaseId ? ` (ADO case ${wc.publication.adoTestCaseId})` : ''}</Notice>}
       {findings.length > 0 && <Notice kind="warn">Open major findings (resolve them above the list): {findings.map((f) => f.description).join(' · ')}</Notice>}
@@ -152,6 +152,34 @@ function CaseDetail({ ws, wc, review }: { ws: WS; wc: WorkingCase; review: Revie
 }
 
 interface ExportSummary { included: string[]; skipped: Array<{ localCaseId: string; reason: string }>; notApproved: number }
+
+/**
+ * The case's outstanding assumptions: dependencies whose analysis assumption has no answer yet, and dependencies that match no analysis
+ * assumption (they cannot be answered). An answered assumption is hidden here only: the case content keeps every dependency, and its
+ * approval and the requirement coverage are unchanged. Until the Review view is loaded, every dependency is shown.
+ */
+function AssumptionWarning({ wc, review, onAnswer }: { wc: WorkingCase; review: ReviewView | null; onAnswer: (gapId: string) => void }) {
+  const deps = wc.case.assumptionDependencies;
+  const known = review?.cases.find((x) => x.localCaseId === wc.localCaseId)?.assumptions;
+  const outstanding = known ? known.filter((a) => !a.answered) : deps.map((text) => ({ text, gapId: undefined as string | null | undefined, answered: false }));
+  if (deps.length === 0 || outstanding.length === 0) return null;
+  return (
+    <Notice kind="warn">
+      <div data-testid="case-assumptions">
+        <strong>Depends on {outstanding.length === 1 ? 'an unanswered assumption' : 'unanswered assumptions'}:</strong>
+        <ul className="assumption-warnings">
+          {outstanding.map((a, i) => (
+            <li key={`${i}-${a.text}`} data-testid="case-assumption" data-matched={a.gapId ? 'yes' : a.gapId === null ? 'no' : 'unknown'}>
+              {a.text}{' '}
+              {a.gapId ? <button className="small secondary" onClick={() => onAnswer(a.gapId!)}>Answer under Requirement coverage</button>
+                : a.gapId === null ? <span className="small">(No matching analysis assumption. Cannot be answered here.)</span> : null}
+            </li>
+          ))}
+        </ul>
+      </div>
+    </Notice>
+  );
+}
 
 /**
  * Download of the approved test cases as an Azure DevOps import file (CSV: one row per step, Area Path, State Design, Description). It exports
@@ -189,10 +217,9 @@ function ExportCases({ storyId, runId, revision }: { storyId: number; runId: str
   );
 }
 
-function Cases({ ws, review }: { ws: WS; review: ReviewView | null }) {
+function Cases({ ws, review, sel, setSel, onAnswer }: { ws: WS; review: ReviewView | null; sel: string | null; setSel: (id: string | null) => void; onAnswer: (gapId: string) => void }) {
   const view = ws.view!;
   const [filter, setFilter] = useState<Filter>('all');
-  const [sel, setSel] = useState<string | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [bulkReason, setBulkReason] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
@@ -291,7 +318,7 @@ function Cases({ ws, review }: { ws: WS; review: ReviewView | null }) {
             );
           })}
         </div>
-        <div className="panel detail">{current ? <CaseDetail key={`${current.localCaseId}@${current.revision}`} ws={ws} wc={current} review={review} /> : <p className="muted">Select a test case.</p>}</div>
+        <div className="panel detail">{current ? <CaseDetail key={`${current.localCaseId}@${current.revision}`} ws={ws} wc={current} review={review} onAnswer={onAnswer} /> : <p className="muted">Select a test case.</p>}</div>
       </div>
     </div>
   );
@@ -340,8 +367,18 @@ export function Review() {
   const [choosing, setChoosing] = useState(false);
   const [stopped, setStopped] = useState<PipelineRunRow[]>([]);
   const [summary, setSummary] = useState<ReviewView | null>(null);
+  // The selected test case outlives a switch to Requirement coverage and back; focus is the assumption a test case asked to answer.
+  const [selCase, setSelCase] = useState<string | null>(null);
+  const [focus, setFocus] = useState<{ gapId: string; nonce: number } | null>(null);
   const { view } = ws;
   const storyId = a.resolved?.storyId ?? null;
+  const reviewBase = storyId !== null && a.runId ? `/api/stories/${storyId}/runs/${encodeURIComponent(a.runId)}/review` : null;
+  // The one Review view of the page: every assumption control and every case warning reads it. A reload keeps the current view until the new one arrives.
+  const reloadSummary = useCallback(async () => {
+    if (!reviewBase) return;
+    try { setSummary(await get<ReviewView>(reviewBase)); } catch { /* the earlier view stays; the control shows its own error */ }
+  }, [reviewBase]);
+  const answerAssumption = (gapId: string) => { setFocus({ gapId, nonce: Date.now() }); setSub('coverage'); };
 
 
   // Runs of the story that are not completed (failed, waiting for answers, running): named so they are never mistaken for the reviewed run.
@@ -403,11 +440,13 @@ export function Review() {
         <>
           <nav className="subtabs" aria-label="Review sections">
             {([['cases', `Test cases (${cases.length})`], ['coverage', 'Requirement coverage']] as Array<[Sub, string]>).map(([id, l]) => (
-              <button key={id} className={`tab${sub === id ? ' active' : ''}`} aria-current={sub === id ? 'page' : undefined} onClick={() => setSub(id)}>{l}</button>
+              <button key={id} className={`tab${sub === id ? ' active' : ''}`} aria-current={sub === id ? 'page' : undefined} onClick={() => { setFocus(null); setSub(id); }}>{l}</button>
             ))}
           </nav>
-          {sub === 'cases' && <Cases ws={ws} review={summary} />}
-          {sub === 'coverage' && (summary ? <ReviewCoverage coverage={summary.coverage} /> : <p className="hint">Loading coverage…</p>)}
+          {sub === 'cases' && <Cases ws={ws} review={summary} sel={selCase} setSel={setSelCase} onAnswer={answerAssumption} />}
+          {sub === 'coverage' && (summary && reviewBase
+            ? <ReviewCoverage coverage={summary.coverage} assumptions={{ gaps: summary.gaps, cases: summary.cases, revision: summary.gapsRevision, base: reviewBase, onView: setSummary, onReload: reloadSummary, focus }} />
+            : <p className="hint">Loading coverage…</p>)}
         </>
       )}
     </div>

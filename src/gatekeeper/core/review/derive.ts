@@ -48,6 +48,33 @@ export interface DeriveInput {
 const pad = (n: number, w = 2): string => String(n).padStart(w, '0');
 const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, ' ').trim();
 
+/**
+ * The one rule that links a case's assumption dependency to an analysis assumption: the same words after lower-casing and collapsing
+ * whitespace. Free text is never matched loosely. Used by the gap derivation, the Review view, publication, export and the QA report.
+ */
+export const sameAssumption = (a: string, b: string): boolean => norm(a) === norm(b);
+
+/** An assumption gap as the readers of its answer need it (never a copy that is stored anywhere). */
+export type AssumptionGapRef = Pick<DerivedGap, 'gapId' | 'kind' | 'text'> & { answer: { text: string; by: string; at: string } | null };
+
+/**
+ * One assumption dependency of one case, with the analysis assumption it repeats and that assumption's current answer. `gapId` is null
+ * when no analysis assumption has the same words; such a dependency cannot be answered and is never treated as answered. When several
+ * analysis assumptions have the same words, the first one (in gap order) is used.
+ */
+export interface AssumptionNote { text: string; gapId: string | null; answer: string | null }
+
+export function assumptionNotes(dependencies: readonly string[], gaps: ReadonlyArray<Pick<AssumptionGapRef, 'gapId' | 'kind' | 'text' | 'answer'>>): AssumptionNote[] {
+  const assumptions = gaps.filter((g) => g.kind === 'assumption');
+  return dependencies.map((text) => {
+    const g = assumptions.find((a) => sameAssumption(a.text, text)) ?? null;
+    return { text, gapId: g?.gapId ?? null, answer: g?.answer?.text ?? null };
+  });
+}
+
+/** The words publication, export and the QA report use for a note's answer state. */
+export const assumptionAnswerText = (n: AssumptionNote): string => (n.gapId === null ? 'No matching analysis assumption.' : n.answer ?? 'Unanswered.');
+
 export function deriveGaps(input: DeriveInput): DerivedGap[] {
   const { analysis, design, review } = input;
   const caseIds = new Set(design.testCases.map((c) => c.localCaseId));
@@ -71,7 +98,7 @@ export function deriveGaps(input: DeriveInput): DerivedGap[] {
   }));
   analysis.assumptions.forEach((a, i) => {
     // A case is linked only when it names this assumption word for word; free text is never matched loosely.
-    const cases = design.testCases.filter((c) => c.assumptionDependencies.some((d) => norm(d) === norm(a.text))).map((c) => c.localCaseId);
+    const cases = design.testCases.filter((c) => c.assumptionDependencies.some((d) => sameAssumption(d, a.text))).map((c) => c.localCaseId);
     out.push({
       gapId: `GAP-A-${pad(i + 1)}`, kind: 'assumption', origin: { stage: 'plan', reference: `analysis.assumptions[${i}]` }, text: a.text, why: null, suggestion: null,
       severity: 'unrated', severitySource: 'not-rated', relatedTargetIds: [], affectedCaseIds: cases, linksKnown: cases.length > 0, sourceRefs: a.sourceRefs, classification: a.classification, findingId: null, pipelineAnswer: null,
@@ -144,14 +171,36 @@ export interface CaseIndicator {
   dataReadiness: DataReadiness;
   requiredDataIds: string[];
   missingDataIds: string[];
+  /**
+   * The case's assumption dependencies, each with the analysis assumption it repeats (null: none) and whether that assumption has an answer
+   * now. Derived on every read from the case's current content and the gap records; a display state, never stored.
+   */
+  assumptions: CaseAssumption[];
 }
 
-export function caseIndicators(design: TestDesign, data: ReadonlyArray<Pick<DataView, 'dataId' | 'relatedCaseIds' | 'valueState' | 'appliesTo'>>): CaseIndicator[] {
-  return design.testCases.map((c) => {
+export interface CaseAssumption { text: string; gapId: string | null; answered: boolean }
+
+/**
+ * Data readiness and assumption state per case. A case's assumption dependencies come from its current content: the review workspace's copy
+ * (`workspaceCases`) when one exists, else the generated case. Cases only the workspace has (added by hand) are listed after the generated ones,
+ * with no required data.
+ */
+export function caseIndicators(
+  design: TestDesign, data: ReadonlyArray<Pick<DataView, 'dataId' | 'relatedCaseIds' | 'valueState' | 'appliesTo'>>,
+  gaps: ReadonlyArray<Pick<AssumptionGapRef, 'gapId' | 'kind' | 'text' | 'answer'>> = [], workspaceCases: ReadonlyArray<{ localCaseId: string; assumptionDependencies: string[] }> = [],
+): CaseIndicator[] {
+  const current = new Map(workspaceCases.map((c) => [c.localCaseId, c.assumptionDependencies]));
+  const assumptionsOf = (id: string, fallback: readonly string[]): CaseAssumption[] =>
+    assumptionNotes(current.get(id) ?? fallback, gaps).map((n) => ({ text: n.text, gapId: n.gapId, answered: n.gapId !== null && n.answer !== null }));
+  const generated = design.testCases.map((c): CaseIndicator => {
     const mine = data.filter((d) => d.relatedCaseIds.includes(c.localCaseId));
     const missing = mine.filter((d) => !(d.valueState === 'supplied' && d.appliesTo.includes(c.localCaseId)));
-    return { localCaseId: c.localCaseId, dataReadiness: mine.length === 0 ? 'none' : missing.length > 0 ? 'blocked' : 'ready', requiredDataIds: mine.map((d) => d.dataId), missingDataIds: missing.map((d) => d.dataId) };
+    return { localCaseId: c.localCaseId, dataReadiness: mine.length === 0 ? 'none' : missing.length > 0 ? 'blocked' : 'ready', requiredDataIds: mine.map((d) => d.dataId), missingDataIds: missing.map((d) => d.dataId), assumptions: assumptionsOf(c.localCaseId, c.assumptionDependencies) };
   });
+  const known = new Set(generated.map((c) => c.localCaseId));
+  const added = workspaceCases.filter((c) => !known.has(c.localCaseId))
+    .map((c): CaseIndicator => ({ localCaseId: c.localCaseId, dataReadiness: 'none', requiredDataIds: [], missingDataIds: [], assumptions: assumptionsOf(c.localCaseId, c.assumptionDependencies) }));
+  return [...generated, ...added];
 }
 
 // ------------------------------------------------------------------------------------------------ required test data

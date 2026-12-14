@@ -9,6 +9,8 @@ import { ATTEMPT_ID, type Attempt, type CaseResult } from '../execution/results'
 import { EXECUTION_ID, ExecutionPlan } from '../execution/schema';
 import { ExecutionPlanService, type ExecutionKey } from '../execution/service';
 import { RegistryStore, type RegistryEntry } from '../publish/registry';
+import { assumptionNotesReader, readAssumptionGaps } from '../publish/assumptions';
+import { assumptionAnswerText, type AssumptionNote } from '../review/derive';
 import { listRuns, readRunView, type RunView } from '../publish/runs';
 import { assertRunId, assertStoryId, readJsonIfExists, StoreError, within } from '../publish/store';
 import { WorkspaceService, type FindingRecord, type Workspace } from '../publish/workspace';
@@ -242,6 +244,15 @@ export function collectReport(input: CollectInput): ReportModel {
   if (run.design) {
     const generated = run.design.testCases;
     const ids = [...new Set([...generated.map((c) => c.localCaseId), ...(ws?.cases.map((c) => c.localCaseId) ?? [])])].sort();
+    // Each assumption with its Review answer (the publication wording). If the Review record cannot be read, the assumptions are listed as written.
+    let notesOf: ((deps: readonly string[]) => AssumptionNote[]) | null = null;
+    if ([...generated, ...(ws?.cases.map((c) => c.case) ?? [])].some((c) => c.assumptionDependencies.length > 0)) {
+      try {
+        const gaps = readAssumptionGaps(config, workspaces, scope.storyId, scope.runId);
+        notesOf = assumptionNotesReader(() => gaps);
+      } catch (e) { issues.push(`The assumption answers recorded in Review cannot be read, so assumptions are listed without answers: ${short(e)}`); }
+    }
+    const assumptionLines = (deps: string[]): string[] => (notesOf ? notesOf(deps).map((n) => `${clean(n.text).trim()} (Answer: ${clean(assumptionAnswerText(n)).trim()})`) : cleanAll(deps));
     const cases: DesignCasePart[] = ids.map((id) => {
       const wc = ws?.cases.find((c) => c.localCaseId === id) ?? null;
       const tc = wc?.case ?? generated.find((c) => c.localCaseId === id)!;
@@ -254,7 +265,7 @@ export function collectReport(input: CollectInput): ReportModel {
         localCaseId: id, title: clean(tc.title), objective: clean(tc.objective), disposition: tc.disposition, existingTestCaseIds: tc.existingTestCaseIds, requirementIds: tc.requirementIds, scenarioIds: tc.scenarioIds,
         priority: tc.priority, preconditions: cleanAll(tc.preconditions),
         testData: tc.testData.map((d) => ({ name: clean(d.name), description: clean(d.description), source: d.source, value: d.value && /^<[^<>]+>$/.test(d.value.trim()) ? d.value : null })),
-        steps: tc.steps.map((s) => ({ action: clean(s.action), expected: clean(s.expectedResult) })), assumptions: cleanAll(tc.assumptionDependencies), blockers: cleanAll(tc.blockers), feasibilityNotes: clean(tc.feasibilityNotes),
+        steps: tc.steps.map((s) => ({ action: clean(s.action), expected: clean(s.expectedResult) })), assumptions: assumptionLines(tc.assumptionDependencies), blockers: cleanAll(tc.blockers), feasibilityNotes: clean(tc.feasibilityNotes),
         presented, reviewState: wc ? wc.state : 'Not reviewed', approvedRevision: wc?.approval?.caseRevision ?? null, publication: pub.label, adoTestCaseId: pub.adoTestCaseId ?? (tc.existingTestCaseIds[0] ?? null),
         executionOutcome: executedOutcome.get(id) ?? null,
       };

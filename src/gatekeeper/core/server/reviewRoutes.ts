@@ -28,6 +28,7 @@ export interface ReviewRouteDeps {
 const Revision = z.number().int().min(0).max(1_000_000);
 const Bodies = {
   answer: z.object({ expectedRevision: Revision, answer: z.string().min(1).max(1000) }).strict(),
+  clear: z.object({ expectedRevision: Revision }).strict(),
   resolve: z.object({ expectedRevision: Revision, note: z.string().max(500).nullable().optional() }).strict(),
   reopen: z.object({ expectedRevision: Revision, reason: z.string().min(1).max(500) }).strict(),
   // The value is accepted as given (credentials included) and is never echoed back, logged or audited. Absent value: only the case selection changes.
@@ -51,6 +52,12 @@ export function registerReviewRoutes(d: ReviewRouteDeps): void {
     const { storyId, runId } = target(req);
     const b = Bodies.answer.parse(req.body ?? {});
     res.json(await service.answerGap(storyId, runId, { actor, expectedRevision: b.expectedRevision, gapId: gapParam(req.params.gapId), answer: b.answer }));
+  });
+  // Clears the current answer (it stays in the answer history). Same scope, revision check and audit as answering.
+  api.delete(`${base}/gaps/:gapId/answer`, async (req, res) => {
+    const { storyId, runId } = target(req);
+    const b = Bodies.clear.parse(req.body ?? {});
+    res.json(await service.clearAnswer(storyId, runId, { actor, expectedRevision: b.expectedRevision, gapId: gapParam(req.params.gapId) }));
   });
   api.post(`${base}/gaps/:gapId/resolve`, async (req, res) => {
     const { storyId, runId } = target(req);

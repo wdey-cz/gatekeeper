@@ -27,7 +27,8 @@ import { hashOf, StaleRevisionError } from '../publish/store';
 import { caseBlockingFindings, isPublicationOnlyFinding, WorkspaceError, WorkspaceService } from '../publish/workspace';
 import { buildClaudeArgs, buildClaudeEnv, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { validateAnalysis } from '../validation/analysis';
-import { majorFinding, testCase, validDesign, validReview } from './fixtures/design';
+import { assumptionRunOptions, majorFinding, testCase, validDesign, validReview } from './fixtures/design';
+import { ReviewService } from '../review/service';
 import { syntheticToolCalls, validAnalysis } from './fixtures/synthetic';
 
 import { ACTOR, adoTargetsOf, FakeWriter, PublishFake, RUN_A, RUN_B, selectTarget, SELECTED_SUITE, sha, STORY, wiUrl, newRepo, writeRun, type Json } from './fixtures/publishFakes';
@@ -1513,5 +1514,99 @@ describe('simplified publication policy: mandatory destination fields and the re
     assert.ok(plan.warnings.some((w) => /No approved case is ready/.test(w)));
     assert.equal(plan.cases.length, 0);
     assert.throws(() => h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR }), (e: unknown) => e instanceof PublicationError && /No approved case/.test(e.message));
+  });
+});
+
+// ------------------------------------------------------------------ assumption answers recorded in Review
+
+describe('publication: assumption answers recorded in Review', () => {
+  const setupAnswers = async (approved: string[]) => {
+    const h = harness();
+    writeRun(h.config, RUN_A, assumptionRunOptions());
+    await h.workspaces.init(STORY, RUN_A, ACTOR);
+    await approve(h, RUN_A, approved);
+    await selectTarget(h.adoTargets, RUN_A);
+    const review = new ReviewService(h.config, { assertRunUsable: (s, r) => { h.workspaces.loadRun(s, r); }, readWorkspace: (s, r) => h.workspaces.read(s, r) });
+    const answer = async (gapId: string, text: string) => review.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: review.view(STORY, RUN_A).gapsRevision, gapId, answer: text });
+    const clear = async (gapId: string) => review.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: review.view(STORY, RUN_A).gapsRevision, gapId });
+    return { h, answer, clear };
+  };
+  const description = (plan: { cases: Array<{ localCaseId: string; create: { input: Record<string, unknown> } | null }> }, id: string): string =>
+    String((plan.cases.find((c) => c.localCaseId === id)!.create!.input.fields as Array<{ name: string; value: unknown }>).find((f) => f.name === 'System.Description')!.value);
+
+  it('writes each new case\'s own assumptions with the current answers, and leaves cases without assumptions and extensions unchanged', async () => {
+    const { h, answer } = await setupAnswers(['TC-001', 'TC-002', 'TC-003', 'TC-005']);
+    await answer('GAP-A-02', 'Yes, from the main navigation.');
+    const plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
+    assert.deepEqual(plan.blockers, []);
+    const tc1 = description(plan, 'TC-001');
+    assert.match(tc1, /<p><b>Assumptions and clarifications:<\/b><\/p><ul><li><b>Assumption:<\/b> The widget page is reachable for a signed-in user\.<br><b>Answer:<\/b> Yes, from the main navigation\.<\/li>/);
+    assert.match(tc1, /<b>Assumption:<\/b> {3}widgets RENDER {3}within two seconds\. <br><b>Answer:<\/b> Unanswered\./, 'the original wording is kept');
+    assert.ok(!tc1.includes('Test data exists.') && !tc1.includes('Depends on assumptions'), 'only this case\'s assumptions');
+    assert.match(description(plan, 'TC-005'), /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> No matching analysis assumption\./);
+    assert.ok(!description(plan, 'TC-003').includes('Assumption'), 'a case without assumptions has no such section');
+    const byId = (id: string) => plan.cases.find((c) => c.localCaseId === id)!;
+    assert.match(byId('TC-001').assumptionsSha256 ?? '', /^[0-9a-f]{64}$/);
+    assert.equal(byId('TC-003').assumptionsSha256, undefined);
+    const extend = byId('TC-002');
+    assert.equal(extend.action, 'extend');
+    assert.deepEqual((extend.extend!.input.updates as Array<{ path: string }>).map((u) => u.path), ['/rev', '/fields/Microsoft.VSTS.TCM.Steps'], 'an extension still replaces only the steps');
+    assert.equal(extend.assumptionsSha256, undefined);
+  });
+
+  it('an answer added or cleared after the preview makes it stale; case approvals stay valid and nothing is written', async () => {
+    const { h, answer, clear } = await setupAnswers(['TC-001']);
+    const approvalOf = () => { const c = caseOf(h, RUN_A, 'TC-001'); return [c.state, c.revision, c.contentHash, c.approval?.contentHash]; };
+    const before = approvalOf();
+    let plan = await approvedPlan(h);
+    const planFile = path.join(h.planner.dir(STORY, plan.publicationId), 'publication-plan.json');
+    const stored = readFileSync(planFile, 'utf8');
+    await answer('GAP-A-03', 'Within two seconds on the reference machine.');
+    const apply = (id: string) => h.executor.apply({ storyId: STORY, publicationId: id, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR });
+    await assert.rejects(apply(plan.publicationId), (e: unknown) => e instanceof PublicationError && e.code === 'stale' && /Assumption answers recorded in Review changed after the preview for TC-001/.test(e.message));
+    assert.equal(readFileSync(planFile, 'utf8'), stored, 'the stored preview is never rewritten');
+    assert.deepEqual(approvalOf(), before, 'the test case approval is unchanged');
+    plan = await approvedPlan(h);
+    assert.match(description(plan, 'TC-001'), /Within two seconds on the reference machine\./);
+    await clear('GAP-A-03');
+    await assert.rejects(apply(plan.publicationId), (e: unknown) => e instanceof PublicationError && e.code === 'stale');
+    assert.equal(workItemWrites(h.fake).length, 0);
+    assert.equal(h.writer.sessions.length, 0);
+    plan = await approvedPlan(h);
+    assert.match(description(plan, 'TC-001'), /two seconds\. <br><b>Answer:<\/b> Unanswered\./, 'clearing restores the unanswered wording');
+    const r = await apply(plan.publicationId);
+    assert.equal(r.status, 'complete', JSON.stringify(r.errors));
+    const id = r.cases[0].adoTestCaseIds[0];
+    assert.equal(h.fake.items.get(id)!.fields['System.Description'], description(plan, 'TC-001'), 'exactly the approved description is written');
+    assert.deepEqual(approvalOf().slice(1, 3), before.slice(1, 3));
+    // A later answer is a local Review change only: nothing is written to Azure DevOps and the registry is unchanged.
+    const writes = h.fake.writes().length;
+    const registry = JSON.stringify(h.registry.read(STORY));
+    await answer('GAP-A-02', 'Answered after publication.');
+    assert.equal(h.fake.writes().length, writes);
+    assert.equal(JSON.stringify(h.registry.read(STORY)), registry);
+    assert.equal(h.fake.items.get(id)!.fields['System.Description'], description(plan, 'TC-001'));
+  });
+
+  it('an answer that names a local case ID blocks the new case, as case text does', async () => {
+    const { h, answer } = await setupAnswers(['TC-001']);
+    await answer('GAP-A-02', 'Reachable, as TC-004 already shows.');
+    const plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
+    assert.ok(plan.blockers.some((b) => b.code === 'local-reference' && b.localCaseId === 'TC-001' && /assumption answer.*TC-004/.test(b.message)));
+  });
+
+  it('under the simplified (V2) policy a local reference in an answer is a warning like case text, but a changed answer still makes the preview stale', async () => {
+    const { h, answer } = await setupAnswers(['TC-001']);
+    await answer('GAP-A-02', 'Reachable, as TC-004 already shows.');
+    let plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR, policy: 'simplified' });
+    assert.deepEqual(plan.blockers, []);
+    assert.ok(plan.warnings.some((w) => /assumption answer.*TC-004/.test(w)));
+    await answer('GAP-A-02', 'Reachable from the main navigation.');
+    plan = await h.planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR, policy: 'simplified' });
+    assert.deepEqual(plan.blockers, []);
+    h.planner.approve({ storyId: STORY, publicationId: plan.publicationId, planSha256: hashOf(plan), actor: ACTOR });
+    await answer('GAP-A-03', 'Within two seconds.');
+    await assert.rejects(h.executor.apply({ storyId: STORY, publicationId: plan.publicationId, apply: true, confirmSuiteId: SELECTED_SUITE, actor: ACTOR }), (e: unknown) => e instanceof PublicationError && e.code === 'stale');
+    assert.equal(h.writer.sessions.length, 0);
   });
 });

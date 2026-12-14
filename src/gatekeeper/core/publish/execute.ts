@@ -6,6 +6,7 @@ import type { TestManagementConfig } from '../../../utils/ado/testManagementConf
 import { parseTestSteps } from '../ado/steps';
 import type { GatekeeperConfig } from '../config';
 import { INVERSE_REL, MCP_LINK_TYPE, workItemIdFromUrl } from './adoFormat';
+import { assumptionNotesReader, assumptionNotesSha256, readAssumptionGaps } from './assumptions';
 import type { AdoTargetSelection, AdoTargetService } from './adoTarget';
 import type { McpOperation, McpOperationOutcome, McpWriter } from './mcpWriter';
 import { assertWorkspaceMatchesPlan, LINK_TOOL, PlanCase, PublicationError, type PublicationApproval, type PublicationPlan, type PublicationPlanner } from './plan';
@@ -159,6 +160,20 @@ export class PublicationExecutor {
     const ws = workspaces.require(storyId, plan.generationRunId);
     const problems = assertWorkspaceMatchesPlan(ws, plan);
     if (problems.length) throw new PublicationError('stale', `The approved case revisions changed: ${problems.join(' ')} Create a new preview.`, { problems });
+    // The descriptions carry the assumption answers recorded in Review at preview time; a changed, added or cleared answer makes the preview
+    // stale. This is an integrity check of the approved payload, so it applies under every publication policy.
+    const bound = plan.cases.filter((pc) => pc.assumptionsSha256 !== undefined && ws.cases.find((c) => c.localCaseId === pc.localCaseId)?.state !== 'Published');
+    if (bound.length) {
+      let notesOf: ReturnType<typeof assumptionNotesReader>;
+      try {
+        const gaps = readAssumptionGaps(this.d.config, workspaces, storyId, plan.generationRunId);
+        notesOf = assumptionNotesReader(() => gaps);
+      } catch (error) {
+        throw new PublicationError('blocked', `The assumption answers recorded in Review cannot be read, so the planned descriptions cannot be checked: ${(error as Error).message}`);
+      }
+      const changed = bound.filter((pc) => assumptionNotesSha256(notesOf(ws.cases.find((c) => c.localCaseId === pc.localCaseId)!.case.assumptionDependencies)) !== pc.assumptionsSha256).map((pc) => pc.localCaseId);
+      if (changed.length) throw new PublicationError('stale', `Assumption answers recorded in Review changed after the preview for ${changed.join(', ')}, so the planned descriptions are out of date. Create and approve a new preview.`, { cases: changed });
+    }
     if (!simplified) for (const f of blockingGlobalFindings(ws)) throw new PublicationError('blocked', `Global finding ${f.findingId} is unresolved.`);
     if (!simplified) for (const pc of plan.cases) for (const f of caseBlockingFindings(ws, pc.localCaseId)) {
       if (ws.cases.find((c) => c.localCaseId === pc.localCaseId)?.state !== 'Published') throw new PublicationError('blocked', `${pc.localCaseId} has unresolved major finding ${f.findingId}.`);

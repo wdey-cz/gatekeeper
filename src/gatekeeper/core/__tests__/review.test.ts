@@ -12,7 +12,7 @@ import { WorkspaceService } from '../publish/workspace';
 import { ReviewError, ReviewService } from '../review/service';
 import { SecretBox } from '../review/secrets';
 import { listReviewStories } from '../review/stories';
-import { majorFinding, validDesign, validReview } from './fixtures/design';
+import { ASSUMPTION_REACHABLE, ASSUMPTION_RENDER, assumptionRunOptions, majorFinding, validDesign, validReview } from './fixtures/design';
 import { ACTOR, newRepo, RUN_A, RUN_B, STORY, writeRun } from './fixtures/publishFakes';
 
 const setup = (opts: Parameters<typeof writeRun>[2] = {}, runId = RUN_A) => {
@@ -848,5 +848,122 @@ describe('Review: related gaps and what remains for a requirement that is not co
     assert.equal(stored.gaps[0].answer.text, 'Checked with the owner.');
     assert.equal(v.gaps.find((g) => g.gapId === 'GAP-F-09')!.text, 'REQ-003 is only partly checked.');
     assert.equal(service.audit(STORY, RUN_A).entries.filter((e) => e.action === 'gap-answered').length, 1);
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ assumptions answered from Requirement coverage
+
+const assumptionRun = () => setup(assumptionRunOptions());
+const caseAssumptions = (v: { cases: Array<{ localCaseId: string; assumptions: unknown[] }> }, id: string) => v.cases.find((c) => c.localCaseId === id)!.assumptions;
+const approveAll = async (workspaces: WorkspaceService, ids: string[]) => {
+  await workspaces.init(STORY, RUN_A, ACTOR);
+  for (const id of ids) {
+    let w = workspaces.require(STORY, RUN_A);
+    let c = w.cases.find((x) => x.localCaseId === id)!;
+    if (c.state !== 'ReadyForApproval') await workspaces.markReady(STORY, RUN_A, { actor: ACTOR, expectedRevision: w.revision, localCaseId: id, expectedCaseRevision: c.revision });
+    w = workspaces.require(STORY, RUN_A);
+    c = w.cases.find((x) => x.localCaseId === id)!;
+    await workspaces.approveCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: w.revision, localCaseId: id, expectedCaseRevision: c.revision, expectedContentHash: c.contentHash });
+  }
+};
+
+describe('Review: assumptions answered from Requirement coverage', () => {
+  it('lists each case\'s assumption dependencies with the analysis assumption they repeat, by the existing normalized rule', () => {
+    const { service } = assumptionRun();
+    const v = service.view(STORY, RUN_A);
+    assert.deepEqual(v.gaps.filter((g) => g.kind === 'assumption').map((g) => [g.gapId, g.text, g.affectedCaseIds]), [
+      ['GAP-A-01', 'Test data exists.', []],
+      ['GAP-A-02', ASSUMPTION_REACHABLE, ['TC-001', 'TC-004']],
+      ['GAP-A-03', ASSUMPTION_RENDER, ['TC-001']],
+    ]);
+    assert.deepEqual(caseAssumptions(v, 'TC-001'), [
+      { text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: false },
+      { text: '  widgets RENDER   within two seconds. ', gapId: 'GAP-A-03', answered: false },
+    ], 'the original wording is kept; case and spacing do not matter for the match');
+    assert.deepEqual(caseAssumptions(v, 'TC-005'), [{ text: 'The size threshold for a large widget is not stated.', gapId: null, answered: false }], 'an unmatched dependency has no gap and is never answered');
+    assert.deepEqual(caseAssumptions(v, 'TC-002'), []);
+  });
+
+  it('an answer marks the assumption answered in every case that depends on it, and the other assumptions stay unanswered', async () => {
+    const { service } = assumptionRun();
+    const v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-02', answer: 'Yes, from the main navigation.' });
+    assert.deepEqual(caseAssumptions(v, 'TC-001').map((a: any) => [a.gapId, a.answered]), [['GAP-A-02', true], ['GAP-A-03', false]]);
+    assert.deepEqual(caseAssumptions(v, 'TC-004'), [{ text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: true }], 'one shared record');
+    assert.equal((caseAssumptions(v, 'TC-005')[0] as any).answered, false);
+  });
+
+  it('clearing an answer restores the unanswered state, keeps every earlier answer, and is audited; replacing keeps the history', async () => {
+    const { service } = assumptionRun();
+    let v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-03', answer: 'Two seconds on the reference machine.' });
+    v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, gapId: 'GAP-A-03', answer: 'Three seconds, per the owner.' });
+    assert.deepEqual(gap(v, 'GAP-A-03').answerHistory.map((a: any) => a.text), ['Two seconds on the reference machine.']);
+    const before = v.gapsRevision;
+    v = await service.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: before, gapId: 'GAP-A-03' });
+    assert.equal(v.gapsRevision, before + 1);
+    assert.equal(gap(v, 'GAP-A-03').answer, null);
+    assert.equal(gap(v, 'GAP-A-03').status, 'open');
+    assert.deepEqual(gap(v, 'GAP-A-03').answerHistory.map((a: any) => a.text), ['Two seconds on the reference machine.', 'Three seconds, per the owner.']);
+    assert.equal(gap(v, 'GAP-A-03').history.at(-1).note, 'The answer was cleared.');
+    assert.equal((caseAssumptions(v, 'TC-001')[1] as any).answered, false);
+    assert.equal(gap(v, 'GAP-A-03').text, ASSUMPTION_RENDER, 'the gap itself is kept');
+    const audit = service.audit(STORY, RUN_A);
+    assert.ok(audit.chainValid);
+    assert.deepEqual(audit.entries.filter((e) => e.action.startsWith('gap-')).map((e) => e.action), ['gap-answered', 'gap-answered', 'gap-answer-cleared']);
+    assert.doesNotMatch(JSON.stringify(audit.entries.at(-1)), /Three seconds/, 'the audit never repeats an answer');
+    // An answer can be given again after clearing.
+    v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, gapId: 'GAP-A-03', answer: 'Two seconds after all.' });
+    assert.equal(gap(v, 'GAP-A-03').status, 'answered');
+  });
+
+  it('refuses a stale revision, a gap without an answer and an unknown gap, and changes nothing', async () => {
+    const { service, config } = assumptionRun();
+    await assert.rejects(service.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-02' }), (e: unknown) => e instanceof ReviewError && e.code === 'invalid-state');
+    const v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-02', answer: 'Yes.' });
+    const file = path.join(config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json');
+    const stored = readFileSync(file, 'utf8');
+    await assert.rejects(service.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-02' }), StaleRevisionError);
+    await assert.rejects(service.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, gapId: 'GAP-A-77' }), (e: unknown) => e instanceof ReviewError && e.code === 'not-found');
+    await assert.rejects(service.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, gapId: 'not-a-gap' }), (e: unknown) => e instanceof ReviewError && e.code === 'invalid-input');
+    assert.equal(readFileSync(file, 'utf8'), stored);
+  });
+
+  it('answering and clearing change no case content, revision, approval or requirement coverage', async () => {
+    const { service, workspaces, config } = assumptionRun();
+    await approveAll(workspaces, ['TC-001', 'TC-005']);
+    const cases = () => workspaces.require(STORY, RUN_A).cases.map((c) => [c.localCaseId, c.revision, c.contentHash, c.state, c.approval?.contentHash ?? null, c.case.assumptionDependencies]);
+    const wsBefore = cases();
+    const runBefore = treeHash(path.join(config.artifactRoot, String(STORY), RUN_A));
+    const open = service.view(STORY, RUN_A);
+    let v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: open.gapsRevision, gapId: 'GAP-A-02', answer: 'Yes, from the main navigation.' });
+    v = await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, gapId: 'GAP-A-03', answer: 'Within two seconds.' });
+    const answered = v;
+    v = await service.clearAnswer(STORY, RUN_A, { actor: ACTOR, expectedRevision: v.gapsRevision, gapId: 'GAP-A-02' });
+    for (const x of [answered, v]) {
+      assert.deepEqual(x.coverage.rows.map((r) => [r.requirementId, r.status, r.cases]), open.coverage.rows.map((r) => [r.requirementId, r.status, r.cases]));
+      assert.deepEqual(x.coverage.summary, open.coverage.summary);
+    }
+    assert.ok(open.coverage.rows.some((r) => r.status === 'covered') && open.coverage.rows.some((r) => r.status !== 'covered'), 'both a covered and a not covered requirement are checked');
+    assert.deepEqual(cases(), wsBefore, 'content, revision, hash, state and approval are unchanged');
+    assert.ok(workspaces.require(STORY, RUN_A).cases.filter((c) => ['TC-001', 'TC-005'].includes(c.localCaseId)).every((c) => c.state === 'Approved'));
+    assert.equal(treeHash(path.join(config.artifactRoot, String(STORY), RUN_A)), runBefore, 'no Generate artifact is written');
+  });
+
+  it('uses the review workspace\'s current case content, including cases added there', async () => {
+    const { service, workspaces } = assumptionRun();
+    await workspaces.init(STORY, RUN_A, ACTOR);
+    const w = workspaces.require(STORY, RUN_A);
+    const c = w.cases.find((x) => x.localCaseId === 'TC-002')!;
+    await workspaces.editCase(STORY, RUN_A, { actor: ACTOR, expectedRevision: w.revision, localCaseId: 'TC-002', expectedCaseRevision: c.revision, content: { ...c.case, assumptionDependencies: [ASSUMPTION_RENDER] } });
+    const v = service.view(STORY, RUN_A);
+    assert.deepEqual(caseAssumptions(v, 'TC-002'), [{ text: ASSUMPTION_RENDER, gapId: 'GAP-A-03', answered: false }]);
+    assert.deepEqual(v.cases.map((x) => x.localCaseId), ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']);
+  });
+
+  it('gives publication the assumptions and current answers without writing or decrypting anything', async () => {
+    const { service, config } = assumptionRun();
+    assert.deepEqual(service.assumptionGaps(STORY, RUN_A).map((g) => [g.gapId, g.answer]), [['GAP-A-01', null], ['GAP-A-02', null], ['GAP-A-03', null]]);
+    assert.equal(existsSync(path.join(config.artifactRoot, String(STORY), RUN_A, 'review')), false, 'reading writes nothing');
+    await service.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-01', answer: 'Seeded by the owner.' });
+    assert.equal(service.assumptionGaps(STORY, RUN_A)[0].answer?.text, 'Seeded by the owner.');
   });
 });

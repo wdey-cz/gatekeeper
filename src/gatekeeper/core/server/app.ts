@@ -45,6 +45,7 @@ import { AdoTargetError, AdoTargetService } from '../publish/adoTarget';
 import { PublicationError, PublicationPlanner, readStoredPlan } from '../publish/plan';
 import { RegistryStore } from '../publish/registry';
 import { buildAdoExport } from '../publish/adoExport';
+import { assumptionNotesReader, readAssumptionGaps } from '../publish/assumptions';
 import { listRuns, listStories, loadRun as loadStoredRun, readRunView, RunLoadError } from '../publish/runs';
 import { assertPublicationId, assertRunId, assertStoryId, hashOf, PUBLICATION_ID, RUN_ID, StaleRevisionError, StoreError } from '../publish/store';
 import { defaultActor, ResolutionKind, WorkspaceError, WorkspaceService } from '../publish/workspace';
@@ -707,9 +708,11 @@ export function createApp(deps: ServerDeps) {
     const { storyId, runId } = run(req);
     res.json(readTraceabilityView(config.artifactRoot, storyId, runId));
   });
+  // The export summary describes the import profile (the V2 download), so it applies the same assumption-answer rule.
+  const exportAssumptions = (storyId: number, runId: string) => assumptionNotesReader(() => readAssumptionGaps(config, workspaces, storyId, runId));
   api.get('/stories/:storyId/runs/:runId/workspace/export', (req, res) => {
     const { storyId, runId } = run(req);
-    const { csv: _csv, ...summary } = buildAdoExport(workspaces.require(storyId, runId).cases);
+    const { csv: _csv, ...summary } = buildAdoExport(workspaces.require(storyId, runId).cases, { assumptions: exportAssumptions(storyId, runId) });
     res.json(summary);
   });
   api.get('/stories/:storyId/runs/:runId/workspace/export.csv', (req, res) => {
@@ -718,7 +721,7 @@ export function createApp(deps: ServerDeps) {
     const profile = req.query.profile;
     if (profile !== undefined && profile !== 'import') throw new HttpError(400, 'Unknown export profile.');
     const areaPath = profile === 'import' ? resolveStoryTarget({ targets: config.targets, evidence: readProjectEvidence(config.artifactRoot, storyId), selection: null }).project : null;
-    const result = buildAdoExport(workspaces.require(storyId, runId).cases, areaPath ? { importProfile: { areaPath } } : {});
+    const result = buildAdoExport(workspaces.require(storyId, runId).cases, areaPath ? { importProfile: { areaPath }, assumptions: exportAssumptions(storyId, runId) } : {});
     if (result.included.length === 0) throw new HttpError(409, 'No approved case can be exported.', 'nothing-to-export');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');

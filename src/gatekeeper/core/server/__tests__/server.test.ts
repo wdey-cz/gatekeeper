@@ -15,7 +15,7 @@ import { AdoClient } from '../../../../utils/ado/adoClient';
 import type { TestManagementConfig } from '../../../../utils/ado/testManagementConfig';
 import { FAKE_PAT, json, type RecordedRequest } from '../../../../utils/ado/__tests__/fakeAdo';
 import type { ClaudeRunOutcome, ClaudeRunRequest } from '../../runtime/claude';
-import { majorFinding, validDesign, validReview } from '../../__tests__/fixtures/design';
+import { ASSUMPTION_REACHABLE, assumptionRunOptions, majorFinding, validDesign, validReview } from '../../__tests__/fixtures/design';
 import { act, executionDesign, pcase, plannerOutput, readAction } from '../../__tests__/fixtures/execution';
 import { outcome, scripted as scriptedBase, slow } from '../../__tests__/fixtures/fakeClaude';
 import { ACTOR, adaptScript, FakeWriter, PublishFake, RUN_A, RUN_B, SELECTED_SUITE, STORY, writeRun, type Json } from '../../__tests__/fixtures/publishFakes';
@@ -86,7 +86,8 @@ async function start(opts: Opts = {}) {
       if (method !== 'GET' && o.csrf !== false) headers['x-sm1-csrf'] = SECRETS.csrf;
       if (method !== 'GET' && o.origin !== null) headers.Origin = o.origin ?? origin;
       const data = body === undefined ? undefined : JSON.stringify(body);
-      if (data) headers['Content-Type'] = 'application/json';
+      // Content-Length frames the body for every method (Node does not chunk a DELETE body on its own).
+      if (data) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = String(Buffer.byteLength(data)); }
       const req = http.request({ host: '127.0.0.1', port, path: p, method, headers }, (res) => {
         let text = '';
         res.setEncoding('utf8');
@@ -3499,4 +3500,70 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     assert.equal((await s.raw('GET', `${base}/${id}/playwright-report.pdf`)).status, 200);
   });
 
+});
+
+describe('Review routes: assumption answers (answer, clear) and the export of answers', () => {
+  const base = `/api/stories/${STORY}/runs/${RUN_A}/review`;
+  const gapOf = (v: Json, id: string) => v.gaps.find((g: Json) => g.gapId === id);
+  const assumptionsOf = (v: Json, id: string) => v.cases.find((c: Json) => c.localCaseId === id).assumptions;
+
+  it('clears an answer with DELETE: strict body, revision check, the same story and run scope, and an intact audit', async () => {
+    const s = await start();
+    writeRun(s.config, RUN_A, assumptionRunOptions());
+    writeRun(s.config, RUN_B, assumptionRunOptions());
+    let v = await s.ok('GET', base);
+    assert.deepEqual(assumptionsOf(v, 'TC-004'), [{ text: ASSUMPTION_REACHABLE, gapId: 'GAP-A-02', answered: false }]);
+    v = await s.ok('POST', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: v.gapsRevision, answer: 'Yes, from the main navigation.' });
+    assert.equal(assumptionsOf(v, 'TC-001')[0].answered, true);
+    assert.equal(assumptionsOf(v, 'TC-004')[0].answered, true);
+    const rev = v.gapsRevision;
+    const staleRes = await s.raw('DELETE', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: rev - 1 });
+    assert.equal(staleRes.json?.code, 'stale', `${staleRes.status} ${staleRes.text.slice(0, 300)}`);
+    for (const b of [{}, { expectedRevision: rev, answer: '' }, { expectedRevision: -1 }]) assert.equal((await s.raw('DELETE', `${base}/gaps/GAP-A-02/answer`, b)).status, 400, JSON.stringify(b));
+    assert.equal((await s.raw('DELETE', `${base}/gaps/NOT-A-GAP/answer`, { expectedRevision: rev })).status, 400);
+    assert.equal((await s.raw('DELETE', `${base}/gaps/GAP-A-77/answer`, { expectedRevision: rev })).status, 404);
+    assert.equal((await s.raw('DELETE', `${base}/gaps/GAP-A-03/answer`, { expectedRevision: rev })).status, 409, 'nothing to clear');
+    assert.equal((await s.raw('DELETE', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: rev }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('DELETE', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: rev }, { origin: 'http://attacker.example' })).status, 403);
+    // Run B has its own record: clearing there does not reach run A, and run A's answer is untouched.
+    const other = `/api/stories/${STORY}/runs/${RUN_B}/review`;
+    assert.equal((await s.raw('DELETE', `${other}/gaps/GAP-A-02/answer`, { expectedRevision: (await s.ok('GET', other)).gapsRevision })).status, 409);
+    assert.equal(gapOf(await s.ok('GET', base), 'GAP-A-02').answer.text, 'Yes, from the main navigation.');
+    v = await s.ok('DELETE', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: rev });
+    assert.equal(v.gapsRevision, rev + 1);
+    assert.equal(gapOf(v, 'GAP-A-02').answer, null);
+    assert.deepEqual(gapOf(v, 'GAP-A-02').answerHistory.map((a: Json) => a.text), ['Yes, from the main navigation.']);
+    assert.equal(assumptionsOf(v, 'TC-001')[0].answered, false);
+    const audit = await s.ok('GET', `${base}/audit`);
+    assert.equal(audit.chainValid, true);
+    assert.equal(audit.entries.at(-1).action, 'gap-answer-cleared');
+  });
+
+  it('answers leave case approvals, content and coverage alone; the import export carries them, the plain export does not change', async () => {
+    const s = await start();
+    let w = await workspace(s, RUN_A, assumptionRunOptions());
+    w = await approveCase(s, w, 'TC-001');
+    w = await approveCase(s, w, 'TC-005');
+    const casesBefore = w.workspace.cases.map((c: Json) => [c.localCaseId, c.revision, c.contentHash, c.state]);
+    const plainBefore = (await s.raw('GET', `${runBase}/workspace/export.csv`)).text;
+    let v = await s.ok('GET', base);
+    const coverageBefore = v.coverage;
+    let csv = (await s.raw('GET', `${runBase}/workspace/export.csv?profile=import`)).text;
+    assert.match(csv, /<b>Assumption:<\/b> The widget page is reachable for a signed-in user\.<br><b>Answer:<\/b> Unanswered\./);
+    assert.match(csv, /<b>Assumption:<\/b> The size threshold for a large widget is not stated\.<br><b>Answer:<\/b> No matching analysis assumption\./);
+    assert.ok(!csv.includes('Test data exists.'), 'an assumption no exported case depends on is not written');
+    v = await s.ok('POST', `${base}/gaps/GAP-A-02/answer`, { expectedRevision: v.gapsRevision, answer: 'Yes, from the main navigation.' });
+    assert.deepEqual(v.coverage, coverageBefore, 'coverage is unchanged by an answer');
+    csv = (await s.raw('GET', `${runBase}/workspace/export.csv?profile=import`)).text;
+    assert.match(csv, /<b>Answer:<\/b> Yes, from the main navigation\./);
+    assert.equal((await s.raw('GET', `${runBase}/workspace/export.csv`)).text, plainBefore, 'the original export has no description column and is unchanged');
+    const after = await s.ok('GET', `${runBase}/workspace`);
+    assert.deepEqual(after.workspace.cases.map((c: Json) => [c.localCaseId, c.revision, c.contentHash, c.state]), casesBefore);
+    // An answer that names a local case ID would put it into Azure DevOps text: the case is left out of the import, with the reason.
+    await s.ok('POST', `${base}/gaps/GAP-A-03/answer`, { expectedRevision: v.gapsRevision, answer: 'As TC-004 shows, two seconds.' });
+    const summary = await s.ok('GET', `${runBase}/workspace/export`);
+    assert.deepEqual(summary.included, ['TC-005']);
+    assert.match(summary.skipped.find((x: Json) => x.localCaseId === 'TC-001').reason, /assumption answer.*TC-004/);
+    assert.equal(s.fake.requests.length, 0, 'no ADO request');
+  });
 });

@@ -83,6 +83,24 @@ function SuiteTreeView({ tree, selectedId, busy, onPick }: { tree: SuiteTree; se
   );
 }
 
+/**
+ * For a new case whose description carries assumptions and their Review answers: the description exactly as the plan will write it, shown as
+ * text (never as HTML). An answer changed in Review after this preview makes the plan stale; a new preview is needed.
+ */
+function PlannedDescription({ c }: { c: PubDetail['plan']['cases'][number] }) {
+  if (!c.assumptionsSha256) return null;
+  const html = String(c.create?.input.fields?.find((f) => f.name === 'System.Description')?.value ?? '');
+  if (!html) return null;
+  const text = html.replace(/<br\s*\/?>|<\/(p|li)>/g, '\n').replace(/<li>/g, '• ').replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\n{2,}/g, '\n').trim();
+  return (
+    <details data-testid={`planned-description-${c.localCaseId}`}>
+      <summary>Description as it will be written (includes assumption answers)</summary>
+      <pre className="text">{text}</pre>
+    </details>
+  );
+}
+
 /** Step 1: where the cases go. The person names the plan and a parent suite; Azure DevOps supplies the real names. */
 function Target({ ws, onChanged }: { ws: WS; onChanged: () => void }) {
   const { settings, resolved, runId, publishProject } = useApp();
@@ -230,7 +248,7 @@ function Plan({ pubId, selection, opts, setOpts, onUpdate }: { pubId: string; se
         {' '}Will create {w.createWorkItems}, update {w.extendWorkItems}, link {w.links}, add {w.suiteAssignments} to the suite{w.suiteCreation ? ', and create one suite' : ''}.</p>
       <table className="grid"><thead><tr><th>Case</th><th>Action</th><th>ADO case</th><th>Story link</th><th>Notes</th>{results && <th>Result</th>}</tr></thead><tbody>
         {plan.cases.map((c) => { const r = results?.cases.find((x) => x.localCaseId === c.localCaseId);
-          return <tr key={c.localCaseId}><td>{c.localCaseId} {c.title}</td><td><Badge kind={c.action === 'extend' ? 'warn' : 'info'}>{c.action}</Badge></td><td>{(r?.adoTestCaseIds.length ? r.adoTestCaseIds : c.adoTestCaseIds).join(', ') || '–'}</td><td>{c.relationship.status === 'unknown' ? 'no link will be created' : c.relationship.status}</td><td className="small">{c.notes.join('; ')}</td>{results && <td>{r ? `${r.outcome}, ${r.verification}` : 'pending'}</td>}</tr>; })}
+          return <tr key={c.localCaseId}><td>{c.localCaseId} {c.title}</td><td><Badge kind={c.action === 'extend' ? 'warn' : 'info'}>{c.action}</Badge></td><td>{(r?.adoTestCaseIds.length ? r.adoTestCaseIds : c.adoTestCaseIds).join(', ') || '–'}</td><td>{c.relationship.status === 'unknown' ? 'no link will be created' : c.relationship.status}</td><td className="small">{c.notes.join('; ')}<PlannedDescription c={c} /></td>{results && <td>{r ? `${r.outcome}, ${r.verification}` : 'pending'}</td>}</tr>; })}
       </tbody></table>
       {plan.notIncluded.length + plan.excluded.length > 0 && <p className="muted small">Not published: {[...plan.excluded, ...plan.notIncluded].map((x) => `${x.localCaseId} (${x.reason})`).join('; ')}</p>}
       {results && <Notice kind={results.status === 'complete' ? 'info' : 'warn'}>Publication {results.cancelled ? 'cancelled' : results.status}{results.suite.id ? `; suite ${results.suite.path} (ID ${results.suite.id})${results.suite.created ? ', created' : ''}` : ''}. {results.errors.join('; ')}</Notice>}

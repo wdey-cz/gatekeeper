@@ -5,6 +5,8 @@ import type { TestManagementConfig } from '../../../utils/ado/testManagementConf
 import { parseTestSteps } from '../ado/steps';
 import { ADO_TOOL_PREFIX, type GatekeeperConfig } from '../config';
 import { buildDescriptionHtml, buildStepsXml, INVERSE_REL, MCP_LINK_TYPE, workItemIdFromUrl } from './adoFormat';
+import { assumptionNotesReader, assumptionNotesSha256, readAssumptionGaps } from './assumptions';
+import type { AssumptionNote } from '../review/derive';
 import { checkRecordProject, ProjectBindingError } from '../../projects/context';
 import { CONVENTION_FIELDS } from './conventions';
 import { legacyPublicationKey, provenanceAuthor, publicationIdentity } from './identity';
@@ -52,6 +54,11 @@ export const PlanCase = z.object({
   }),
   suiteAssignment: z.enum(['add', 'already-present', 'after-suite-creation']),
   notes: z.array(z.string()),
+  /**
+   * A new case with assumption dependencies: the hash of its dependencies, the analysis assumptions they match and the Review answers its
+   * description carries. Apply refuses the plan when the current answers differ (the preview is stale). Absent on other cases and older plans.
+   */
+  assumptionsSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 export type PlanCase = z.infer<typeof PlanCase>;
 
@@ -322,6 +329,9 @@ export class PublicationPlanner {
     };
     const omittedFields = new Map<string, Set<string>>();
     const omit = (field: string, why: string): void => { omittedFields.set(field, (omittedFields.get(field) ?? new Set()).add(why)); };
+    // The assumption answers recorded in Review, written into each new case's description. Read once, only when a new case depends on an assumption.
+    const notesOf = assumptionNotesReader(() => readAssumptionGaps(config, workspaces, input.storyId, runId));
+    const caseNotes = new Map<string, AssumptionNote[]>();
 
     for (const wc of [...approvedCases, ...ws.cases.filter((c) => c.state === 'Published')]) {
       const { key, marker: ownMarker } = identityOf(wc.localCaseId);
@@ -369,8 +379,16 @@ export class PublicationPlanner {
         if (sameTitle.length) warnings.push(`${wc.localCaseId}: a case with the same title was published from another run (ADO ${sameTitle.map((e) => e.adoTestCaseId).join(', ')}) with different content. Publishing creates a separate case; exclude this one if it is the same test.`);
         if (c.title.length > 255) block('field-invalid', `${wc.localCaseId}: the title exceeds 255 characters.`, wc.localCaseId);
         blockLocalReferences(wc.localCaseId, localCaseReferences(c, 'create'), 'create');
-        const fields = this.createFields(wc, run, conventions, marker, { author, storyId: input.storyId, generationRunId: runId, localCaseId: wc.localCaseId, caseRevision: wc.revision, contentHash: wc.contentHash, publicationId: 'PENDING' }, omit);
-        cases.push({ ...base, action: 'create', adoTestCaseIds: [], create: { tool: WRITE_TOOL, input: { action: 'create', project: tmConfig.project, workItemType: 'Test Case', fields } }, relationship: relFor([], true), suiteAssignment: destination.mode === 'new' ? 'after-suite-creation' : 'add' });
+        let notes: AssumptionNote[];
+        try { notes = notesOf(c.assumptionDependencies); } catch (error) {
+          block('assumption-answers', `${wc.localCaseId}: the assumption answers recorded in Review cannot be read, so its description cannot be built: ${(error as Error).message}`, wc.localCaseId);
+          continue;
+        }
+        const answerRefs = [...new Set(notes.flatMap((n) => (n.answer ? localReferencesIn(n.answer) : [])))];
+        if (answerRefs.length) block('local-reference', `${wc.localCaseId}: an assumption answer recorded in Review would publish local case reference(s) ${answerRefs.join(', ')}, which do not exist in Azure DevOps. Change the answer in Review (Requirement coverage), then create a new preview.`, wc.localCaseId);
+        caseNotes.set(wc.localCaseId, notes);
+        const fields = this.createFields(wc, run, conventions, marker, { author, storyId: input.storyId, generationRunId: runId, localCaseId: wc.localCaseId, caseRevision: wc.revision, contentHash: wc.contentHash, publicationId: 'PENDING' }, omit, notes);
+        cases.push({ ...base, action: 'create', adoTestCaseIds: [], create: { tool: WRITE_TOOL, input: { action: 'create', project: tmConfig.project, workItemType: 'Test Case', fields } }, relationship: relFor([], true), suiteAssignment: destination.mode === 'new' ? 'after-suite-creation' : 'add', ...(notes.length ? { assumptionsSha256: assumptionNotesSha256(notes) } : {}) });
         if (!rel || !mcpLinkType) block('relationship-unknown', `${wc.localCaseId}: no story relationship convention was established from existing cases and no usable default is configured (SM1_DEFAULT_LINK_TYPE); ${simplified ? 'the new case will be published WITHOUT a link to the story, and no link will be created' : 'the new case could not be linked'}.`, wc.localCaseId);
         continue;
       }
@@ -430,7 +448,7 @@ export class PublicationPlanner {
       // Provenance names the publication; rebuild the description now that the ID is known.
       const wc = ws.cases.find((x) => x.localCaseId === pc.localCaseId)!;
       const fields = (pc.create.input.fields as Array<z.infer<typeof FieldValue>>).map((f) => (f.name === 'System.Description'
-        ? { ...f, value: buildDescriptionHtml(wc.case, { author, storyId: input.storyId, generationRunId: runId, localCaseId: pc.localCaseId, caseRevision: pc.caseRevision, contentHash: pc.contentHash, publicationId }) }
+        ? { ...f, value: buildDescriptionHtml(wc.case, { author, storyId: input.storyId, generationRunId: runId, localCaseId: pc.localCaseId, caseRevision: pc.caseRevision, contentHash: pc.contentHash, publicationId }, caseNotes.get(pc.localCaseId) ?? []) }
         : f));
       pc.create.input = { ...pc.create.input, fields };
     }
@@ -531,12 +549,12 @@ export class PublicationPlanner {
     return [...new Set(CONVENTION_FIELDS.map((x) => sm1[x] ?? x))];
   }
 
-  private createFields(wc: WorkingCase, run: LoadedRun, conv: FieldConventions, marker: string, prov: Parameters<typeof buildDescriptionHtml>[1], omit: (field: string, why: string) => void): Array<z.infer<typeof FieldValue>> {
+  private createFields(wc: WorkingCase, run: LoadedRun, conv: FieldConventions, marker: string, prov: Parameters<typeof buildDescriptionHtml>[1], omit: (field: string, why: string) => void, notes: readonly AssumptionNote[]): Array<z.infer<typeof FieldValue>> {
     const c = wc.case;
     const fields: Array<z.infer<typeof FieldValue>> = [
       { name: 'System.Title', value: c.title },
       { name: 'Microsoft.VSTS.TCM.Steps', value: buildStepsXml(c.steps) },
-      { name: 'System.Description', value: buildDescriptionHtml(c, prov), format: 'Html' },
+      { name: 'System.Description', value: buildDescriptionHtml(c, prov, notes), format: 'Html' },
       { name: 'Microsoft.VSTS.Common.Priority', value: c.priority },
     ];
     const area = mostCommon(conv, 'System.AreaPath');

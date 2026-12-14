@@ -150,14 +150,16 @@ test('Requirement coverage is read only; Covered, Not confirmed and Uncovered st
   const cov = page.getByTestId('coverage');
   await expect(cov.getByRole('columnheader')).toHaveText(['Requirement ID', 'Description', 'Linked test cases', 'Coverage status']);
   await expect(page.getByTestId('coverage-pie')).toBeVisible();
-  await expect(cov.getByText(/gap/i)).toHaveCount(0);
+  // Gaps other than analysis assumptions are not shown in coverage; assumptions can be answered here (below).
+  await expect(cov).not.toContainText(/GAP-[QUCFW]-\d+/);
   const { summary, rows } = (await reviewOf(page)).coverage as { summary: { total: number; covered: number; notConfirmed: number; uncovered: number; percent: number | null }; rows: Array<{ requirementId: string; status: string }> };
   await expect(page.getByTestId('coverage-percent')).toHaveText(summary.percent === null ? 'No requirements in scope' : `${summary.percent}% covered`);
   await expect(page.getByTestId('coverage-counts')).toContainText(`${summary.covered} covered · ${summary.notConfirmed} not confirmed · ${summary.uncovered} uncovered`);
   await expect(cov.locator('tbody tr')).toHaveCount(rows.length);
-  // Read only: nothing to type, answer, resolve or approve, and no findings panel.
-  await expect(cov.getByRole('textbox')).toHaveCount(0);
-  await expect(cov.getByRole('button', { name: /answer|resolve|approve|save/i })).toHaveCount(0);
+  // The coverage itself is read only: the only inputs and buttons are those of assumption answers, and there is no findings panel.
+  await expect(cov.getByRole('textbox')).toHaveCount(await cov.locator('.assumption textarea').count());
+  await expect(cov.getByRole('button', { name: /resolve|approve/i })).toHaveCount(0);
+  await expect(cov.getByRole('button', { name: /answer|save/i })).toHaveCount(await cov.locator('.assumption').getByRole('button', { name: /answer|save/i }).count());
   await expect(page.getByTestId('findings')).toHaveCount(0);
   const labels: Record<string, string> = { covered: 'Covered', 'not-confirmed': 'Not confirmed', uncovered: 'Uncovered', 'out-of-scope': 'Out of scope' };
   for (const r of rows) {
@@ -242,3 +244,191 @@ test('Test cases offers an Azure DevOps import export with its count, the cases 
   expect((await page.request.get(`${base}/export.csv?profile=bogus`)).status()).toBe(400);
 });
 
+
+// ------------------------------------------------------------------------------------------------ assumptions answered under Requirement coverage
+
+// Run D (fixture): GAP-A-01 no case depends on, GAP-A-02 shared by TC-001 and TC-004, GAP-A-03 only TC-001 repeats; TC-005 has a dependency that
+// matches no assumption. Every test starts by clearing the answers through the API, so the tests do not depend on each other's state.
+const RUN_D = '20251231T000000Z-dddddd';
+const API_D = `/api/stories/1001/runs/${RUN_D}`;
+const ORIGIN = `http://127.0.0.1:${process.env.SM1_E2E_PORT ?? 5320}`;
+const LONG_ANSWER = `Confirmed with the product owner: ${'the signed-in reviewer reaches the widget page from the main navigation without any extra permission '.repeat(4)}ReallyLongUnbrokenIdentifierWithoutSpaces_${'x'.repeat(80)}.`;
+type ReviewD = {
+  gapsRevision: number; gaps: Array<{ gapId: string; kind: string; affectedCaseIds: string[]; answer: { text: string } | null }>;
+  cases: Array<{ localCaseId: string; assumptions: Array<{ text: string; gapId: string | null; answered: boolean }> }>;
+  coverage: { rows: Array<{ requirementId: string; status: string; cases: Array<{ localCaseId: string }> }> };
+};
+const reviewD = async (page: Page) => (await (await page.request.get(`${API_D}/review`)).json()) as ReviewD;
+const writeHeaders = async (page: Page) => { const s = (await (await page.request.get('/api/session')).json()) as { csrfHeader: string; csrfToken: string }; return { [s.csrfHeader]: s.csrfToken, Origin: ORIGIN }; };
+/** Answers (or, with null, clears) an assumption through the API, as another person would. */
+async function apiAnswer(page: Page, gapId: string, text: string | null): Promise<void> {
+  const v = await reviewD(page);
+  const headers = await writeHeaders(page);
+  const r = text === null
+    ? await page.request.delete(`${API_D}/review/gaps/${gapId}/answer`, { headers, data: { expectedRevision: v.gapsRevision } })
+    : await page.request.post(`${API_D}/review/gaps/${gapId}/answer`, { headers, data: { expectedRevision: v.gapsRevision, answer: text } });
+  expect(r.status(), await r.text()).toBe(200);
+}
+const workspaceD = async (page: Page) => ((await (await page.request.get(`${API_D}/workspace`)).json()) as { workspace: { cases: Array<{ localCaseId: string; state: string; revision: number; contentHash: string }> } | null }).workspace;
+const sections = (page: Page) => page.getByRole('navigation', { name: 'Review sections' });
+const caseItem = (page: Page, id: string) => page.locator('[data-testid=case-list] .item', { hasText: id });
+const selectCase = (page: Page, id: string) => caseItem(page, id).locator('.itembtn').click();
+const shots = (page: Page, name: string) => page.screenshot({ path: `test-results/ui2-assumptions/${name}.png`, fullPage: true });
+
+async function openD(page: Page, tab: 'Test cases' | 'Requirement coverage'): Promise<void> {
+  await signIn(page);
+  for (const g of (await reviewD(page)).gaps.filter((x) => x.kind === 'assumption' && x.answer)) await apiAnswer(page, g.gapId, null);
+  await nav(page, 'Review');
+  await page.getByTestId('review-story-1001').getByRole('button', { name: 'Review' }).click();
+  await page.getByRole('combobox', { name: 'Run' }).selectOption(RUN_D);
+  const start = page.getByRole('button', { name: 'Start review' });
+  await expect(start.or(page.getByTestId('case-list'))).toBeVisible();
+  if (await start.isVisible()) await start.click();
+  await expect(page.locator('[data-testid=case-list] .item').first()).toBeVisible();
+  if (tab === 'Requirement coverage') await sections(page).getByRole('button', { name: 'Requirement coverage' }).click();
+}
+const rowStatuses = (page: Page) => page.getByTestId('coverage').locator('tbody tr[data-target]').evaluateAll((rs) => rs.map((r) => `${r.getAttribute('data-target')}:${r.getAttribute('data-status')}`));
+
+test('assumptions appear under each requirement whose linked cases depend on them, Covered rows included, and the rest below the table', async ({ page }) => {
+  await openD(page, 'Requirement coverage');
+  const v = await reviewD(page);
+  const cov = page.getByTestId('coverage');
+  const gaps = v.gaps.filter((g) => g.kind === 'assumption');
+  const casesOf = new Map(gaps.map((g) => [g.gapId, new Set([...g.affectedCaseIds, ...v.cases.filter((c) => c.assumptions.some((a) => a.gapId === g.gapId)).map((c) => c.localCaseId)])]));
+  const expectedOf = (r: ReviewD['coverage']['rows'][number]) => gaps.filter((g) => r.cases.some((c) => casesOf.get(g.gapId)!.has(c.localCaseId))).map((g) => g.gapId);
+  for (const r of v.coverage.rows) {
+    const row = cov.locator(`tr[data-target="${r.requirementId}"]`);
+    await expect(row.locator('[data-gap]')).toHaveCount(expectedOf(r).length);
+    for (const id of expectedOf(r)) await expect(row.getByTestId(`assumption-${id}`)).toContainText('Unanswered');
+  }
+  expect(await cov.locator('tbody [data-gap="GAP-A-02"]').count()).toBeGreaterThan(1); // shared by cases of several requirements
+  const covered = v.coverage.rows.filter((r) => r.status === 'covered' && expectedOf(r).length > 0);
+  expect(covered.length).toBeGreaterThan(0);
+  await expect(cov.locator(`tr[data-target="${covered[0].requirementId}"]`).getByText('Assumptions affecting associated test cases')).toBeVisible();
+  const unlinked = page.getByTestId('unlinked-assumptions');
+  await expect(unlinked.getByRole('heading', { name: 'Assumptions not linked to a requirement' })).toBeVisible();
+  await expect(unlinked.locator('[data-gap]')).toHaveCount(1);
+  await expect(unlinked.getByTestId('assumption-GAP-A-01')).toContainText('Test data exists.');
+  await expect(cov.getByText('Answering this assumption does not change requirement coverage or test case content.').first()).toBeVisible();
+  await shots(page, '1-coverage-unanswered');
+});
+
+test('saving an answer updates every place it is shown and removes only that assumption from the case warnings; approval and coverage are unchanged', async ({ page }) => {
+  await openD(page, 'Test cases');
+  if (!((await caseItem(page, 'TC-001').textContent()) ?? '').includes('Approved')) {
+    await page.getByLabel('Select TC-001').check();
+    await page.getByRole('button', { name: 'Approve selected (1)' }).click();
+    await expect(caseItem(page, 'TC-001')).toContainText('Approved');
+  }
+  const wsBefore = (await workspaceD(page))!.cases.map((c) => [c.localCaseId, c.state, c.revision, c.contentHash]);
+  await selectCase(page, 'TC-001');
+  const warn = page.getByTestId('case-assumptions');
+  await expect(warn.getByTestId('case-assumption')).toHaveCount(2);
+  await sections(page).getByRole('button', { name: 'Requirement coverage' }).click();
+  const cov = page.getByTestId('coverage');
+  const statuses = await rowStatuses(page);
+  const first = cov.locator('tbody [data-gap="GAP-A-02"]').first();
+  await first.getByRole('textbox').fill(LONG_ANSWER);
+  await first.getByRole('button', { name: 'Save answer' }).click();
+  const all = cov.locator('[data-gap="GAP-A-02"]');
+  for (let i = 0; i < (await all.count()); i += 1) {
+    await expect(all.nth(i)).toHaveAttribute('data-answered', 'yes');
+    await expect(all.nth(i)).toContainText('Answered');
+    await expect(all.nth(i).getByTestId('assumption-answer')).toContainText('Confirmed with the product owner');
+  }
+  await expect(cov.locator('[data-gap="GAP-A-03"]').first()).toHaveAttribute('data-answered', 'no');
+  expect(await rowStatuses(page)).toEqual(statuses);
+  await shots(page, '2-coverage-answered-long');
+  // Back to the test cases: the selection is kept, the answered assumption is no longer outstanding, the other one is.
+  await sections(page).getByRole('button', { name: /^Test cases/ }).click();
+  await expect(page.getByTestId('case-detail')).toContainText('TC-001');
+  await expect(warn.getByTestId('case-assumption')).toHaveCount(1);
+  await expect(warn).toContainText('widgets RENDER within two seconds.');
+  await expect(warn).not.toContainText('reachable for a signed-in user');
+  await shots(page, '3-case-one-outstanding');
+  await selectCase(page, 'TC-004');
+  await expect(page.getByTestId('case-assumptions')).toHaveCount(0); // its only assumption is answered
+  await selectCase(page, 'TC-005');
+  await expect(page.getByTestId('case-assumptions')).toContainText('The size threshold for a large widget is not stated.');
+  await expect(page.getByTestId('case-assumptions')).toContainText('No matching analysis assumption. Cannot be answered here.');
+  await expect(page.getByTestId('case-assumptions').getByRole('button')).toHaveCount(0);
+  await expect(caseItem(page, 'TC-001')).toContainText('Approved');
+  expect((await workspaceD(page))!.cases.map((c) => [c.localCaseId, c.state, c.revision, c.contentHash])).toEqual(wsBefore);
+});
+
+test('an answer can be edited and cleared; clearing restores the warnings everywhere and keeps the approval', async ({ page }) => {
+  await openD(page, 'Requirement coverage');
+  const wsBefore = (await workspaceD(page))!.cases.map((c) => [c.localCaseId, c.state, c.revision, c.contentHash]);
+  const cov = page.getByTestId('coverage');
+  const statuses = await rowStatuses(page);
+  const first = cov.locator('tbody [data-gap="GAP-A-02"]').first();
+  await first.getByRole('textbox').fill('Reachable from the main navigation.');
+  await first.getByRole('button', { name: 'Save answer' }).click();
+  await expect(first).toHaveAttribute('data-answered', 'yes');
+  // Edit under another requirement: every instance shows the new answer.
+  const last = cov.locator('tbody [data-gap="GAP-A-02"]').last();
+  await last.getByRole('button', { name: 'Edit answer' }).click();
+  await expect(last.getByRole('textbox')).toHaveValue('Reachable from the main navigation.');
+  await last.getByRole('textbox').fill('Reachable from the main navigation and from a direct link.');
+  await last.getByRole('button', { name: 'Save answer' }).click();
+  await expect(first.getByTestId('assumption-answer')).toContainText('and from a direct link.');
+  await expect(cov.getByText('Reachable from the main navigation.', { exact: true })).toHaveCount(0);
+  // Clearing needs a deliberate confirmation, then every instance is unanswered again.
+  await last.getByRole('button', { name: 'Clear answer' }).click();
+  await expect(last.getByTestId('confirm-clear')).toBeVisible();
+  await shots(page, '4-confirm-clear');
+  await last.getByRole('button', { name: 'Confirm clear' }).click();
+  const all = cov.locator('[data-gap="GAP-A-02"]');
+  for (let i = 0; i < (await all.count()); i += 1) await expect(all.nth(i)).toHaveAttribute('data-answered', 'no');
+  expect(await rowStatuses(page)).toEqual(statuses);
+  const gap = (await reviewD(page)).gaps.find((g) => g.gapId === 'GAP-A-02')!;
+  expect(gap.answer).toBeNull();
+  await sections(page).getByRole('button', { name: /^Test cases/ }).click();
+  await selectCase(page, 'TC-004');
+  await expect(page.getByTestId('case-assumptions')).toContainText('The widget page is reachable for a signed-in user.');
+  await selectCase(page, 'TC-001');
+  await expect(page.getByTestId('case-assumptions').getByTestId('case-assumption')).toHaveCount(2);
+  expect((await workspaceD(page))!.cases.map((c) => [c.localCaseId, c.state, c.revision, c.contentHash])).toEqual(wsBefore);
+});
+
+test('a stale revision shows an error, reloads the latest answers and keeps the unsaved text; empty and over-long answers cannot be saved', async ({ page }) => {
+  await openD(page, 'Requirement coverage');
+  const cov = page.getByTestId('coverage');
+  // Someone else answers another assumption after this page loaded.
+  await apiAnswer(page, 'GAP-A-02', 'Answered in another window.');
+  const ctl = cov.locator('tbody [data-gap="GAP-A-03"]').first();
+  await ctl.getByRole('textbox').fill('My draft for the render time.');
+  await ctl.getByRole('button', { name: 'Save answer' }).click();
+  await expect(ctl.getByRole('alert')).toContainText('changed the assumption answers since this page loaded');
+  await expect(ctl.getByRole('textbox')).toHaveValue('My draft for the render time.');
+  await expect(cov.locator('tbody [data-gap="GAP-A-02"]').first().getByTestId('assumption-answer')).toContainText('Answered in another window.');
+  await ctl.getByRole('button', { name: 'Save answer' }).click();
+  await expect(ctl).toHaveAttribute('data-answered', 'yes');
+  await expect(ctl.getByRole('alert')).toHaveCount(0);
+  // Limits.
+  const unlinked = page.getByTestId('unlinked-assumptions').getByTestId('assumption-GAP-A-01');
+  const save = unlinked.getByRole('button', { name: 'Save answer' });
+  await expect(save).toBeDisabled();
+  await unlinked.getByRole('textbox').fill('   ');
+  await expect(save).toBeDisabled();
+  await unlinked.getByRole('textbox').fill('x'.repeat(1001));
+  await expect(unlinked.getByTestId('answer-count')).toHaveText('1001 / 1000');
+  await expect(save).toBeDisabled();
+  await unlinked.getByRole('textbox').fill('x'.repeat(1000));
+  await expect(save).toBeEnabled();
+  await unlinked.getByRole('textbox').fill('');
+  const v = await reviewD(page);
+  const headers = await writeHeaders(page);
+  for (const answer of ['', 'x'.repeat(1001)]) expect((await page.request.post(`${API_D}/review/gaps/GAP-A-01/answer`, { headers, data: { expectedRevision: v.gapsRevision, answer } })).status()).toBe(400);
+});
+
+test('"Answer under Requirement coverage" on a test case opens the assumption and puts the cursor in its answer', async ({ page }) => {
+  await openD(page, 'Test cases');
+  await selectCase(page, 'TC-004');
+  await page.getByTestId('case-assumptions').getByRole('button', { name: 'Answer under Requirement coverage' }).click();
+  await expect(sections(page).getByRole('button', { name: 'Requirement coverage' })).toHaveAttribute('aria-current', 'page');
+  const focused = page.locator('[data-gap="GAP-A-02"] textarea:focus');
+  await expect(focused).toHaveCount(1);
+  await expect(focused).toBeInViewport();
+  await shots(page, '5-navigated');
+});

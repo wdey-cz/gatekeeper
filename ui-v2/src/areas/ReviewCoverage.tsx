@@ -1,12 +1,17 @@
-import { useState } from 'react';
-import type { CoverageData, CoverageRowView } from '../api';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { CaseIndicatorView, CoverageData, CoverageRowView, GapView, ReviewView } from '../api';
 import { Badge, Notice } from '../components';
+import { AssumptionAnswer } from './AssumptionAnswer';
 
 /**
- * Requirement coverage (Review redesign, Stages R5 and R7): read only. Rows come from the stored requirement-to-case map and nothing is
+ * Requirement coverage (Review redesign, Stages R5 and R7). Rows come from the stored requirement-to-case map and nothing is
  * recalculated here. Coverage means a requirement is mapped to a test case; it says nothing about whether the case can be executed.
  * Three states with different meanings and different follow-up: Covered (a reliable mapping exists), Not confirmed (a mapping exists but
  * needs confirming) and Uncovered (nothing is mapped). Not confirmed is never drawn or labelled as Uncovered.
+ *
+ * Assumptions (GAP-A gaps) can be answered here. An assumption is shown under every requirement whose linked test cases depend on it (the
+ * cases the gap names, or whose current content the backend matched to it): an inferred association through those cases, never a claim that
+ * the requirement raised the assumption. Assumptions that reach no row are listed below the table. Answers never change the coverage status.
  */
 
 type Filter = 'all' | 'uncovered' | 'not-confirmed';
@@ -47,9 +52,42 @@ function Pie({ covered, notConfirmed, uncovered }: { covered: number; notConfirm
   );
 }
 
-export function ReviewCoverage({ coverage }: { coverage: CoverageData }) {
+/** What the coverage view needs to answer assumptions; absent, the table is shown without them. */
+export interface AssumptionContext {
+  gaps: GapView[]; cases: CaseIndicatorView[]; revision: number; base: string;
+  onView: (v: ReviewView) => void; onReload: () => Promise<void>;
+  /** Set by "Answer under Requirement coverage" on a test case: the gap to bring into view. */
+  focus: { gapId: string; nonce: number } | null;
+}
+
+/** The DOM id of one assumption control (one per row it appears under, or the unlinked list). */
+export const assumptionAnchor = (where: string, gapId: string): string => `assumption-${where}-${gapId}`;
+
+export function ReviewCoverage({ coverage, assumptions }: { coverage: CoverageData; assumptions?: AssumptionContext }) {
   const [filter, setFilter] = useState<Filter>('all');
-  if (!coverage.available) return <div className="panel stack" data-testid="coverage"><h2>Requirement coverage</h2><Notice kind="warn">{coverage.reason}</Notice></div>;
+  const gaps = useMemo(() => (assumptions?.gaps ?? []).filter((g) => g.kind === 'assumption'), [assumptions?.gaps]);
+  // The cases of each assumption gap: those the gap names, plus those whose current content the backend matched to it.
+  const casesOf = useMemo(() => {
+    const m = new Map(gaps.map((g) => [g.gapId, new Set(g.affectedCaseIds)]));
+    for (const c of assumptions?.cases ?? []) for (const a of c.assumptions) if (a.gapId && m.has(a.gapId)) m.get(a.gapId)!.add(c.localCaseId);
+    return m;
+  }, [gaps, assumptions?.cases]);
+  const underRow = (r: CoverageRowView): GapView[] => gaps.filter((g) => r.cases.some((c) => casesOf.get(g.gapId)!.has(c.localCaseId)));
+  const unlinked = coverage.available ? gaps.filter((g) => !coverage.rows.some((r) => underRow(r).includes(g))) : gaps;
+  // The first place a focused gap is shown: a row in table order, else the unlinked list.
+  const focusRow = assumptions?.focus ? coverage.rows.find((r) => underRow(r).some((g) => g.gapId === assumptions.focus!.gapId)) ?? null : null;
+  useEffect(() => { if (assumptions?.focus && focusRow && filter !== 'all' && !(focusRow.inScope && focusRow.status === filter)) setFilter('all'); }, [assumptions?.focus?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  const control = (g: GapView, where: string, focused: boolean) => assumptions && (
+    <AssumptionAnswer key={`${where}-${g.gapId}`} gap={g} base={assumptions.base} revision={assumptions.revision} onView={assumptions.onView} onReload={assumptions.onReload}
+      anchor={assumptionAnchor(where, g.gapId)} focusNonce={focused ? assumptions.focus!.nonce : undefined} />
+  );
+  if (!coverage.available) {
+    return (
+      <div className="panel stack" data-testid="coverage"><h2>Requirement coverage</h2><Notice kind="warn">{coverage.reason}</Notice>
+        {unlinked.length > 0 && <UnlinkedAssumptions>{unlinked.map((g) => control(g, 'unlinked', assumptions?.focus?.gapId === g.gapId))}</UnlinkedAssumptions>}
+      </div>
+    );
+  }
   const { total, covered, notConfirmed, uncovered, percent } = coverage.summary;
   const rows = coverage.rows.filter((r) => filter === 'all' || (r.inScope && r.status === filter));
   return (
@@ -71,16 +109,38 @@ export function ReviewCoverage({ coverage }: { coverage: CoverageData }) {
         <thead><tr><th>Requirement ID</th><th>Description</th><th>Linked test cases</th><th>Coverage status</th></tr></thead>
         <tbody>
           {rows.length === 0 && <tr><td colSpan={4} className="muted">No requirements in this view.</td></tr>}
-          {rows.map((r) => (
-            <tr key={r.requirementId} data-target={r.requirementId} data-status={r.status}>
-              <td><strong>{r.requirementId}</strong></td>
-              <td>{r.requirement ?? <span className="muted">Not available</span>}</td>
-              <td><Cases row={r} /></td>
-              <td><Badge kind={STATUS[r.status].kind}>{STATUS[r.status].label}</Badge>{r.status === 'not-confirmed' && <div className="muted small">Mapped, needs confirming</div>}</td>
-            </tr>
-          ))}
+          {rows.map((r) => {
+            const here = underRow(r);
+            return (
+              <tr key={r.requirementId} data-target={r.requirementId} data-status={r.status}>
+                <td><strong>{r.requirementId}</strong></td>
+                <td>
+                  {r.requirement ?? <span className="muted">Not available</span>}
+                  {assumptions && here.length > 0 && (
+                    <div className="assumption-list" data-testid={`row-assumptions-${r.requirementId}`}>
+                      <div className="small muted">Assumptions affecting associated test cases</div>
+                      {here.map((g) => control(g, r.requirementId, focusRow?.requirementId === r.requirementId && assumptions.focus?.gapId === g.gapId))}
+                    </div>
+                  )}
+                </td>
+                <td><Cases row={r} /></td>
+                <td><Badge kind={STATUS[r.status].kind}>{STATUS[r.status].label}</Badge>{r.status === 'not-confirmed' && <div className="muted small">Mapped, needs confirming</div>}</td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
+      {unlinked.length > 0 && <UnlinkedAssumptions>{unlinked.map((g) => control(g, 'unlinked', !focusRow && assumptions?.focus?.gapId === g.gapId))}</UnlinkedAssumptions>}
     </div>
+  );
+}
+
+function UnlinkedAssumptions({ children }: { children: ReactNode }) {
+  return (
+    <section className="stack" data-testid="unlinked-assumptions" aria-label="Assumptions not linked to a requirement">
+      <h3 className="small-h">Assumptions not linked to a requirement</h3>
+      <p className="hint">No test case linked to a requirement above depends on these assumptions, so they appear under no requirement. They can still be answered.</p>
+      {children}
+    </section>
   );
 }

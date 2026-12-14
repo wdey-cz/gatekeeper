@@ -54,11 +54,13 @@ export function newRepo(env: Record<string, string> = {}): { root: string; confi
  *   review null       the independent review failed: test_generation failed, so the run is failed and not reviewable
  *   statusReasons / adoProject / snapshot   explicit values for the run record
  */
-export function writeRun(config: Sm1Config, runId: string, opts: { design?: Json; review?: Json | null; status?: string; stage?: string; mutateDossier?: (d: Json) => void; statusReasons?: string[]; adoProject?: string | null; snapshot?: Json | null; coverageRules?: 1 | 2 } = {}): string {
+export function writeRun(config: Sm1Config, runId: string, opts: { design?: Json; review?: Json | null; status?: string; stage?: string; mutateDossier?: (d: Json) => void; mutateAnalysis?: (a: Json) => void; statusReasons?: string[]; adoProject?: string | null; snapshot?: Json | null; coverageRules?: 1 | 2 } = {}): string {
   const limits = loadConfig(TEST_TARGET_ENV, process.cwd()).limits;
   const dossier = harvestDossier(syntheticToolCalls(), { rootId: STORY, limits, target: TEST_TARGET, plan: TEST_PLAN, retrievedAt: '2026-01-01T00:00:00.000Z' });
   opts.mutateDossier?.(dossier as unknown as Json);
-  const analysis = validateAnalysis(validAnalysis(), dossier).analysis;
+  const rawAnalysis = validAnalysis();
+  opts.mutateAnalysis?.(rawAnalysis as Json);
+  const analysis = validateAnalysis(rawAnalysis, dossier).analysis;
   assert.ok(analysis);
   const dir = path.join(config.artifactRoot, String(STORY), runId);
   mkdirSync(dir, { recursive: true });

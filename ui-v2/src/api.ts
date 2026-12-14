@@ -224,7 +224,7 @@ export interface AdoTargetPreview { organization: string; project: string; planI
 export interface PubPlan {
   publicationId: string; storyId: number;
   destination: { planName: string; planId?: number; parentSuite: { id: number; path: string } | null; suite: { id: number; path: string } | null; proposedSuite: { name: string; parentPath: string } | null; blockers?: string[] };
-  cases: Array<{ localCaseId: string; title: string; action: string; adoTestCaseIds: number[]; relationship: { status: string; rel: string | null }; suiteAssignment: string; notes: string[]; extend: { adoTestCaseId: number } | null }>;
+  cases: Array<{ localCaseId: string; title: string; action: string; adoTestCaseIds: number[]; relationship: { status: string; rel: string | null }; suiteAssignment: string; notes: string[]; extend: { adoTestCaseId: number } | null; create?: { input: { fields?: Array<{ name: string; value: string | number }> } } | null; assumptionsSha256?: string }>;
   blockers: Array<{ code: string; message: string; localCaseId: string | null }>; warnings: string[];
   /** Set by the simplified (V2) policy: its decisions and the destination project's mandatory fields (see core/publish/policy.ts). */
   policy?: 'simplified';
@@ -305,7 +305,9 @@ export interface GapView {
   createdAt: string | null; updatedAt: string | null;
 }
 export type DataReadinessName = 'none' | 'blocked' | 'ready';
-export interface CaseIndicatorView { localCaseId: string; dataReadiness: DataReadinessName; requiredDataIds: string[]; missingDataIds: string[] }
+/** One assumption dependency of a case: the analysis assumption it repeats (null: none, it cannot be answered) and whether that has an answer now. */
+export interface CaseAssumptionView { text: string; gapId: string | null; answered: boolean }
+export interface CaseIndicatorView { localCaseId: string; dataReadiness: DataReadinessName; requiredDataIds: string[]; missingDataIds: string[]; assumptions: CaseAssumptionView[] }
 /** Playwright Tests workflow (Execute). Test data appears as names, descriptions and supplied status only; no value is ever part of it. */
 export interface PlannerAttemptView {
   attemptId: string; status: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'; environment: string; startedAt: string; endedAt: string | null; durationMs: number | null;

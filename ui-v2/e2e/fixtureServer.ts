@@ -10,7 +10,7 @@ import { loadEnvironmentBrowserConfig } from '../../src/gatekeeper/core/browser/
 import type { McpHttpClient } from '../../src/gatekeeper/core/browser/mcpClient';
 import { loadConfig } from '../../src/gatekeeper/core/config';
 import type { ClaudeRunOutcome, ClaudeRunRequest } from '../../src/gatekeeper/core/runtime/claude';
-import { validDesign, validReview } from '../../src/gatekeeper/core/__tests__/fixtures/design';
+import { assumptionRunOptions, validDesign, validReview } from '../../src/gatekeeper/core/__tests__/fixtures/design';
 import { TEST_ENVIRONMENTS } from '../../src/gatekeeper/core/__tests__/fixtures/environments';
 import { act, executionDesign, pcase, readAction } from '../../src/gatekeeper/core/__tests__/fixtures/execution';
 import { outcome } from '../../src/gatekeeper/core/__tests__/fixtures/fakeClaude';
@@ -61,6 +61,10 @@ writeRun(config, RUN_A, { design: needsData(), review: validReview([duplicate, d
 writeRun(config, RUN_B);
 // A third run whose independent review failed: a failed run, shown on Generate with a retry and never offered to Review.
 writeRun(config, '20260103T000000Z-cccccc', { review: null });
+// An older complete run for answering assumptions under Requirement coverage (ui-v2/e2e/review.spec.ts): one assumption no case depends on,
+// one shared by TC-001 and TC-004, one only TC-001 repeats, and TC-005 with a dependency that matches no assumption. Older than run A, so no
+// other test's "newest run" changes.
+writeRun(config, '20251231T000000Z-dddddd', assumptionRunOptions());
 
 /** Answers every session at once, by stage. The planner names the cases it was asked to plan. */
 function fakeClaude(req: ClaudeRunRequest): Promise<ClaudeRunOutcome> {

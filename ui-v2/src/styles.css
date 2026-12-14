@@ -283,3 +283,15 @@ a:hover { color: var(--gk-navy); }
 .modal-backdrop { position: fixed; inset: 0; background: rgba(20, 30, 20, .55); display: flex; align-items: center; justify-content: center; z-index: 1000; }
 .modal { background: #fff; border-radius: 10px; padding: 1.5rem 1.75rem; width: min(34rem, 92vw); box-shadow: 0 10px 40px rgba(0, 0, 0, .3); display: grid; gap: .75rem; }
 .modal h2 { margin: 0; }
+
+/* Review: assumptions answered under Requirement coverage (shared state; answers never change coverage or cases). */
+.assumption-list { display: flex; flex-direction: column; gap: .45rem; margin-top: .5rem; max-width: 46rem; }
+.assumption { border: 1px solid var(--line); border-left: 4px solid var(--warn-line); border-radius: 4px; padding: .45rem .6rem; background: var(--panel); display: flex; flex-direction: column; gap: .3rem; overflow-wrap: anywhere; }
+.assumption.answered { border-left-color: var(--ok-line); }
+.assumption:focus-visible { outline: 2px solid var(--gk-focus); outline-offset: 1px; }
+.assumption-head { display: flex; align-items: center; gap: .35rem; }
+.assumption-text, .assumption-answer { white-space: pre-wrap; }
+.assumption .stack.tight { gap: .3rem; }
+.assumption .over { color: var(--bad); font-weight: 600; }
+.assumption-warnings { margin: .3rem 0 0; padding-left: 1.1rem; }
+.assumption-warnings li { margin-bottom: .25rem; overflow-wrap: anywhere; }

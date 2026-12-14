@@ -1,5 +1,7 @@
 import type { WorkingCase } from './workspace';
-import { localCaseReferences } from '../validation/testDesign';
+import { assumptionsHtml } from './adoFormat';
+import type { AssumptionNote } from '../review/derive';
+import { localCaseReferences, localReferencesIn } from '../validation/testDesign';
 
 /**
  * Stage 4: CSV of the approved test cases in the layout used to import test cases into Azure DevOps
@@ -22,14 +24,21 @@ export const EXPORT_COLUMNS = ['Work Item Type', 'Title', 'Test Step', 'Step Act
  * documented header list); without this profile the output is exactly the original export.
  */
 export const IMPORT_COLUMNS = ['ID', 'Work Item Type', 'Title', 'Test Step', 'Step Action', 'Step Expected', 'Area Path', 'Assigned To', 'State', 'Priority', 'Description'] as const;
-export interface ExportOptions { importProfile?: { areaPath: string } }
+/**
+ * `assumptions` gives a case's assumption dependencies with their Review answers (assumptions.ts); only the import profile writes them, in its
+ * Description. Without it the Description is the historical one. The original export has no description column and is unchanged.
+ */
+export interface ExportOptions { importProfile?: { areaPath: string }; assumptions?: (dependencies: readonly string[]) => AssumptionNote[] }
 
 const escapeHtml = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** Objective, preconditions and test data as simple HTML (the same sections publication writes; no provenance, nothing is published here). */
-export function importDescriptionHtml(c: WorkingCase['case']): string {
+/**
+ * Objective, preconditions, test data and, with `notes`, the assumptions with their Review answers, as simple HTML (the same sections
+ * publication writes; no provenance, nothing is published here).
+ */
+export function importDescriptionHtml(c: WorkingCase['case'], notes: readonly AssumptionNote[] = []): string {
   const list = (items: string[]): string => (items.length ? `<ul>${items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>` : '<p>None.</p>');
-  return `<div><p><b>Objective:</b> ${escapeHtml(c.objective)}</p><p><b>Preconditions:</b></p>${list(c.preconditions)}<p><b>Test data:</b></p>${list(c.testData.map((d) => `${d.name}: ${d.description}${d.value !== null ? ` (value: ${d.value})` : ' (to be prepared)'}`))}</div>`;
+  return `<div><p><b>Objective:</b> ${escapeHtml(c.objective)}</p><p><b>Preconditions:</b></p>${list(c.preconditions)}<p><b>Test data:</b></p>${list(c.testData.map((d) => `${d.name}: ${d.description}${d.value !== null ? ` (value: ${d.value})` : ' (to be prepared)'}`))}${assumptionsHtml(notes)}</div>`;
 }
 
 export interface ExportSkip { localCaseId: string; reason: string }
@@ -76,10 +85,16 @@ export function buildAdoExport(cases: readonly WorkingCase[], options: ExportOpt
       skipped.push({ localCaseId: wc.localCaseId, reason: `Contains local case references (${[...new Set(refs.map((r) => r.reference))].join(', ')}); publication blocks these because they mean nothing in Azure DevOps. Edit the case first.` });
       continue;
     }
+    const notes = options.assumptions?.(c.assumptionDependencies) ?? [];
+    const answerRefs = [...new Set(notes.flatMap((n) => (n.answer ? localReferencesIn(n.answer) : [])))];
+    if (answerRefs.length > 0) {
+      skipped.push({ localCaseId: wc.localCaseId, reason: `An assumption answer recorded in Review contains local case references (${answerRefs.join(', ')}); publication blocks these because they mean nothing in Azure DevOps. Change the answer first.` });
+      continue;
+    }
     included.push(wc.localCaseId);
     if (profile) {
       const head = ['', 'Test Case', c.title];
-      const meta = [profile.areaPath, '', 'Design', String(c.priority), importDescriptionHtml(c)];
+      const meta = [profile.areaPath, '', 'Design', String(c.priority), importDescriptionHtml(c, notes)];
       if (c.steps.length === 0) { rows.push([...head, '', '', '', ...meta]); continue; }
       c.steps.forEach((s, i) => rows.push(i === 0 ? [...head, String(i + 1), s.action, s.expectedResult, ...meta] : ['', '', '', String(i + 1), s.action, s.expectedResult, '', '', '', '', '']));
       continue;
