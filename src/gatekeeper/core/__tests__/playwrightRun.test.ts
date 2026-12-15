@@ -95,8 +95,8 @@ function fakeBrowser(o: { signIn?: 'needed' | 'rejected'; rejectAfter?: number }
   const state = { needSignIn: o.signIn !== undefined, rejects: o.signIn === 'rejected', signedIn: false, passwordTyped: 0 };
   const onIdp = (): boolean => state.needSignIn && !state.signedIn;
   const client = {
-    // Every client is a fresh browser context: nothing is signed in until this client signs in.
-    connect: async () => { state.signedIn = false; }, close: async () => { life.closed += 1; },
+    // A new Edge starts signed out; a client attached to a running Edge sees that Edge's session.
+    connect: async () => undefined, close: async () => { life.closed += 1; },
     listTools: async () => ['browser_navigate', 'browser_tabs', 'browser_snapshot', 'browser_find', 'browser_type'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } })),
     callTool: async (name: string, args?: Record<string, unknown>) => {
       calls.push(name);
@@ -112,7 +112,7 @@ function fakeBrowser(o: { signIn?: 'needed' | 'rejected'; rejectAfter?: number }
     deps: {
       startEdge: async (o: Record<string, unknown>) => {
         if (edge.startError || edge.failStartAt === edge.started + 1) throw new Error(edge.startError ?? 'Edge is already running on this profile.');
-        edge.started += 1; const n = edge.started; edge.edgeOpts.push(o); edge.order.push('edge-start');
+        edge.started += 1; state.signedIn = false; const n = edge.started; edge.edgeOpts.push(o); edge.order.push('edge-start');
         return { endpoint: edge.endpoint, pid: 4242, exited: () => edge.closedByUser || edge.exitedAt.includes(n), stop: async () => { edge.stopped += 1; edge.order.push('edge-stop'); return 'graceful' as const; } };
       },
       edgeVersion: () => '158.0.0.0', environmentPolicy: TEST_ENVIRONMENTS,
@@ -473,18 +473,18 @@ const allOutcomesClear = (res: PlaywrightResults): void => {
 describe('Run: one Edge window per test on the persistent profile (Stage 7A.3)', () => {
   const both = (s: Setup): FakeRun => ({ calls: [], tests: { 'TC-001': allPass(s.plan, 'TC-001'), 'TC-002': allPass(s.plan, 'TC-002') } });
 
-  it('starts and closes Edge, the sign-in server and the client for every test, in order, on the same profile, while the profile lock is held once for the whole run', async () => {
+  it('starts Edge once and keeps it for the whole run, with a sign-in server and client per test, on the same profile, while the profile lock is held once for the whole run', async () => {
     const s = await setup({ specs: twoRunnable, signIn: 'needed' });
     const f = both(s);
     assert.equal((await go(s, service(s, f))).status, 'completed');
     assert.equal(f.calls.length, 2, 'one runner invocation per test');
-    assert.deepEqual(s.browser.edge.order, ['edge-start', 'mcp-start', 'mcp-stop', 'edge-stop', 'edge-start', 'mcp-start', 'mcp-stop', 'edge-stop'], 'sequential, one window at a time, everything closed before the next test');
-    assert.deepEqual([s.browser.edge.started, s.browser.edge.stopped, s.browser.life.started, s.browser.life.stopped, s.browser.life.closed], [2, 2, 2, 2, 2]);
+    assert.deepEqual(s.browser.edge.order, ['edge-start', 'mcp-start', 'mcp-stop', 'mcp-start', 'mcp-stop', 'edge-stop'], 'one Edge for the run; each test gets its own server and client');
+    assert.deepEqual([s.browser.edge.started, s.browser.edge.stopped, s.browser.life.started, s.browser.life.stopped, s.browser.life.closed], [1, 1, 2, 2, 2]);
     assert.deepEqual([s.browser.life.locked, s.browser.life.unlocked], [1, 1], 'the profile lock covers the whole execution');
     assert.equal(s.browser.edge.edgeOpts[0].profileDir, s.bcfg.profileDir);
-    assert.equal(s.browser.edge.edgeOpts[1].profileDir, s.bcfg.profileDir, 'the same persistent profile every time');
+    assert.equal(s.browser.edge.edgeOpts.length, 1, 'no second Edge, so no second sign-in');
     for (const o of s.browser.edge.serverOpts) assert.deepEqual([o.cdpEndpoint, o.isolated], [s.browser.edge.endpoint, undefined], 'attached to that test\'s Edge, not isolated');
-    assert.equal(s.browser.state.passwordTyped, 2, 'this stand-in profile kept nothing, so each test signed in once');
+    assert.equal(s.browser.state.passwordTyped, 1, 'the run signed in once; the second test found the session in the same Edge');
     assert.notEqual(f.calls[0].env.GK_REPORT_FILE, f.calls[1].env.GK_REPORT_FILE);
     assert.deepEqual([f.calls[0].args[5], f.calls[1].args[5]], ['out/t1', 'out/t2']);
     assert.ok(f.calls[0].args.at(-1)!.includes('TC-001') && f.calls[1].args.at(-1)!.includes('TC-002'));
@@ -499,12 +499,13 @@ describe('Run: one Edge window per test on the persistent profile (Stage 7A.3)',
     const f = both(s);
     assert.equal((await go(s, service(s, f))).status, 'completed');
     assert.equal(s.browser.state.passwordTyped, 0, 'a surviving session is reused; the trusted checkpoint typed nothing');
-    assert.equal(s.browser.edge.started, 2);
+    assert.equal(s.browser.edge.started, 1, 'one Edge for both tests');
   });
 
   it('keeps the earlier result when a later sign-in is rejected, stops further logins and marks the rest Blocked', async () => {
     const s = await setup({ specs: twoRunnable, signIn: 'needed', rejectAfter: 1 });
-    const f = both(s);
+    // Edge is closed by the person after the first test, so the second test needs a new Edge and a new sign-in.
+    const f: FakeRun = { ...both(s), onRun: () => { if (f.calls.length === 1) s.browser.edge.exitedAt.push(1); } };
     assert.equal((await go(s, service(s, f))).status, 'completed');
     assert.equal(f.calls.length, 1, 'the second test never ran');
     const res = results(s);
@@ -534,7 +535,8 @@ describe('Run: one Edge window per test on the persistent profile (Stage 7A.3)',
   it('a later Edge that cannot start keeps the earlier results and leaves the rest Not Verified, with nothing left open', async () => {
     const s = await setup({ specs: twoRunnable });
     s.browser.edge.failStartAt = 2;
-    const f = both(s);
+    // Edge is gone after the first test, so the second test needs a new one, which cannot start.
+    const f: FakeRun = { ...both(s), onRun: () => { if (f.calls.length === 1) s.browser.edge.exitedAt.push(1); } };
     assert.equal((await go(s, service(s, f))).status, 'completed');
     assert.equal(f.calls.length, 1);
     const res = results(s);
@@ -551,7 +553,7 @@ describe('Run: one Edge window per test on the persistent profile (Stage 7A.3)',
     const f = both(s);
     assert.equal((await go(s, service(s, f))).status, 'completed');
     assert.equal(f.calls.length, 1);
-    assert.deepEqual([s.browser.edge.started, s.browser.edge.stopped], [2, 2], 'the second Edge was started and is closed');
+    assert.deepEqual([s.browser.edge.started, s.browser.edge.stopped], [1, 1], 'the one Edge is closed when the second test cannot start');
     assert.deepEqual(results(s).tests.map((t) => t.status), ['passed', 'notRun']);
   });
 
@@ -583,7 +585,7 @@ describe('Run: one Edge window per test on the persistent profile (Stage 7A.3)',
     const f: FakeRun = { ...both(s), onRun: () => { if (f.calls.length === 2) ctl.abort(); } };
     const r = await go(s, service(s, f), { signal: ctl.signal });
     assert.equal(r.status, 'cancelled');
-    assert.deepEqual([s.browser.life.closed, s.browser.life.stopped, s.browser.edge.started, s.browser.edge.stopped], [2, 2, 2, 2]);
+    assert.deepEqual([s.browser.life.closed, s.browser.life.stopped, s.browser.edge.started, s.browser.edge.stopped], [2, 2, 1, 1]);
     assert.deepEqual([s.browser.life.locked, s.browser.life.unlocked], [1, 1]);
     const res = results(s);
     assert.equal(res.status, 'cancelled');

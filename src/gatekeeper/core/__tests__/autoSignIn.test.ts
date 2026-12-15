@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { describe, it } from 'node:test';
-import { loginButton, loginButtonRef, NO_FIELD_POLLS, typeFailureLabel, waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
+import { loginButton, loginButtonRef, NO_FIELD_POLLS, STEP_PAUSE_MS, typeFailureLabel, waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
 import { BrowserConfigError, loadEnvironmentBrowserConfig, requireAutoSignIn, SignInCredentials, type AppTarget } from '../browser/config';
 import type { McpCallResult, McpHttpClient } from '../browser/mcpClient';
 import { disablePasswordSaving, playwrightMcpArgs } from '../browser/mcpServer';
@@ -103,9 +103,30 @@ describe('automated sign-in: the sign-in button click', () => {
   it('a page with no matching button is never clicked and ends as no-field with a fixed diagnostic label', async () => {
     const page: Page = { ...EMAIL_PAGE, buttons: ['Continue with vaticahealth.com'] };
     const b = new FakeBrowser([page], ['poll']);
-    const obs = await run(b, options().o);
+    const obs = await run(b, options({ waitMs: 600_000 }).o);
     assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 0);
-    assert.equal(obs.autoSignInReason, 'no-field:no-button');
+    assert.equal(b.calls.filter((c) => c.name === 'browser_press_key').length, 1, 'with nothing to click, Enter is pressed once');
+    assert.equal(obs.autoSignInReason, 'no-field:no-button+enter');
+  });
+  it('waits a few seconds before the click, and presses Enter once when the click does not work', async () => {
+    class ClickFails extends FakeBrowser {
+      async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
+        if (name === 'browser_click') { this.calls.push({ name, args }); return { isError: true, content: [], text: 'Timeout 10000ms exceeded' }; }
+        return super.callTool(name, args);
+      }
+    }
+    const b = new ClickFails([STUCK], ['poll']);
+    const slept: number[] = [];
+    const { o } = options({ waitMs: 600_000 });
+    const base = o.sleep;
+    o.sleep = async (ms) => { slept.push(ms); await base(ms); };
+    const obs = await run(b, o);
+    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 1, 'one click');
+    assert.equal(b.calls.filter((c) => c.name === 'browser_press_key').length, 1, 'then Enter, once');
+    assert.ok(slept.filter((ms) => ms === STEP_PAUSE_MS).length >= 2, 'a pause before the click and another before the Enter');
+    const order = b.calls.map((c) => c.name).filter((n) => n === 'browser_click' || n === 'browser_press_key');
+    assert.deepEqual(order, ['browser_click', 'browser_press_key']);
+    assert.equal(obs.autoSignInReason, 'no-field:click-failed:timeout+enter');
   });
   it('the click happens at most once even when the page never changes', async () => {
     const b = new FakeBrowser([STUCK], ['poll']);

@@ -86,6 +86,8 @@ export interface LiveRun {
   finished: Array<{ caseId: string; title: string; status: 'passed' | 'failed' | 'blocked' | 'notRun' }>;
 }
 const LIVE_RUNS = new Map<string, LiveRun>();
+/** The signed-in Edge is kept for the next test unless the test timed out or was interrupted (then a fresh one is started). */
+const keepsEdge = (status: string): boolean => status !== 'timedOut' && status !== 'interrupted';
 const liveKey = (ids: { storyId: number; runId: string; executionId: string }): string => `${ids.storyId}/${ids.runId}/${ids.executionId}`;
 /** A copy of the progress of the run executing now for this execution story, or null. */
 export const liveRunOf = (ids: { storyId: number; runId: string; executionId: string }): LiveRun | null => { const l = LIVE_RUNS.get(liveKey(ids)); return l ? { ...l, finished: l.finished.map((f) => ({ ...f })) } : null; };
@@ -317,9 +319,11 @@ export class ExecutionPlaywrightRunService {
             stopped = lastFailure = failure;
             say(`${failure.message} The remaining tests are Not Verified and the earlier results are kept.`, 'warn');
           };
+          let keepEdge = false; // the signed-in Edge stays open for the next test when this one ran to a normal result
           try {
-            // One Edge window per test, on the same persistent profile. The sign-in session survives only if the profile kept it; otherwise the trusted checkpoint signs in.
-            try { edgeSession = await (this.deps.startEdge ?? startEdgeSession)({ profileDir: bcfg.profileDir, headless: bcfg.headless }); } catch (error) { cannotStart(new Failure('browser-start', `Microsoft Edge could not be started for ${t.caseId}: ${safeMessage(error instanceof Error ? error.message : String(error), 240)}`)); break; }
+            // One Edge window for the whole run while it stays open: the sign-in session lives in it, so later tests need no new sign-in. A closed or crashed Edge is replaced.
+            if (edgeSession && edgeSession.exited()) { try { await (edgeSession as EdgeSession).stop(); } catch { /* ignore */ } edgeSession = null; }
+            if (!edgeSession) try { edgeSession = await (this.deps.startEdge ?? startEdgeSession)({ profileDir: bcfg.profileDir, headless: bcfg.headless }); } catch (error) { cannotStart(new Failure('browser-start', `Microsoft Edge could not be started for ${t.caseId}: ${safeMessage(error instanceof Error ? error.message : String(error), 240)}`)); break; }
             try {
               server = await (this.deps.startServer ?? startBrowserServer)({
                 cdpEndpoint: edgeSession.endpoint,
@@ -374,15 +378,16 @@ export class ExecutionPlaywrightRunService {
             if (entry.annotations.some((a) => a.type === 'gk-auth-unavailable')) { blockRest('The test browser was not signed in when the test started (the application opened a sign-in page). Nothing was retried.'); break; }
             // The reason, in the console, the moment the test ends: what the test reported (the first lines of its error), never a value (scrubbed).
             const reason = entry.status === 'passed' ? '' : safeMessage(scrub(String(entry.error ?? '').replace(/\u001b?\[\d+(?:;\d+)*m/g, '')), 600);
-            say(`Test ${i + 1}/${plan.length} ${t.caseId} ${entry.status === 'passed' ? 'passed' : entry.status === 'timedOut' ? 'timed out' : entry.status}${reason ? `: ${reason}` : ''}; its browser window is closed.`, entry.status === 'passed' ? 'info' : 'warn');
+            say(`Test ${i + 1}/${plan.length} ${t.caseId} ${entry.status === 'passed' ? 'passed' : entry.status === 'timedOut' ? 'timed out' : entry.status}${reason ? `: ${reason}` : ''}; ${keepsEdge(entry.status) && i + 1 < plan.length ? 'the signed-in browser stays open for the next test.' : 'the browser is closed.'}`, entry.status === 'passed' ? 'info' : 'warn');
             markLive(t, entry.status === 'passed' ? 'passed' : entry.status === 'failed' || entry.status === 'timedOut' || entry.status === 'interrupted' ? 'failed' : 'notRun');
             ran += 1;
+            keepEdge = keepsEdge(entry.status);
           } finally {
             try { await client?.close(); } catch { /* the server is stopped next */ }
             client = null;
             if (server) { try { await (server as RunningBrowserServer).stop(); } catch { /* ignore */ } server = null; }
             // Edge is closed completely after every test (gracefully, so the profile can keep a session; the kill is only a time-out fallback).
-            if (edgeSession) { try { await (edgeSession as EdgeSession).stop(); } catch { /* ignore */ } edgeSession = null; }
+            if (edgeSession && (!keepEdge || stopped || i + 1 >= plan.length)) { try { await (edgeSession as EdgeSession).stop(); } catch { /* ignore */ } edgeSession = null; }
             await this.sleep(500);
           }
         }

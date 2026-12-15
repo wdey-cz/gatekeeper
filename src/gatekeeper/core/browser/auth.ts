@@ -74,6 +74,8 @@ interface AutoState {
  * and offers nothing to type is not. The overall wait (`waitMs`) is still the outer bound.
  */
 export const NO_FIELD_POLLS = 24;
+/** The pause between two sign-in steps that touch the page (before the sign-in click, and before the Enter that replaces a failed click). */
+export const STEP_PAUSE_MS = 3000;
 
 export async function currentTab(c: McpHttpClient): Promise<{ url: string | null; title: string | null; tabs: number }> {
   const r = await c.callTool('browser_tabs', { action: 'list' });
@@ -266,8 +268,15 @@ async function autoStep(c: McpHttpClient, o: AuthWaitOptions, creds: SignInCrede
   st.polls += 1;
   // The e-mail went in but the page did not move on (Enter alone did not submit it): click the sign-in button, once.
   if (st.emailTyped && st.loginClick === null && st.polls >= 2) {
-    st.loginClick = await clickLoginButton(c);
-    if (st.loginClick === 'clicked') st.polls = 0; // the next page gets its own time to appear
+    await o.sleep(STEP_PAUSE_MS); // a few seconds before the click, so a page that re-renders after the e-mail has settled
+    let label = await clickLoginButton(c);
+    // The click did not work (it timed out or no button was found): press Enter in the e-mail field, once. A disabled button is left alone.
+    if (label.startsWith('click-failed') || label === 'no-button') {
+      await o.sleep(STEP_PAUSE_MS);
+      try { await c.callTool('browser_press_key', { key: 'Enter' }); label += '+enter'; } catch { label += '+enter-failed'; }
+    }
+    st.loginClick = label;
+    if (label === 'clicked' || label.endsWith('+enter')) st.polls = 0; // the next page gets its own time to appear
     return null;
   }
   // A fixed diagnostic suffix says how far the sign-in got; it never contains page text.
