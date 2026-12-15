@@ -24,6 +24,8 @@ import { ExecutionPlaywrightExecuteService } from '../execute/playwrightExecute'
 import { ExecutionPlaywrightGenerateService } from '../execute/playwrightGenerate';
 import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
 import type { GeneratorAgentRunner } from '../execute/generatorAgent';
+import type { HealerAgentRunner } from '../execute/healerAgent';
+import { ExecutionPlaywrightHealService } from '../execute/playwrightHeal';
 import type { PlannerAgentRunner } from '../execute/plannerAgent';
 import { ExecutionPlaywrightReportService } from '../execute/playwrightReportService';
 import { ExecutionPlaywrightRunService, type ExecutionRunDeps } from '../execute/playwrightRun';
@@ -116,6 +118,8 @@ export interface ServerDeps {
   plannerAgent?: Pick<PlannerAgentRunner, 'run'>;
   /** The standalone Generator agent for Generate (GATEKEEPER_GENERATOR_AGENT=on); passed by `server/main.ts` only. */
   generatorAgent?: Pick<GeneratorAgentRunner, 'run'>;
+  /** The standalone Healer agent for Heal and run again (GATEKEEPER_HEALER_AGENT=on); passed by `server/main.ts` only. */
+  healerAgent?: Pick<HealerAgentRunner, 'run'>;
   dev?: boolean;
   /** Static directory with the built UI (production mode). */
   staticDir?: string;
@@ -896,6 +900,7 @@ export function createApp(deps: ServerDeps) {
   // V2 Execute: one job = generate (valid tests are reused) -> run -> report, from the existing services only. Readiness is the backend's.
   const execPwReporter = new ExecutionPlaywrightReportService(config, { now: deps.now, render: deps.reportRenderer });
   const execPwGenerator = (ctx?: JobContext) => new ExecutionPlaywrightGenerateService(config, executionStories(ctx), { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, ...(deps.generatorAgent ? { generatorAgent: deps.generatorAgent, signedIn: playwrightPlanner(ctx) } : {}) });
+  const execPwHealer = (ctx?: JobContext) => new ExecutionPlaywrightHealService(config, executionStories(ctx), { now: deps.now, ...(deps.healerAgent ? { healerAgent: deps.healerAgent, signedIn: playwrightPlanner(ctx) } : {}) });
   const execPwRunService = new ExecutionPlaywrightRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, ...(deps.executionPlaywright?.run ?? {}) });
   const execPwExecutor = (ctx?: JobContext) => new ExecutionPlaywrightExecuteService(config, executionStories(), execPwGenerator(ctx), deps.executionPlaywright?.runner ?? execPwRunService, execPwReporter, { now: deps.now, jobActive: playwrightJobActive, ...(deps.executionEngine?.browserConfig ? { browserConfig: deps.executionEngine.browserConfig } : {}), ...(deps.executionEngine?.environmentPolicy ? { environmentPolicy: deps.executionEngine.environmentPolicy } : {}) });
   const storyRunner = (ctx?: JobContext) => new ExecutionStoryRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, render: deps.reportRenderer });
@@ -912,6 +917,15 @@ export function createApp(deps: ServerDeps) {
     startExecute: ({ storyId, runId, executionId, typedName }) => jobs.submit({ kind: 'execution-playwright-execute', storyId, runId }, async (ctx) => {
       const r = await execPwExecutor(ctx).execute({ storyId, runId, executionId, typedName, actor, progress: ctx });
       return { state: r.status, runId, result: { executionId, status: r.status, phase: r.phase, generation: r.generation, run: r.run, report: r.report }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    heal: execPwHealer(),
+    startHeal: ({ storyId, runId, executionId, typedName }) => jobs.submit({ kind: 'execution-playwright-execute', storyId, runId }, async (ctx) => {
+      // One job: repair the failed tests, then the ordinary Execute (the repaired tests are valid for the unchanged plan, so nothing is generated again).
+      const h = await execPwHealer(ctx).heal({ storyId, runId, executionId, actor, progress: ctx });
+      if (h.status === 'cancelled') return { state: 'cancelled', runId, result: { executionId, status: 'cancelled', phase: 'heal', heal: h }, error: null };
+      if (h.status === 'failed') ctx.log('The tests could not be repaired. The earlier tests are run again.', 'warn');
+      const r = await execPwExecutor(ctx).execute({ storyId, runId, executionId, typedName, actor, progress: ctx });
+      return { state: r.status, runId, result: { executionId, status: r.status, phase: r.phase, generation: r.generation, run: r.run, report: r.report, heal: h }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
     }),
     storyRun: storyRunner(),
     startStoryRun: ({ storyId, runId, executionId }) => jobs.submit({ kind: 'execution-story-run', storyId, runId }, async (ctx) => {

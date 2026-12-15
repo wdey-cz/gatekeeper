@@ -48,7 +48,7 @@ const SECRETS = { token: 'session-token-0123456789abcdefghijklmnopqrstuv', csrf:
 const servers: http.Server[] = [];
 after(() => { for (const s of servers) s.close(); });
 
-interface Opts { fromEnv?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices']; allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer; playwrightRunner?: Parameters<typeof createApp>[0]['playwrightRunner']; executionPlaywright?: Parameters<typeof createApp>[0]['executionPlaywright'] }
+interface Opts { fromEnv?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices']; allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer; playwrightRunner?: Parameters<typeof createApp>[0]['playwrightRunner']; executionPlaywright?: Parameters<typeof createApp>[0]['executionPlaywright']; healerAgent?: Parameters<typeof createApp>[0]['healerAgent'] }
 
 async function start(opts: Opts = {}) {
   const root = opts.root ?? mkdtempSync(path.join(os.tmpdir(), 'sm1-server-'));
@@ -66,7 +66,7 @@ async function start(opts: Opts = {}) {
   let port = 0;
   const { app, jobs } = createApp({
     repoRoot: root, secrets: SECRETS, allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, project, ...(opts.projectServices ? { projectServices: opts.projectServices } : opts.fromEnv ? {} : { tmConfig, client }),
-    runClaude: claude.run, writerFactory: () => writer, actor: opts.actor ?? ACTOR, claudeExecutable: 'unused', analysisPlan: TEST_PLAN, staticDir: opts.staticDir, executionEngine: opts.executionEngine, reportRenderer: opts.reportRenderer, playwrightRunner: opts.playwrightRunner, executionPlaywright: opts.executionPlaywright,
+    runClaude: claude.run, writerFactory: () => writer, actor: opts.actor ?? ACTOR, claudeExecutable: 'unused', analysisPlan: TEST_PLAN, staticDir: opts.staticDir, executionEngine: opts.executionEngine, reportRenderer: opts.reportRenderer, playwrightRunner: opts.playwrightRunner, executionPlaywright: opts.executionPlaywright, healerAgent: opts.healerAgent,
     configurationSources: opts.configurationSources ?? { process: {}, dotenv: {}, dotenvPresent: false },
   });
   const server = http.createServer(app);
@@ -3453,12 +3453,12 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     evidence: cancelled ? [] : [{ file: 'T001-verify-1-TC-001.S2.png', sha256: sha256(PNG), bytes: PNG.length, kind: 'verify', testId: 'T001', expectedResultId: 'TC-001.S2' }], notes: [],
   });
   /** A Workspace with a saved plan and valid generated tests (so the real generator reuses them: no Claude session), and a fake runner process. */
-  const execSetup = async () => {
+  const execSetup = async (extraDeps: Record<string, unknown> = {}) => {
     xmode.run = 'completed'; xmode.runs = 0; xmode.renderFails = false; xmode.renders = 0;
     const holder: { run?: (i: Record<string, any>) => Promise<{ status: 'completed' | 'cancelled' | 'failed'; failure: { kind: string; message: string } | null; totals: null }> } = {};
     const s0 = await setup(true, {
       reportRenderer: async () => { xmode.renders += 1; if (xmode.renderFails) throw new Error('The local PDF renderer failed while rendering the report. Nothing was stored.'); return FAKE_PDF; },
-      executionPlaywright: { runner: { run: (i: never) => holder.run!(i) } as never },
+      executionPlaywright: { runner: { run: (i: never) => holder.run!(i) } as never }, ...extraDeps,
     });
     await s0.s.waitJob((await s0.s.ok('POST', `${s0.url}/plan`, {})).jobId);
     const ids = { storyId: STORY, runId: RUN_A, executionId: s0.id };
@@ -3478,6 +3478,44 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     };
     return { ...s0, ids, store, ex: `${base}/${s0.id}/playwright` };
   };
+
+  it('Heal: the Healer agent is off by default; when on it is offered only after failed tests and is started by one typed name and nothing else', async () => {
+    const off = await execSetup();
+    const none = await off.s.ok('GET', `${off.ex}/heal`);
+    assert.deepEqual([none.enabled, none.visible, none.available], [false, false, false], 'no results yet: not shown');
+    assert.equal((await off.s.raw('POST', `${off.ex}/heal`, { typedName: 'Pat' })).status, 409, 'refused while the agent is off');
+    const healerRuns: unknown[] = [];
+    const { s, ids, store, ex, id } = await execSetup({ healerAgent: { run: async (req: unknown) => { healerRuns.push(req); return { ok: false, failure: { kind: 'timeout', message: 'too slow' }, files: [], report: '', agentSha256: null, model: null, costUsd: null, turns: null, durationMs: 1, toolCalls: 0, guard: { allowed: 0, denied: 0, denials: [] } }; } } });
+    const url = `${ex}/heal`;
+    const before = await s.ok('GET', url);
+    assert.deepEqual([before.enabled, before.available], [true, false], 'no results yet');
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' })).status, 409);
+    // a run in which the one test failed
+    const planSha = store.readState(ids)!.plan!.sha256;
+    const r = await store.begin(ids, 'run', store.read(ids).revision);
+    await store.completeRun(ids, r.token, { results: JSON.stringify({ planSha256: planSha, endedAt: new Date().toISOString(), evidence: [], tests: [{ testId: 'T001', file: 'a.spec.ts', title: 'TC-001 | ADO not published | t', caseId: 'TC-001', status: 'failed', error: 'strict mode violation' }] }), evidence: [] });
+    const after = await s.ok('GET', url);
+    assert.deepEqual([after.available, after.failed.map((f: Json) => f.caseId)], [true, ['TC-001']]);
+    for (const body of [{}, { typedName: 1 }, { typedName: 'Pat', file: 'a.spec.ts' }, { typedName: 'Pat', cases: ['TC-001'] }, { typedName: 'x'.repeat(201) }]) assert.equal((await s.raw('POST', url, body)).status, 400, JSON.stringify(body).slice(0, 60));
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { origin: 'http://evil.example' })).status, 403);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { host: 'evil.example' })).status, 421);
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' }, { project: 'sandbox' })).status, 409);
+    assert.equal((await s.raw('GET', url, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `${base}/not-an-id/playwright/heal`, { typedName: 'Pat' })).status, 400);
+    assert.equal((await s.raw('POST', `${base}/ES20260101T000000Z-ffffff/playwright/heal`, { typedName: 'Pat' })).status, 404);
+    assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'execution-playwright-execute').length, 0, 'every refusal happened before anything was queued');
+    // one valid request queues one job (the same kind as Execute, so Save Plan and Execute exclude it); the agent runs outside it only when signed in
+    const job = await s.raw('POST', url, { typedName: 'Pat' });
+    assert.equal(job.status, 202);
+    assert.equal(job.json.kind, 'execution-playwright-execute');
+    assert.equal((await s.raw('POST', url, { typedName: 'Pat' })).status, 409, 'a second job for the story is refused while the first is active');
+    await s.waitJob(job.json.jobId);
+    assert.ok(store.reusableTests(ids), 'the earlier tests are still recorded after a heal that failed');
+    assert.equal(id, ids.executionId);
+    void healerRuns;
+  });
 
   it('Execute refuses before queuing: strict body, typed name, readiness, token, session, CSRF, Host, Origin, project and bad IDs', async () => {
     const { s, id, store, ids, ex } = await execSetup();

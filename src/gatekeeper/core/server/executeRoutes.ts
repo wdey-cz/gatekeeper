@@ -14,6 +14,7 @@ import { expectedResultId } from '../execute/playwrightPlan';
 import { RegistryStore } from '../publish/registry';
 import type { ExecutionStoryRunService } from '../execute/executionStoryRun';
 import type { ExecutionPlaywrightExecuteService } from '../execute/playwrightExecute';
+import type { ExecutionPlaywrightHealService } from '../execute/playwrightHeal';
 import type { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
 import { EVIDENCE_FILE, RUN_ID } from '../execute/schema';
 import { ExecuteError, ExecuteStore } from '../execute/store';
@@ -53,6 +54,8 @@ export interface ExecuteRouteDeps {
   /** V2 Execute: generate (reusing valid tests), run and report as one job; the report and the outcomes are read here. */
   execute: ExecutionPlaywrightExecuteService;
   startExecute: (input: { storyId: number; runId: string; executionId: string; typedName: string }) => unknown;
+  heal: ExecutionPlaywrightHealService;
+  startHeal: (input: { storyId: number; runId: string; executionId: string; typedName: string }) => unknown;
   /** Queues the planner job (app.ts); the environment has already been validated by `planner.preflight`. */
   startPlan: (input: { storyId: number; runId: string; environment: string }) => unknown;
   /** The authenticated Workspace identity (the session actor). */
@@ -197,6 +200,24 @@ export function registerExecuteRoutes(d: ExecuteRouteDeps): void {
     d.review.executeInputs(t.storyId, t.runId); // verifies the run first
     d.execute.preflight(ids, b.typedName);
     res.status(202).json(d.startExecute({ ...ids, typedName: b.typedName }));
+  });
+  // Heal and run again. GET says whether Heal is offered (the Healer agent is on, tests failed in the last run, nothing is running). POST starts one
+  // job: the Healer agent repairs the failed spec files, the backend validates them, then the ordinary Execute runs. Same typed name as Execute; nothing
+  // else is accepted (no file, test, locator or path).
+  d.api.get(`${base}/execution-stories/:executionId/playwright/heal`, (req, res) => {
+    const t = target(req);
+    d.review.executeInputs(t.storyId, t.runId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(d.heal.status({ ...t, executionId: storyId(req) }));
+  });
+  d.api.post(`${base}/execution-stories/:executionId/playwright/heal`, (req, res) => {
+    const t = target(req);
+    const b = ExecuteBody.parse(req.body ?? {});
+    const ids = { ...t, executionId: storyId(req) };
+    d.review.executeInputs(t.storyId, t.runId); // verifies the run first
+    d.execute.preflight(ids, b.typedName);
+    d.heal.preflight(ids);
+    res.status(202).json(d.startHeal({ ...ids, typedName: b.typedName }));
   });
   // The case outcomes of the stored results (derived by the backend) and the state of the report.
   d.api.get(`${base}/execution-stories/:executionId/playwright/results`, (req, res) => {

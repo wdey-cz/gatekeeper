@@ -9,7 +9,7 @@ import path from 'node:path';
  * - Append-only, confined to the execution folder, bounded per entry and per file. A failure to write is swallowed: a debug log never breaks a run.
  */
 export const DEBUG_DIR = 'debug';
-export type DebugName = 'planner' | 'generator' | 'runner' | 'planner_mc_debug' | 'generator_mc_debug';
+export type DebugName = 'planner' | 'generator' | 'healer' | 'runner' | 'planner_mc_debug' | 'generator_mc_debug' | 'healer_mc_debug';
 
 const MAX_ENTRY_CHARS = 60_000;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;

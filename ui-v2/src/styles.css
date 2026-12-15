@@ -384,3 +384,5 @@ table.data-table { width: 100%; border-collapse: separate; border-spacing: 0; }
 .tile-bad { background: var(--bad-bg); border-color: var(--bad-line); } .tile-bad strong, .tile-bad span { color: var(--bad); }
 .tile-warn { background: var(--warn-bg); border-color: var(--warn-line); } .tile-warn strong, .tile-warn span { color: var(--warn); }
 .tile-neutral { background: var(--gk-neutral-bg); border-color: var(--gk-neutral-line); } .tile-neutral strong { color: var(--ink); }
+
+.running-red, .running-red strong { color: #c62828; font-weight: 600; }

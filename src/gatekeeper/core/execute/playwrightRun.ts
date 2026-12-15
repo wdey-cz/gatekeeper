@@ -76,6 +76,20 @@ export interface ExecutionRunDeps {
   glueSource?: string;
 }
 
+/**
+ * The progress of the run that is executing now, kept in memory only so the Results tab can show the latest run while it is still going. It is never
+ * stored: the saved results (written once, when the run ends) replace it, and a restart of the Workspace simply drops it.
+ */
+export interface LiveRun {
+  startedAt: string;
+  total: number;
+  finished: Array<{ caseId: string; title: string; status: 'passed' | 'failed' | 'blocked' | 'notRun' }>;
+}
+const LIVE_RUNS = new Map<string, LiveRun>();
+const liveKey = (ids: { storyId: number; runId: string; executionId: string }): string => `${ids.storyId}/${ids.runId}/${ids.executionId}`;
+/** A copy of the progress of the run executing now for this execution story, or null. */
+export const liveRunOf = (ids: { storyId: number; runId: string; executionId: string }): LiveRun | null => { const l = LIVE_RUNS.get(liveKey(ids)); return l ? { ...l, finished: l.finished.map((f) => ({ ...f })) } : null; };
+
 export interface ExecutionRunResult {
   status: 'completed' | 'cancelled' | 'failed';
   failure: { kind: string; message: string } | null;
@@ -270,6 +284,8 @@ export class ExecutionPlaywrightRunService {
         const allApps = Object.keys(bcfg.apps);
         if (allApps.length === 0) throw new Failure('no-application', 'No application of this environment has an approved address.');
         const plan = pre.files.flatMap((f) => f.tests.filter((t) => !blocked.has(`${f.record.path}::${t.title}`)).map((t) => ({ file: f.record.path, title: t.title, caseId: t.caseId, key: `${f.record.path}::${t.title}` })));
+        LIVE_RUNS.set(liveKey(ids), { startedAt: startedAt.toISOString(), total: plan.length, finished: [] });
+        const markLive = (t: { caseId: string; title: string }, status: LiveRun['finished'][number]['status']): void => { LIVE_RUNS.get(liveKey(ids))?.finished.push({ caseId: t.caseId, title: safeMessage(t.title, 200), status }); };
         const clientFor = this.deps.client ?? ((u: string) => new McpHttpClient(u, { timeoutMs: bcfg.timeoutMs + 15_000 }));
         const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const agg = { exitCode: 0 as number | null, timedOut: false, durationMs: 0 };
@@ -291,7 +307,7 @@ export class ExecutionPlaywrightRunService {
           current = { file: path.join(workspaceDir, `report-${i + 1}.json`), key: t.key };
           const blockRest = (message: string): void => {
             if (ran === 0) throw new Failure('sign-in', message);
-            for (const rest of plan.slice(i)) blocked.set(rest.key, AUTH_UNAVAILABLE_REASON);
+            for (const rest of plan.slice(i)) { blocked.set(rest.key, AUTH_UNAVAILABLE_REASON); markLive(rest, 'blocked'); }
             say(`${message} No further sign-in was attempted; the remaining tests are Blocked.`, 'warn');
             stopped = new Failure('sign-in', message);
           };
@@ -352,10 +368,14 @@ export class ExecutionPlaywrightRunService {
             for (const line of scrub(`${result.stdout}\n${result.stderr}`).split(/\r?\n/).map((l) => safeMessage(l, 300)).filter(Boolean).slice(-20)) say(`runner: ${line}`);
             if (result.aborted || progress.signal?.aborted) throw new Cancelled();
             if (result.spawnError) { stopped = lastFailure = new Failure('runner', `The Playwright runner could not start: ${safeMessage(result.spawnError, 200)}`); break; }
-            if (result.timedOut) { lastFailure = new Failure('timeout', 'The Playwright run exceeded its time limit and was stopped; no results were stored.'); say(`Test ${t.caseId} exceeded its time limit and was stopped; it is Not Verified.`, 'warn'); continue; }
+            if (result.timedOut) { markLive(t, 'notRun'); lastFailure = new Failure('timeout', 'The Playwright run exceeded its time limit and was stopped; no results were stored.'); say(`Test ${t.caseId} exceeded its time limit and was stopped; it is Not Verified.`, 'warn'); continue; }
             const entry = mergeReport(reportFile, t.key);
-            if (!entry) { lastFailure = new Failure('report', 'The Playwright report is missing or cannot be read, so no results were stored.'); say(`Test ${t.caseId} produced no readable report; it is Not Verified.`, 'warn'); continue; }
+            if (!entry) { markLive(t, 'notRun'); lastFailure = new Failure('report', 'The Playwright report is missing or cannot be read, so no results were stored.'); say(`Test ${t.caseId} produced no readable report; it is Not Verified.`, 'warn'); continue; }
             if (entry.annotations.some((a) => a.type === 'gk-auth-unavailable')) { blockRest('The test browser was not signed in when the test started (the application opened a sign-in page). Nothing was retried.'); break; }
+            // The reason, in the console, the moment the test ends: what the test reported (the first lines of its error), never a value (scrubbed).
+            const reason = entry.status === 'passed' ? '' : safeMessage(scrub(String(entry.error ?? '').replace(/\u001b?\[\d+(?:;\d+)*m/g, '')), 600);
+            say(`Test ${i + 1}/${plan.length} ${t.caseId} ${entry.status === 'passed' ? 'passed' : entry.status === 'timedOut' ? 'timed out' : entry.status}${reason ? `: ${reason}` : ''}; its browser window is closed.`, entry.status === 'passed' ? 'info' : 'warn');
+            markLive(t, entry.status === 'passed' ? 'passed' : entry.status === 'failed' || entry.status === 'timedOut' || entry.status === 'interrupted' ? 'failed' : 'notRun');
             ran += 1;
           } finally {
             try { await client?.close(); } catch { /* the server is stopped next */ }
@@ -384,7 +404,7 @@ export class ExecutionPlaywrightRunService {
       if (containsValue(built.results, secretValues)) throw new Failure('data-in-results', 'A supplied value appeared in the results and nothing was stored.');
       const text = `${JSON.stringify(built.results, null, 2)}\n`;
       await this.store.completeRun(ids, token, { results: text, evidence: built.evidence });
-      say(`Results saved: ${built.results.totals.passed} passed, ${built.results.totals.failed} failed, ${built.results.totals.notVerified} not verified expected result(s)`);
+      say(`Results saved: ${built.results.totals.testsPassed} test(s) passed, ${built.results.totals.testsFailed} failed, ${built.results.totals.testsOther} blocked or not run; of ${built.results.totals.expectedResults} expected result(s), ${built.results.totals.passed} passed, ${built.results.totals.failed} failed, ${built.results.totals.notVerified} not verified`);
       return { status: 'completed', failure: null, totals: built.results.totals };
     } catch (error) {
       if (error instanceof Cancelled || progress.signal?.aborted) cancelled = true;
@@ -421,6 +441,7 @@ export class ExecutionPlaywrightRunService {
       try { rmSync(outDir, { recursive: true, force: true }); } catch { /* ignore */ }
       try { rmSync(workspaceDir, { recursive: true, force: true }); } catch { /* ignore */ }
       secretValues = [];
+      LIVE_RUNS.delete(liveKey(ids));
     }
   }
 

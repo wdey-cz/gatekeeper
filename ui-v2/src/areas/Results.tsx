@@ -74,7 +74,10 @@ export function Results() {
     setReporting(true); setReportErr(null);
     try { await generatePlaywrightReport(storiesBase, pwId); } catch (e) { setReportErr(errorText(e)); } finally { setReporting(false); void loadPw(); }
   };
-  const showPw = !!pwRes && (pwRes.available || !!pwRes.problem);
+  const showPw = !!pwRes && (pwRes.available || !!pwRes.problem || !!pwRes.live || !!pwRes.lastFailure);
+  // While a run is going the tab follows it: the backend's live view is read again every few seconds, and the saved results replace it when the run ends.
+  const running = !!pwRes?.live;
+  useEffect(() => { if (!running) return undefined; const t = setInterval(() => { void loadPw(); }, 3000); return () => clearInterval(t); }, [running, storiesBase, pwId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     setList(null); setErr(null);

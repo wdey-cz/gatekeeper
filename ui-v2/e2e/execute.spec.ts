@@ -687,3 +687,52 @@ test('the section "Tell in your words how to run the test" sends the typed text 
   await openExecute(page);
   await expect(page.getByTestId('explicit-instructions')).toHaveValue(TEXT);
 });
+
+test('Heal and run again is offered only when the backend says tests failed, explains itself, asks for the same typed name and sends only that name', async ({ page }) => {
+  const bodies: unknown[] = [];
+  let healCalls = 0;
+  let offered = true;
+  await mockSavedStory(page, () => readyView(), async (p) => {
+    await p.route(new RegExp(`${BASE}/${ID}/playwright/heal$`), (r) => {
+      if (r.request().method() === 'GET') return r.fulfill({ json: offered ? { enabled: true, visible: true, available: true, reason: null, failed: [{ caseId: 'TC-001', title: 'TC-001 | ADO 1 | t', file: 'a.spec.ts' }, { caseId: 'TC-004', title: 'TC-004 | ADO 2 | t', file: 'a.spec.ts' }] } : { enabled: true, visible: true, available: false, reason: 'No test failed in the last run.', failed: [] } });
+      healCalls += 1; bodies.push(r.request().postDataJSON());
+      return r.fulfill({ status: 202, json: execJobView('running', ['[Healer] Repairing 2 failed test(s) with the Healer agent']) });
+    });
+    await p.route('**/api/jobs/J-exec', (r) => r.fulfill({ json: execJobView('running', ['[Healer] Repairing 2 failed test(s) with the Healer agent']) }));
+  });
+  await signIn(page);
+  await openExecute(page);
+  const heal = page.getByTestId('playwright-heal');
+  await expect(heal).toBeVisible();
+  await expect(heal).toHaveText('Heal and Execute');
+  await heal.click();
+  await expect(page.getByTestId('execute-confirm-box')).toBeVisible();
+  await expect(page.getByTestId('heal-confirm-text')).toContainText('2 failed test(s) (TC-001, TC-004)');
+  await expect(page.getByTestId('execute-confirm')).toBeDisabled();
+  await page.getByTestId('execute-name').fill(' Synthetic Tester ');
+  await page.getByTestId('execute-confirm').click();
+  await expect(page.getByTestId('execute-console')).toContainText('[Healer] Repairing 2 failed test(s)');
+  expect(bodies).toEqual([{ typedName: 'Synthetic Tester' }]);
+  expect(healCalls).toBe(1);
+});
+
+test('Heal and Execute is shown disabled with the reason when tests and results exist but nothing failed, and is hidden when they do not exist', async ({ page }) => {
+  await mockSavedStory(page, () => readyView(), async (p) => {
+    await p.route(new RegExp(`${BASE}/${ID}/playwright/heal$`), (r) => r.fulfill({ json: { enabled: true, visible: true, available: false, reason: 'No test failed in the last run.', failed: [] } }));
+  });
+  await signIn(page);
+  await openExecute(page);
+  await expect(page.getByTestId('playwright-execute')).toBeVisible();
+  await expect(page.getByTestId('playwright-heal')).toBeDisabled();
+  await expect(page.getByTestId('heal-note')).toContainText('No test failed in the last run.');
+});
+
+test('Heal and Execute is hidden when there are no generated tests or results', async ({ page }) => {
+  await mockSavedStory(page, () => readyView(), async (p) => {
+    await p.route(new RegExp(`${BASE}/${ID}/playwright/heal$`), (r) => r.fulfill({ json: { enabled: true, visible: false, available: false, reason: 'Run the tests first: there are no results for the current plan.', failed: [] } }));
+  });
+  await signIn(page);
+  await openExecute(page);
+  await expect(page.getByTestId('playwright-execute')).toBeVisible();
+  await expect(page.getByTestId('playwright-heal')).toHaveCount(0);
+});

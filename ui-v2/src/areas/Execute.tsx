@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { get, getPlaywrightPlan, post, put, runUrl, savePlaywrightPlanText, startPlaywrightExecute, startPlaywrightPlan, type ExecutionStoryList, type ExecutionStoryView, type Job, type PlaywrightPlanView } from '../api';
+import { get, getPlaywrightHeal, getPlaywrightPlan, post, put, runUrl, savePlaywrightPlanText, startPlaywrightExecute, startPlaywrightHeal, startPlaywrightPlan, type ExecutionStoryList, type HealStatusView, type ExecutionStoryView, type Job, type PlaywrightPlanView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
 import { StoryFeatures } from './StoryFeatures';
@@ -214,7 +214,8 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
   const a = useApp();
   const [pw, setPw] = useState<PlaywrightPlanView | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<false | 'execute' | 'heal'>(false);
+  const [heal, setHeal] = useState<HealStatusView | null>(null);
   const [name, setName] = useState('');
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -235,6 +236,8 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
   // A job started, moved on or ended: read the state the backend now records.
   useEffect(() => { void load(); }, [jobId, job?.state, load]);
   useEffect(() => { void load(); }, [execId, execJob?.state, load]);
+  // Whether Heal and run again is offered: the backend decides (the Healer agent is on, tests failed in the last run, nothing is running).
+  useEffect(() => { void getPlaywrightHeal(base, executionId).then(setHeal).catch(() => setHeal(null)); }, [base, executionId, execId, execJob?.state, jobId, job?.state]);
   // Reopening Execute while a job is running follows that job again: it lives in the backend, not in this page.
   useEffect(() => {
     if (job || execJob || !pw?.busy) return;
@@ -250,7 +253,7 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
   };
   const confirmExecute = async () => {
     setErr(null); setStarting(true);
-    try { follow(await startPlaywrightExecute(base, executionId, name.trim())); setConfirming(false); setName(''); } catch (e) { const m = errorText(e); void load().then(() => setErr(m)); } finally { setStarting(false); }
+    try { follow(await (confirming === 'heal' ? startPlaywrightHeal : startPlaywrightExecute)(base, executionId, name.trim())); setConfirming(false); setName(''); } catch (e) { const m = errorText(e); void load().then(() => setErr(m)); } finally { setStarting(false); }
   };
   const saveEdit = async () => {
     if (!pw) return;
@@ -259,7 +262,7 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
   };
   // The gateway's refusals (why a call was not allowed) belong to the planner's story, so they are shown with its own lines.
   const lines = (job?.logs ?? []).map((l) => l.message).filter((m) => m.startsWith('[Planner]') || m.startsWith('tool call:') || m.startsWith('Refused by the gateway'));
-  const execLines = (execJob?.logs ?? []).map((l) => l.message).filter((m) => /^\[(Execute|Generator|Executor)\]/.test(m) || m.startsWith('tool call:'));
+  const execLines = (execJob?.logs ?? []).map((l) => l.message).filter((m) => /^\[(Execute|Generator|Healer|Executor)\]/.test(m) || m.startsWith('tool call:'));
   const planning = active || pw?.status === 'planning';
   const executing = execActive || pw?.status === 'generating' || pw?.status === 'running';
   const planBadge = !pw ? null
@@ -279,7 +282,8 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
         <div className="plan-buttons">
           <button className="secondary" disabled={!pw || !pw.canSavePlan || planning || executing || starting} onClick={() => void save()} data-testid="save-plan">Save Plan</button>
           {/* Enabled only from the backend's own readiness; the typed name below is the one confirmation. */}
-          <button disabled={!pw?.executeReady || planning || executing || starting || confirming} onClick={() => setConfirming(true)} data-testid="playwright-execute" title={pw?.executeNote ?? undefined}>Execute</button>
+          <button disabled={!pw?.executeReady || planning || executing || starting || !!confirming} onClick={() => setConfirming('execute')} data-testid="playwright-execute" title={pw?.executeNote ?? undefined}>Execute</button>
+          {heal?.visible && <button className="secondary" disabled={!heal.available || !pw?.executeReady || planning || executing || starting || !!confirming} onClick={() => setConfirming('heal')} data-testid="playwright-heal" title={heal.available ? `The Healer agent repairs the ${heal.failed.length} failed test(s), then Execute runs again` : heal.reason ?? undefined}>Heal and Execute</button>}
           {execActive && <button onClick={cancel} data-testid="execute-cancel">Cancel</button>}
         </div>
       </div>
@@ -299,12 +303,14 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
         <span className="muted small">Saved with the plan when you click Save Plan.</span>
       </div>
       {pw && !pw.executeReady && pw.executeNote && !active && !execActive && <p className="muted small" data-testid="execute-note">{pw.executeNote}</p>}
+      {heal?.visible && !heal.available && !active && !execActive && !confirming && <p className="muted small" data-testid="heal-note">Heal and Execute is not available: {heal.reason}</p>}
       {confirming && (
         <div className="stack" data-testid="execute-confirm-box">
+          {confirming === 'heal' && <p className="small" data-testid="heal-confirm-text">Heal sends the {heal?.failed.length ?? 0} failed test(s) ({[...new Set((heal?.failed ?? []).map((f) => f.caseId))].join(', ')}) to the Healer agent, which may open the application read-only to find working locators and edits only the generated spec files. The repaired files are validated before they are stored; if they are refused the earlier tests are kept. Then Execute runs, as below.</p>}
           <p className="small">Execute prepares the Playwright tests (valid ones are reused), runs them in Microsoft Edge against the environment of this execution story, and makes the report. Data in that environment may be created, changed or deleted by the tests and is not restored. Type your name to confirm.</p>
           <label>Your name<input aria-label="Your name" data-testid="execute-name" value={name} maxLength={200} autoComplete="off" onChange={(e) => setName(e.target.value)} /></label>
           <div style={{ display: 'flex', gap: 12 }}>
-            <button disabled={!name.trim() || starting} onClick={() => void confirmExecute()} data-testid="execute-confirm">Confirm and start</button>
+            <button disabled={!name.trim() || starting} onClick={() => void confirmExecute()} data-testid="execute-confirm">{confirming === 'heal' ? 'Confirm: Heal and Execute' : 'Confirm and start'}</button>
             <button onClick={() => { setConfirming(false); setName(''); }} data-testid="execute-confirm-cancel">Cancel</button>
           </div>
         </div>
@@ -316,7 +322,7 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
       {pw?.status === 'plan-failed' && pw.lastError && <Notice kind="bad"><span data-testid="plan-error">{pw.lastError.message}</span></Notice>}
       {(pw?.status === 'plan-saved' || pw?.status === 'generated') && pw.lastError && <Notice kind="warn"><span data-testid="replan-error">The last attempt to replace the plan did not finish ({pw.lastError.message}). The earlier plan{pw.testsGenerated ? ' and its tests are' : ' is'} kept.</span></Notice>}
       {pw && pw.problems.length > 0 && <ul className="tight" data-testid="plan-problems">{pw.problems.map((p, i) => <li key={i}>{p}</li>)}</ul>}
-      {job && <p className="small muted" data-testid="plan-job">{job.state === 'queued' || job.state === 'running' ? job.stage : job.state} · {minutes(job.elapsedMs)} elapsed</p>}
+      {job && <p className={`small ${job.state === 'queued' || job.state === 'running' ? 'running-red' : 'muted'}`} data-testid="plan-job">{job.state === 'queued' || job.state === 'running' ? job.stage : job.state} · {minutes(job.elapsedMs)} elapsed</p>}
       {lines.length > 0 && <ConsoleBox title="Planner console" lines={lines.slice(-200)} testId="plan-console" />}
       {pw?.planMarkdown && (
         <details className="story-details" data-testid="plan-view">
@@ -339,7 +345,7 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
       {execJob && (
         <div className="stack" data-testid="execute-progress" aria-live="polite">
           <Notice kind={execJob.state === 'failed' ? 'bad' : execJob.state === 'cancelled' ? 'warn' : 'info'}><span data-testid="execute-status">{EXEC_STATUS[execJob.state] ?? execJob.state}</span></Notice>
-          {execActive && <p className="small muted" data-testid="execute-step">Step: <strong>{execJob.stage}</strong> · {minutes(execJob.elapsedMs)} elapsed</p>}
+          {execActive && <p className="small running-red" data-testid="execute-step">Step: <strong>{execJob.stage}</strong> · {minutes(execJob.elapsedMs)} elapsed</p>}
           {execJob.state === 'failed' && execJob.error && <Notice kind="bad"><span data-testid="execute-error">{execJob.error}</span></Notice>}
           {execJob.state === 'completed' && <div><button className="secondary" onClick={() => a.go('results')} data-testid="view-results">View results</button></div>}
           {rep?.state === 'failed' && <Notice kind="warn"><span data-testid="execute-report-warning">The tests ran, but the report could not be made: {rep.message}. The results are kept. Open Results and use Generate report to try again; no test is run again.</span></Notice>}

@@ -412,6 +412,18 @@ describe('runPlannerAgent: what the backend builds and passes', () => {
     assert.throws(() => plannerSeedSource({ profileDir: 'p', allowedHosts: [], startUrl: ORION, headless: false }), /at least one allowed host/);
   });
 
+  it('a seed attaches to a signed-in Edge only by a loopback debugging address; without one it launches its own', () => {
+    const base = { profileDir: 'p', allowedHosts: ['devtest.example.com'], startUrl: ORION, headless: false };
+    const attach = plannerSeedSource({ ...base, cdpEndpoint: 'http://127.0.0.1:9222' });
+    assert.match(attach, /connectOverCDP\(CDP_ENDPOINT\)/);
+    assert.match(attach, /const CDP_ENDPOINT: string \| null = "http:\/\/127\.0\.0\.1:9222"/);
+    assert.match(attach, /isNavigationRequest/, 'the host restriction stays');
+    assert.match(plannerSeedSource(base), /const CDP_ENDPOINT: string \| null = null;/);
+    for (const bad of ['http://example.com:9222', 'https://127.0.0.1:9222', 'http://127.0.0.1:9222/json', 'ws://127.0.0.1:9222', 'http://localhost:9222']) {
+      assert.throws(() => plannerSeedSource({ ...base, cdpEndpoint: bad }), /loopback address/, bad);
+    }
+  });
+
   it('PlannerAgentRunner exposes one method and passes the injected run through', async () => {
     const attemptDir = path.join(mkdtempSync(path.join(os.tmpdir(), 'gk-planner-agent-')), 'attempt');
     let seen: ClaudeRunRequest | null = null;

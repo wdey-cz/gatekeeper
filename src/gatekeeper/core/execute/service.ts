@@ -9,6 +9,7 @@ import { edgeVersion as installedEdgeVersion } from '../browser/edge';
 import type { EnvironmentPolicy } from '../browser/environments';
 import { EXECUTION_TOOL_NAMES, EXECUTION_WITHHELD_NAMES, ExecutionGateway, STORY_SELECT_TEXT_TOOL, serveGateway, storyStepId, type RunningGateway, type StoryStep } from '../browser/gateway';
 import { McpHttpClient } from '../browser/mcpClient';
+import { startEdgeSession, type EdgeSession, type EdgeSessionOptions } from './edgeSession';
 import { lockProfile, startBrowserServer, type BrowserServerOptions, type RunningBrowserServer } from '../browser/mcpServer';
 import type { GatekeeperConfig } from '../config';
 import { hashOf, sha256 } from '../publish/store';
@@ -96,6 +97,8 @@ export interface PlaywrightPlanDeps {
   browserConfig?: (environment: string) => BrowserCheckConfig;
   environmentPolicy?: EnvironmentPolicy;
   startServer?: (opts: BrowserServerOptions) => Promise<RunningBrowserServer>;
+  /** Starts Edge itself for the agent sign-in so it can be closed gracefully (the session survives only a graceful close). Absent with an injected `startServer`: the server then owns the browser, as before. */
+  startEdge?: (opts: EdgeSessionOptions) => Promise<EdgeSession>;
   client?: (url: string) => McpHttpClient;
   lockProfile?: (profileDir: string) => () => void;
   runSession?: typeof runBrowserSession;
@@ -525,12 +528,13 @@ export class PlaywrightPlanService {
    * client so the profile is free for the agent's own browser, and call `use` while the profile lock is still held. The lock is always released.
    * The agent never sees credentials; it receives only the signed-in profile and the approved hosts.
    */
-  async withSignedInProfile<T>(input: Pick<DiscoveryInput, 'environment' | 'cases' | 'attemptKey' | 'progress' | 'hooks'>, use: (browser: { bcfg: BrowserCheckConfig; startUrl: string }) => Promise<T>): Promise<T> {
+  async withSignedInProfile<T>(input: Pick<DiscoveryInput, 'environment' | 'cases' | 'attemptKey' | 'progress' | 'hooks'>, use: (browser: { bcfg: BrowserCheckConfig; startUrl: string; cdpEndpoint?: string }) => Promise<T>): Promise<T> {
     const { environment, cases, progress, hooks } = input;
     const project = this.config.project;
     let server: RunningBrowserServer | null = null;
     let client: McpHttpClient | null = null;
     let unlock: (() => void) | null = null;
+    let edgeSession: EdgeSession | null = null;
     const outDir = path.join(os.tmpdir(), `gatekeeper-planner-agent-signin-${input.attemptKey}-${randomBytes(3).toString('hex')}`);
     try {
       hooks.step(2);
@@ -541,7 +545,12 @@ export class PlaywrightPlanService {
       if (project.browserChannel === 'msedge' && !edge) throw new StepFailure('browser-missing', 'Microsoft Edge is not installed; it is mandatory (no fallback browser).');
       try { unlock = (this.deps.lockProfile ?? lockProfile)(bcfg.profileDir); } catch (error) { throw new StepFailure('profile-in-use', `The browser profile is in use: ${safeMessage((error as Error).message)}`); }
       try {
+        // Edge is started here and the MCP server only attaches to it, so Edge can be closed gracefully after the sign-in: when the server owns the browser it is
+        // terminated, and a sign-in that lives in a session cookie is lost before the agent's own browser opens (the same approach as the Playwright run).
+        const startEdge = this.deps.startEdge ?? (this.deps.startServer ? null : startEdgeSession);
+        if (startEdge) edgeSession = await startEdge({ profileDir: bcfg.profileDir, headless: bcfg.headless });
         server = await (this.deps.startServer ?? startBrowserServer)({
+          ...(edgeSession ? { cdpEndpoint: edgeSession.endpoint } : {}),
           version: bcfg.mcpVersion, browser: bcfg.browser, ...(project.legacyNamespace ? {} : { permittedChannels: project.policy.browser.channels }), profileDir: bcfg.profileDir, outputDir: outDir, headless: bcfg.headless,
           navigationTimeoutMs: bcfg.timeoutMs, actionTimeoutMs: 10_000,
         });
@@ -579,10 +588,23 @@ export class PlaywrightPlanService {
       client = null;
       if (server) { try { await (server as RunningBrowserServer).stop(); } catch { /* ignore */ } server = null; }
       hooks.step(4);
-      return await use({ bcfg, startUrl: bcfg.apps[needed[0]].url });
+      // Edge stays open (signed in) while the agent runs: its browser attaches to this one, because a sign-in kept in a session cookie survives no restart. Edge is closed
+      // gracefully afterwards, whatever the agent did.
+      const live = edgeSession as EdgeSession | null;
+      try {
+        return await use({ bcfg, startUrl: bcfg.apps[needed[0]].url, ...(live ? { cdpEndpoint: live.endpoint } : {}) });
+      } finally {
+        if (live) {
+          let how: string = 'failed';
+          try { how = await live.stop(); } catch { /* the lock is released below */ }
+          edgeSession = null;
+          progress.log(how === 'graceful' ? 'The sign-in browser was closed gracefully.' : `The sign-in browser did not close gracefully (${how}).`, how === 'graceful' ? 'info' : 'warn');
+        }
+      }
     } finally {
       try { await client?.close(); } catch { /* ignore */ }
       if (server) { try { await (server as RunningBrowserServer).stop(); } catch { /* ignore */ } }
+      if (edgeSession) { try { await (edgeSession as EdgeSession).stop(); } catch { /* ignore */ } }
       try { unlock?.(); } catch { /* ignore */ }
       try { rmSync(outDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }

@@ -8,6 +8,7 @@ import { loadConfig } from '../config';
 import { ExecutionStoryService, type ExecutionPlanFile } from '../execute/executionStory';
 import { ExecutionPlaywrightGenerateService, dblclickIssues, matchClose, parsePlanCases, splitArgs, testTitle, validateExecutionGeneration, type ExecutionValidationContext } from '../execute/playwrightGenerate';
 import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
+import { ExecutionPlaywrightHealService, weakenedBy } from '../execute/playwrightHeal';
 import { PlaywrightExecutionStore } from '../execute/playwrightExecutionStore';
 import { dataEnvName } from '../execute/generate';
 import { scanSpec } from '../execute/playwrightResults';
@@ -260,7 +261,7 @@ describe('Generate: with the standalone Generator agent', () => {
     return { gen, seen };
   };
 
-  it('stores the agent\'s files after the same validation, never starts the tool-less session, and gives the agent names and variables only', async () => {
+  it('stores the agent\'s files after the same validation, never starts the tool-less session, and gives the agent the supplied data only through suppliedData', async () => {
     const s = await setup();
     const { gen, seen } = withAgent(s, async (req) => {
       req.trace?.({ kind: 'tool-call', seq: 1, name: 'mcp__playwright-test__browser_type', input: { text: VALUE }, resultText: `snapshot ${VALUE}`, isError: false });
@@ -276,7 +277,9 @@ describe('Generate: with the standalone Generator agent', () => {
     assert.deepEqual(req.caseIds, ['TC-001', 'TC-002']);
     assert.ok(String(req.textInputs['plan.md']).includes('## Scenario 1: TC-001'));
     assert.deepEqual(req.suppliedValues, [VALUE], 'the guard receives the value only to hash it');
-    assert.ok(!JSON.stringify({ ...req, suppliedValues: undefined, trace: undefined }).includes(VALUE), 'no other input carries a value');
+    // Owner decision 2026-12-15: the agents may read the supplied test data (synthetic), through `suppliedData` only; every other input stays free of values.
+    assert.deepEqual(req.suppliedData?.map((d: { value: string }) => d.value), [VALUE], 'the agent may read the supplied data, with its name');
+    assert.ok(!JSON.stringify({ ...req, suppliedValues: undefined, suppliedData: undefined, trace: undefined }).includes(VALUE), 'no other input carries a value');
     assert.ok(JSON.stringify(req.inputs['conventions.json']).includes('gatekeeper-gk'));
     assert.ok(s.logs.some((l) => /Generator agent finished \(1 of 1 batch\(es\); 7 tool call\(s\); guard allowed 7, refused 1\)/.test(l)));
     // the debug logs: the backend log, and the agent's own trace in one file (tool calls and guard), without the value
@@ -432,6 +435,29 @@ const ctxOf = (s: Setup): ExecutionValidationContext => ({
   extraEnvNames: ['GK_URL_ORION', 'GK_TESTDATA_EXISTING_VCC_ID'], generationDir: '/', allowedImports: [], planCases: s.plan, values: [{ name: 'Existing VCC ID', value: VALUE }],
 });
 const check = (s: Setup, content: string, name = 'widgets.spec.ts') => validateExecutionGeneration(PlaywrightGenerationOutput.parse(output(s.plan, [{ path: name, content }], undefined, PLAN_SHA)), ctxOf(s));
+
+describe('Generate: the tests are in the order of the plan', () => {
+  it('accepts tests in plan order and puts the stored files in plan order', async () => {
+    const s = await setup();
+    const r = validateExecutionGeneration(PlaywrightGenerationOutput.parse(output(s.plan, [
+      { path: 'second.spec.ts', content: spec(s.plan, ['TC-002']) }, { path: 'first.spec.ts', content: spec(s.plan, ['TC-001']) },
+    ], undefined, PLAN_SHA)), ctxOf(s));
+    assert.deepEqual(r.issues, []);
+    assert.deepEqual(r.value?.files.map((f) => f.name), ['first.spec.ts', 'second.spec.ts']);
+  });
+
+  it('refuses a file whose tests run a later case before an earlier one, naming the cases', async () => {
+    const s = await setup();
+    const r = check(s, spec(s.plan, ['TC-002', 'TC-001']));
+    assert.match(r.issues.join(' | '), /not in the order of the plan: TC-001 comes before TC-002/);
+    assert.equal(r.value, null);
+  });
+
+  it('accepts the same file when its tests follow the plan', async () => {
+    const s = await setup();
+    assert.deepEqual(check(s, spec(s.plan, ['TC-001', 'TC-002'])).issues, []);
+  });
+});
 
 describe('Generate: text selection through the gk contract', () => {
   const highlight = (s: Setup, extra: string): string => spec(s.plan, ['TC-001'], { body: () => extra });
@@ -683,5 +709,111 @@ describe('Generate: existing highlights through gk.inspectSelection and gk.adjus
       assert.equal(r.value, null, code);
       assert.ok(r.issues.some((i) => re.test(i)), `${code} -> ${JSON.stringify(r.issues)}`);
     }
+  });
+});
+
+describe('Heal: repairing the failed tests with the Healer agent', () => {
+  const now = () => new Date('2026-12-13T10:00:00.000Z');
+  const signedIn = { withSignedInProfile: async (input: any, use: any) => { input.hooks.step(2); input.hooks.step(3); input.hooks.step(4); return use({ bcfg: { repoRoot: process.cwd() }, startUrl: 'https://devtest.example.com/orion/queue' }); } };
+  const agent = (files: Array<{ path: string; content: string }>, over: Record<string, unknown> = {}) => ({ ok: true, failure: null, files, report: 'Fixed the locator.', agentSha256: 'a'.repeat(64), model: 'haiku', costUsd: 0.1, turns: 3, durationMs: 1000, toolCalls: 5, guard: { allowed: 5, denied: 0, denials: [] }, ...over });
+  /** A story whose tests were generated and run, with the stated outcome of each case. */
+  async function ran(failed: string[] = ['TC-001', 'TC-002']) {
+    const s = await setup();
+    const files = [{ name: 'widgets.spec.ts', content: spec(s.plan, ['TC-001', 'TC-002']), caseIds: ['TC-001', 'TC-002'] }];
+    const g = await s.store.begin(IDS, 'generate', s.store.read(IDS).revision);
+    await s.store.completeGeneration(IDS, g.token, files, [{ caseId: 'TC-009', reason: 'Skipped by the plan: example' }]);
+    const planSha = s.store.readState(IDS)!.plan!.sha256;
+    const r = await s.store.begin(IDS, 'run', s.store.read(IDS).revision);
+    const tests = ['TC-001', 'TC-002'].map((id, i) => ({ testId: `T00${i + 1}`, file: 'widgets.spec.ts', title: testTitle(id, s.plan.find((p) => p.caseId === id)!.adoId, 'widget'), caseId: id, status: failed.includes(id) ? 'failed' : 'passed', error: failed.includes(id) ? `[2mexpect( [22m failed strict mode violation with ${VALUE}` : null }));
+    await s.store.completeRun(IDS, r.token, { results: JSON.stringify({ planSha256: planSha, endedAt: '2026-12-13T09:59:00.000Z', evidence: [], tests }), evidence: [] });
+    const make = (run?: (req: any) => Promise<any>) => {
+      const seen: any[] = [];
+      const svc = new ExecutionPlaywrightHealService(s.config, s.stories, { now, ...(run ? { healerAgent: { run: async (req: any) => { seen.push(req); return run(req); } } as never, signedIn: signedIn as never } : {}) });
+      return { svc, seen };
+    };
+    return { s, make, original: files[0].content };
+  }
+  const heal = (s: Setup, svc: ExecutionPlaywrightHealService, signal?: AbortSignal) => svc.heal({ ...IDS, actor: ACTOR, progress: s.progress(signal) });
+  const fixed = (text: string) => text.split("page.locator('main')").join("page.getByRole('main')");
+
+  it('is offered only when the Healer agent is on and a test failed in the last run for the current plan', async () => {
+    const off = await ran();
+    const a = off.make().svc.status(IDS);
+    assert.deepEqual([a.enabled, a.visible, a.available], [false, true, false], 'shown (tests and results exist) but not available while the agent is off');
+    assert.match(String(a.reason), /Healer agent is off/);
+    assert.throws(() => off.make().svc.preflight(IDS), /Healer agent is off/);
+    const green = await ran([]);
+    const b = green.make(async () => agent([])).svc.status(IDS);
+    assert.deepEqual([b.enabled, b.available, b.reason], [true, false, 'No test failed in the last run.']);
+    const red = await ran(['TC-002']);
+    const c = red.make(async () => agent([])).svc.status(IDS);
+    assert.deepEqual([c.available, c.failed.map((f) => f.caseId)], [true, ['TC-002']]);
+    const fresh = await setup();
+    const d = new ExecutionPlaywrightHealService(fresh.config, fresh.stories, { now, healerAgent: { run: async () => agent([]) } as never, signedIn: signedIn as never }).status(IDS);
+    assert.deepEqual([d.visible, d.available], [false, false], 'no tests and no results: not shown');
+  });
+
+  it('gives the agent the files, the scrubbed failures and the plan, stores the repaired files after validation and leaves the tests valid for the unchanged plan', async () => {
+    const { s, make, original } = await ran();
+    const { svc, seen } = make(async () => agent([{ path: 'widgets.spec.ts', content: fixed(original) }]));
+    const r = await heal(s, svc);
+    assert.equal(r.status, 'healed', JSON.stringify(r));
+    assert.deepEqual(r.changedFiles, ['widgets.spec.ts']);
+    const req = seen[0];
+    assert.deepEqual(req.failures.map((f: any) => f.caseId), ['TC-001', 'TC-002']);
+    assert.ok(!JSON.stringify(req.failures).includes(VALUE), 'the supplied value is scrubbed from the errors');
+    assert.ok(!JSON.stringify(req.failures).includes('[2m'), 'terminal colour codes are removed');
+    assert.equal(req.files[0].content, original);
+    assert.ok(String(req.textInputs['plan.md']).includes('## Scenario 1: TC-001'));
+    assert.ok(req.suppliedValues.includes(VALUE));
+    assert.equal(readFileSync(path.join(s.dir, 'tests', 'widgets.spec.ts'), 'utf8'), fixed(original));
+    const state = s.store.readState(IDS)!;
+    assert.deepEqual([state.status, state.tests?.files[0].caseIds, state.tests?.omitted.map((o) => o.caseId)], ['generated', ['TC-001', 'TC-002'], ['TC-009']]);
+    assert.ok(s.store.reusableTests(IDS), 'the repaired tests are reused by the next Execute');
+    assert.ok(!allText(s).includes(VALUE) && !readFileSync(path.join(s.dir, 'debug', 'healer.log'), 'utf8').includes(VALUE));
+  });
+
+  it('refuses repaired files that drop an assertion, add or remove a file or change the tests, and keeps the earlier tests', async () => {
+    const { s, make, original } = await ran();
+    const cases: Array<[string, Array<{ path: string; content: string }>, RegExp]> = [
+      ['a dropped assertion', [{ path: 'widgets.spec.ts', content: original.replace("await expect(page.locator('main')).toBeVisible();", 'await Promise.resolve();') }], /fewer expect\(/],
+      ['a new file', [{ path: 'widgets.spec.ts', content: original }, { path: 'extra.spec.ts', content: spec(s.plan, ['TC-001']) }], /a new file was added/],
+      ['a removed file', [], /the file was removed/],
+      ['a dropped test', [{ path: 'widgets.spec.ts', content: spec(s.plan, ['TC-001']) }], /the tests of the file changed/],
+      ['a forbidden construct', [{ path: 'widgets.spec.ts', content: fixed(original).replace("await page.goto(", "await page.waitForTimeout(500);\n    await page.goto(") }], /./],
+    ];
+    for (const [label, files, expected] of cases) {
+      const { svc } = make(async () => agent(files));
+      const r = await heal(s, svc);
+      assert.equal(r.status, 'failed', label);
+      assert.match([r.failure?.message, ...r.issues].join(' | '), expected, label);
+      assert.equal(readFileSync(path.join(s.dir, 'tests', 'widgets.spec.ts'), 'utf8'), original, `${label}: the earlier tests are kept`);
+      assert.ok(s.store.reusableTests(IDS), `${label}: the earlier tests are recorded again and can run`);
+      assert.equal(s.store.readState(IDS)!.status, 'generated');
+    }
+  });
+
+  it('records the earlier tests again after an agent failure, a cancellation and an unchanged result, and reports each', async () => {
+    const { s, make, original } = await ran();
+    const failed = await heal(s, make(async () => agent([], { ok: false, failure: { kind: 'timeout', message: 'took too long' } })).svc);
+    assert.deepEqual([failed.status, failed.failure?.kind], ['failed', 'agent']);
+    const same = await heal(s, make(async () => agent([{ path: 'widgets.spec.ts', content: original }])).svc);
+    assert.equal(same.status, 'unchanged');
+    const ctl = new AbortController();
+    const cancelled = await heal(s, make(async () => { ctl.abort(); return agent([{ path: 'widgets.spec.ts', content: fixed(original) }]); }).svc, ctl.signal);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(readFileSync(path.join(s.dir, 'tests', 'widgets.spec.ts'), 'utf8'), original);
+    assert.ok(s.store.reusableTests(IDS));
+  });
+
+  it('refuses to start while an operation is recorded as running, and weakenedBy compares assertion counts only', async () => {
+    const { s, make } = await ran();
+    const g = await s.store.begin(IDS, 'run', s.store.read(IDS).revision);
+    assert.match(String(make(async () => agent([])).svc.status(IDS).reason), /running|interrupted/);
+    await assert.rejects(heal(s, make(async () => agent([])).svc), /./);
+    await s.store.completeRun(IDS, g.token);
+    assert.equal(weakenedBy('expect(a)\nexpect(b)', 'expect(a)'), 'it has fewer expect(...) assertions than before');
+    assert.equal(weakenedBy("await gk.verify(p, 'TC-001', 'TC-001.S1', async () => { expect(a); })", "expect(a);"), 'it has fewer gk.verify(...) calls than before');
+    assert.equal(weakenedBy('expect(a)', 'expect(b)\nexpect(c)'), null);
   });
 });

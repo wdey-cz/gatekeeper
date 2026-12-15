@@ -12,7 +12,7 @@ import type { McpHttpClient } from '../browser/mcpClient';
 import { loadConfig } from '../config';
 import { ExecutionStoryService, type ExecutionPlanFile } from '../execute/executionStory';
 import { parsePlanCases } from '../execute/playwrightGenerate';
-import { ExecutionPlaywrightPlanService, redactValues, renderExecutionPlan, unavailableData, validateStoryPlan } from '../execute/playwrightPlan';
+import { ExecutionPlaywrightPlanService, orderCasesByStory, redactValues, renderExecutionPlan, unavailableData, validateStoryPlan } from '../execute/playwrightPlan';
 import { PlaywrightExecutionStore } from '../execute/playwrightExecutionStore';
 import { FeatureSet, featureCaseFacts, renderFeatureFile } from '../execute/gherkin';
 import { playwrightPlanPrompt } from '../execute/prompt';
@@ -209,6 +209,33 @@ describe('Save Plan: the happy path', () => {
       await save(s);
       assert.doesNotMatch(readFileSync(path.join(s.dir, 'plan.md'), 'utf8'), /ADO test case ID: \d+/);
     }
+  });
+});
+
+describe('Save Plan: the order of the execution story', () => {
+  const ins = (order: number, ...ids: string[]) => ({ order, test_case_ids: ids });
+  const ids = (cs: Array<{ localCaseId: string }>) => cs.map((c) => c.localCaseId);
+  const cases = ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005'].map((localCaseId) => ({ localCaseId }));
+
+  it('orders cases by the instruction that names only that case, ahead of the shared one', () => {
+    const story = [ins(1, 'TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005'), ins(2, 'TC-004'), ins(3, 'TC-002'), ins(4, 'TC-001'), ins(5, 'TC-005'), ins(6, 'TC-003')];
+    assert.deepEqual(ids(orderCasesByStory(cases, story)), ['TC-004', 'TC-002', 'TC-001', 'TC-005', 'TC-003']);
+  });
+
+  it('keeps the approved order for equal places and for cases the story does not mention, and does not change its input', () => {
+    const story = [ins(2, 'TC-003', 'TC-001'), ins(1, 'TC-005')];
+    const before = ids(cases);
+    assert.deepEqual(ids(orderCasesByStory(cases, story)), ['TC-005', 'TC-001', 'TC-003', 'TC-002', 'TC-004']);
+    assert.deepEqual(ids(cases), before);
+    assert.deepEqual(ids(orderCasesByStory(cases, [])), before);
+  });
+
+  it('the batches of the planner follow the story order across the batch boundary', () => {
+    const many = Array.from({ length: 7 }, (_, i) => ({ localCaseId: 'TC-00' + (i + 1) }));
+    const story = [ins(10, ...ids(many)), ins(2, 'TC-007'), ins(3, 'TC-006'), ins(4, 'TC-001')];
+    const ordered = ids(orderCasesByStory(many, story));
+    assert.deepEqual(ordered.slice(0, 3), ['TC-007', 'TC-006', 'TC-001']);
+    assert.deepEqual(ordered.slice(3), ['TC-002', 'TC-003', 'TC-004', 'TC-005']);
   });
 });
 
@@ -723,6 +750,34 @@ describe('Save Plan: integration with the shared guarded discovery', () => {
     assert.deepEqual(listing(dir), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json']);
     assert.ok(!readFileSync(path.join(dir, 'plan.md'), 'utf8').includes(VALUE));
     assert.ok(logs.every((l) => !l.includes(VALUE)));
+  });
+});
+
+describe('the agent sign-in browser', () => {
+  it('starts Edge itself, keeps it open for the agent to attach to and closes it gracefully afterwards', async () => {
+    const config = baseConfig();
+    const profile = mkdtempSync(path.join(os.tmpdir(), 'gk-pwplan-edge-'));
+    const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: COMPASS, SSO_EMAIL: 'qa.automation@example.org', SSO_PASSWORD: AUTO_PASSWORD, SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, path.dirname(config.artifactRoot), TEST_ENVIRONMENTS);
+    const order: string[] = [];
+    let cdp: unknown = 'none';
+    const client = {
+      connect: async () => {}, close: async () => { order.push('client-closed'); },
+      callTool: async (name: string) => { const text = name === 'browser_tabs' ? `### Result\n- 0: (current) [App](${ORION})` : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
+    } as unknown as McpHttpClient;
+    const planner = new PlaywrightPlanService(config, {} as never, {} as never, {
+      now: () => new Date('2026-12-13T10:00:00.000Z'), sleep: async () => {}, browserConfig: () => bcfg, executable: 'unused', edgeVersion: () => '158.0.0.0', environmentPolicy: TEST_ENVIRONMENTS,
+      lockProfile: () => () => { order.push('unlocked'); },
+      startEdge: async () => { order.push('edge-started'); return { endpoint: 'http://127.0.0.1:9222', pid: 1, exited: () => false, stop: async () => { order.push('edge-stopped'); return 'graceful' as const; } }; },
+      startServer: async (o) => { cdp = o.cdpEndpoint; order.push('server-started'); return { url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => { order.push('server-stopped'); return 'killed' as const; } }; },
+      client: () => client,
+    });
+    const logs: string[] = [];
+    let seen: unknown = 'none';
+    await planner.withSignedInProfile({ environment: 'devtest', cases: [{ case: { product: 'Orion' } } as never], attemptKey: 'k', progress: { stage: () => undefined, log: (m: string) => logs.push(m), signal: undefined } as never, hooks: { step: () => undefined } as never }, async (b) => { order.push('agent'); seen = b.cdpEndpoint; });
+    assert.equal(cdp, 'http://127.0.0.1:9222', 'the server attaches to the Edge that was started');
+    assert.deepEqual(order, ['edge-started', 'server-started', 'client-closed', 'server-stopped', 'agent', 'edge-stopped', 'unlocked']);
+    assert.equal(seen, 'http://127.0.0.1:9222', 'the agent is given the signed-in Edge to attach to');
+    assert.ok(logs.some((l) => /closed gracefully/.test(l)));
   });
 });
 

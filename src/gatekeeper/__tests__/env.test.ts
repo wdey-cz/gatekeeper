@@ -18,7 +18,7 @@ import { BROWSER_ENV_KEYS, BrowserConfigError, browserEnvSources, loadEnvironmen
 import { loadBrowserCheckConfig } from '../../projects/sm1/browser-check/config';
 import { browserClaudeBaseEnv } from '../core/browser/agent';
 import { buildClaudeEnv } from '../core/runtime/claude';
-import { resolveGeneratorAgent, resolvePlannerAgent, resolvePlaywrightVision, resolveUiPort, resolveUiVariant, startWorkspace, UI_FOLDERS } from '../core/server/main';
+import { resolveGeneratorAgent, resolveHealerAgent, resolvePlannerAgent, resolvePlaywrightVision, resolveUiPort, resolveUiVariant, startWorkspace, UI_FOLDERS } from '../core/server/main';
 import { loadTestManagementConfig, readEnvSources } from '../../utils/ado/testManagementConfig';
 import { publicationMarker } from '../core/publish/adoFormat';
 import { EXECUTION_ENGINE } from '../core/execution/schema';
@@ -60,7 +60,7 @@ describe('alias registry', () => {
     for (const n of framework) assert.ok(registered.has(n), `framework setting ${n} is registered`);
     const browser = new Set(aliasesIn('browser').map((s) => s.legacy[0]));
     for (const n of BROWSER_ENV_KEYS.filter((k) => k.startsWith('SM1_'))) assert.ok(browser.has(n), `browser setting ${n} is registered`);
-    assert.deepEqual(aliasesIn('workspace').map((s) => s.canonical), ['GATEKEEPER_UI_PORT', 'GATEKEEPER_UI', 'GATEKEEPER_PLANNER_AGENT', 'GATEKEEPER_GENERATOR_AGENT', 'GATEKEEPER_PLAYWRIGHT_VISION']);
+    assert.deepEqual(aliasesIn('workspace').map((s) => s.canonical), ['GATEKEEPER_UI_PORT', 'GATEKEEPER_UI', 'GATEKEEPER_PLANNER_AGENT', 'GATEKEEPER_GENERATOR_AGENT', 'GATEKEEPER_HEALER_AGENT', 'GATEKEEPER_PLAYWRIGHT_VISION']);
     for (const internal of ['SM1_GUARD_AUTH_FILE', 'SM1_GUARD_AUTH_SHA256', 'SM1_BROWSER_GUARD_POLICY', 'SM1_BROWSER_GUARD_SHA256', 'SM1_E2E_PORT', 'SM1_E2E_WRITES']) {
       assert.ok(!CONFIGURATION_ALIASES.some((s) => s.legacy.includes(internal) || s.canonical === internal.replace('SM1_', 'GATEKEEPER_')), `${internal} is not aliased`);
       assert.ok(UNALIASED_VARIABLES[internal], `${internal} is classified`);
@@ -308,7 +308,7 @@ describe('typed configuration through canonical names', () => {
       ALLOW_TICKET_VALUES: 'true', PUBLISH_MODEL: 'haiku', PUBLISH_MAX_BUDGET_USD: '1', PUBLISH_MAX_OPS_PER_SESSION: '5', PUBLISH_SAMPLE_CASES: '10', DEFAULT_LINK_TYPE: 'parent',
       EXECUTION_ENV: 'devtest', BROWSER_CHANNEL: 'msedge', BROWSER_HEADLESS: 'true', BROWSER_TIMEOUT_MS: '30000', BROWSER_AUTH_WAIT_MS: '60000', BROWSER_PREFILL_SSO_EMAIL: 'false',
       BROWSER_MODEL: 'haiku', BROWSER_MAX_BUDGET_USD: '1', BROWSER_SESSION_TIMEOUT_MS: '120000', BROWSER_MAX_TOOL_CALLS: '20', BROWSER_PROFILE_DIR: path.join(os.tmpdir(), 'gk-profile-x'),
-      PLAYWRIGHT_MCP_VERSION: '0.0.90', UI_PORT: '5199', UI: 'v2', PLANNER_AGENT: 'on', GENERATOR_AGENT: 'on', PLAYWRIGHT_VISION: 'on',
+      PLAYWRIGHT_MCP_VERSION: '0.0.90', UI_PORT: '5199', UI: 'v2', PLANNER_AGENT: 'on', GENERATOR_AGENT: 'on', HEALER_AGENT: 'on', PLAYWRIGHT_VISION: 'on',
     };
     assert.equal(Object.keys(values).length, CONFIGURATION_ALIASES.length, 'every setting is exercised');
     const lines = (prefix: string) => Object.entries(values).map(([k, v]) => `${prefix}${k}=${v}`);
@@ -537,6 +537,18 @@ describe('GATEKEEPER_GENERATOR_AGENT (standalone Generator agent switch)', () =>
     assert.equal(resolveGeneratorAgent(root, { SM1_GENERATOR_AGENT: 'on' }), true, 'the legacy name works');
     assert.throws(() => resolveGeneratorAgent(root, { GATEKEEPER_GENERATOR_AGENT: 'yes' }), /must be on or off/);
     assert.throws(() => resolveGeneratorAgent(root, { GATEKEEPER_GENERATOR_AGENT: 'on', SM1_GENERATOR_AGENT: 'off' }), /conflict|differ/i);
+  });
+});
+
+describe('GATEKEEPER_HEALER_AGENT (standalone Healer agent switch)', () => {
+  it('is off by default, on only for on, accepts the legacy name and stops startup for anything else', () => {
+    const root = repo([]);
+    assert.equal(resolveHealerAgent(root, {}), false);
+    assert.equal(resolveHealerAgent(root, { GATEKEEPER_HEALER_AGENT: 'off' }), false);
+    assert.equal(resolveHealerAgent(root, { GATEKEEPER_HEALER_AGENT: 'on' }), true);
+    assert.equal(resolveHealerAgent(root, { SM1_HEALER_AGENT: 'on' }), true, 'the legacy name works');
+    assert.throws(() => resolveHealerAgent(root, { GATEKEEPER_HEALER_AGENT: 'yes' }), /must be on or off/);
+    assert.throws(() => resolveHealerAgent(root, { GATEKEEPER_HEALER_AGENT: 'on', SM1_HEALER_AGENT: 'off' }), /conflict|differ/i);
   });
 });
 

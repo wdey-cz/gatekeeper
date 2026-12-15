@@ -283,6 +283,22 @@ export function renderPlanSkeleton(c: Pick<RenderContext, 'storyId' | 'runId' | 
 /** Approved cases are planned in batches of this many (owner decision): one agent session, one turn per batch. */
 export const PLANNER_BATCH_SIZE = 3;
 
+/**
+ * The approved cases in the order of the execution story. A case's place is the first instruction that names only that case (its own steps), or, when
+ * it has none, the first instruction that names it; cases with no instruction keep their approved order at the end. Equal places keep the approved
+ * order. The plan, its batches and the generated tests follow this order, because the run executes in it.
+ */
+export function orderCasesByStory<T extends { localCaseId: string }>(cases: readonly T[], instructions: ReadonlyArray<{ order: number; test_case_ids: readonly string[] }>): T[] {
+  const sorted = [...instructions].sort((a, b) => a.order - b.order);
+  const place = (id: string): number => {
+    const own = sorted.find((i) => i.test_case_ids.length === 1 && i.test_case_ids[0] === id);
+    if (own) return own.order;
+    const any = sorted.find((i) => i.test_case_ids.includes(id));
+    return any ? any.order : Number.POSITIVE_INFINITY;
+  };
+  return cases.map((c, index) => ({ c, index, at: place(c.localCaseId) })).sort((x, y) => (x.at === y.at ? x.index - y.index : x.at - y.at)).map((x) => x.c);
+}
+
 const AGENT_OUTCOME = /^- Outcome:\s*(Planned|Skipped|Unresolved)\b/i;
 const AGENT_REASON = /^- Outcome reason:\s*(.*)$/i;
 const SCENARIO_HEADING = /^## Scenario \d+: (TC-\d{3})\b/;
@@ -515,7 +531,7 @@ export class ExecutionPlaywrightPlanService {
       lastStage = 'Mapping approved test cases';
       say('Mapping approved test cases');
       stage('Playwright plan: mapping approved test cases');
-      const cases = this.stories.approvedCases(ids.storyId, ids.runId);
+      const cases = orderCasesByStory(this.stories.approvedCases(ids.storyId, ids.runId), story.execution_story.instructions);
       const approved = cases.map((c) => c.localCaseId);
       const covered = story.test_cases_covered.map((c) => c.test_case_id);
       const missing = approved.filter((id) => !covered.includes(id));
@@ -589,15 +605,15 @@ export class ExecutionPlaywrightPlanService {
         const result = await this.planner.withSignedInProfile({
           environment, cases, attemptKey: token, progress: agentProgress,
           hooks: { step: (n) => { abortCheck(); lastStage = agentMessages[n] ?? PLAN_STEPS[n - 1] ?? lastStage; say(lastStage); stage(stepStage(n, PLAN_STEPS[n - 1] ?? '')); } },
-        }, ({ bcfg, startUrl }) => agent.run({
-          bcfg, startUrl, attemptDir, storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, caseIds: approved,
+        }, ({ bcfg, startUrl, cdpEndpoint }) => agent.run({
+          bcfg, startUrl, ...(cdpEndpoint ? { cdpEndpoint } : {}), attemptDir, storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, caseIds: approved,
           inputs: {
             'story.json': { storyId: ids.storyId, generationRunId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, applications: project.applications.map((a) => a.id), applicationKnowledge: applicationKnowledge(project) },
             'execution-story.json': executionStory,
             // The person's own words, exactly as typed. Guidance only: it cannot widen a guard, a host, a tool or a scope.
             ...(input.instructions?.trim() ? { 'instructions.json': { text: input.instructions } } : {}),
           },
-          batches, suppliedValues: [...individual.map((v) => v.value), ...(input.instructions?.trim() ? instructionValues(input.instructions) : [])], ...(progress.signal ? { signal: progress.signal } : {}),
+          batches, suppliedData: individual, suppliedValues: [...individual.map((v) => v.value), ...(input.instructions?.trim() ? instructionValues(input.instructions) : [])], ...(progress.signal ? { signal: progress.signal } : {}),
           onProgress: (e) => { if (e.kind !== 'tool') say(`Planner agent: ${e.detail}`); },
           trace: (e) => { if (e.kind === 'tool-call') mcTrace.write('tool-call', { seq: e.seq, name: e.name, input: e.input, result: e.resultText, isError: e.isError }, e.isError ? 'warn' : 'info'); else mcTrace.write('guard', { at: e.at, tool: e.tool, decision: e.decision, reason: e.reason }, e.decision === 'allow' ? 'info' : 'warn'); },
         }));

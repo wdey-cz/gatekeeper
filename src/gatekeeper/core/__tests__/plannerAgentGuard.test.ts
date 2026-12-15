@@ -146,3 +146,32 @@ describe('plannerAgentGuard (subprocess)', () => {
     assert.match(log, /"decision":"deny"/);
   });
 });
+
+describe('plannerAgentGuard: the dedicated sign-in account (owner decision 2026-12-15)', () => {
+  const LOGIN = 'qa.automation@example.org';
+  const PASS = 'Zq7!synthetic-pass-9';
+  const h = (v: string): string => createHash('sha256').update(v).digest('hex');
+  const withAccount = () => fixture({ signInLoginSha256: h(LOGIN), signInPasswordSha256: h(PASS) });
+
+  it('lets the agent type the sign-in login ID only into an account or e-mail field and the password only into a password field', () => {
+    const f = withAccount();
+    assert.equal(f.call(`${P}browser_type`, { element: 'Email address', ref: 'e1', text: LOGIN }).permissionDecision, 'allow');
+    assert.equal(f.call(`${P}browser_type`, { element: 'sign-in account field', ref: 'e1', text: LOGIN, submit: true }).permissionDecision, 'allow');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: PASS }).permissionDecision, 'allow');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: PASS, submit: true }).permissionDecision, 'allow');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Search by Visit ID', ref: 'e3', text: PASS }).permissionDecision, 'deny', 'the password goes only into a password field');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Search by Visit ID', ref: 'e3', text: LOGIN }).permissionDecision, 'deny', 'the login ID goes only into an account field');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Email address', ref: 'e1', text: PASS }).permissionDecision, 'deny', 'the password is never typed into an e-mail field');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: LOGIN }).permissionDecision, 'deny', 'the login ID is never typed into a password field');
+  });
+
+  it('still refuses every other value in a credential field, and without a configured account nothing changes', () => {
+    const f = withAccount();
+    assert.equal(f.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: 'some other password' }).permissionDecision, 'deny');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: VALUE }).permissionDecision, 'deny', 'a supplied test value is still not typed into a password field');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Search', ref: 'e1', text: VALUE }).permissionDecision, 'allow', 'supplied test data is unchanged');
+    const plain = fixture();
+    assert.equal(plain.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: PASS }).permissionDecision, 'deny');
+    assert.equal(plain.call(`${P}browser_type`, { element: 'Email address', ref: 'e1', text: LOGIN }).permissionDecision, 'deny');
+  });
+});

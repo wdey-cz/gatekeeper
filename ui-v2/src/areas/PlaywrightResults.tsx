@@ -14,7 +14,8 @@ const REPORT_NOTE: Record<string, string> = { none: 'No report has been generate
  */
 export function PlaywrightResultsCard({ storyId, base, executionId, res, generating, onGenerate, reportErr }: { storyId: number; base: string; executionId: string; res: PlaywrightResultsView; generating: boolean; onGenerate: () => void; reportErr: string | null }) {
   const c = res.counts;
-  const fresh = res.report.state === 'fresh';
+  const live = res.live ?? null;
+  const fresh = res.report.state === 'fresh' && !live;
   return (
     <section className="panel stack results-card" data-testid="pw-results">
       <div className="results-head">
@@ -32,6 +33,17 @@ export function PlaywrightResultsCard({ storyId, base, executionId, res, generat
           {!fresh && res.available && res.forCurrentPlan && <button disabled={generating} onClick={onGenerate} data-testid="generate-report">Generate report</button>}
         </div>
       </div>
+      {live && (
+        <Notice kind="info">
+          <span data-testid="results-live">Run in progress: {live.finished.length} of {live.total} test{live.total === 1 ? '' : 's'} finished. {res.available ? 'The results below are from the previous run and will be replaced when this one ends.' : 'The results appear here when the run ends.'}</span>
+        </Notice>
+      )}
+      {live && live.finished.length > 0 && (
+        <ul className="tight" data-testid="results-live-tests">
+          {live.finished.map((f) => <li key={`${f.caseId}-${f.title}`}><span className="mono">{f.caseId}</span> <Badge kind={f.status === 'passed' ? 'ok' : f.status === 'failed' ? 'bad' : f.status === 'blocked' ? 'warn' : 'neutral'}>{f.status === 'notRun' ? 'Not run' : f.status === 'passed' ? 'Passed' : f.status === 'failed' ? 'Failed' : 'Blocked'}</Badge></li>)}
+        </ul>
+      )}
+      {!live && res.lastFailure && <Notice kind="warn"><span data-testid="results-last-failure">The latest run did not finish: {res.lastFailure.message}{res.available ? ' The results below are from an earlier run.' : ''}</span></Notice>}
       {!fresh && res.available && !res.forCurrentPlan && <span className="muted small" data-testid="report-earlier">These results belong to an earlier plan. No report is offered for them; run Execute for the current plan.</span>}
       {!fresh && res.available && res.forCurrentPlan && <span className="muted small" data-testid="report-note">{res.report.reason ?? REPORT_NOTE[res.report.state]}</span>}
       {reportErr && <Notice kind="bad"><span data-testid="report-error">{reportErr}</span></Notice>}

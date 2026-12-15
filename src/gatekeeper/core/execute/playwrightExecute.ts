@@ -7,7 +7,7 @@ import { parsePlanDetails, buildReportModel, type CaseOutcome } from './playwrig
 import type { ExecutionPlaywrightGenerateService, ExecutionGenerateResult } from './playwrightGenerate';
 import type { StoryIds } from './playwrightPlan';
 import type { ExecutionPlaywrightReportService, ReportStatus } from './playwrightReportService';
-import type { ExecutionPlaywrightRunService, ExecutionRunResult } from './playwrightRun';
+import { liveRunOf, type ExecutionPlaywrightRunService, type ExecutionRunResult, type LiveRun } from './playwrightRun';
 import { parseResults, type PlaywrightResults } from './playwrightResults';
 import { safeMessage, type PlanProgress } from './service';
 import { ExecuteError } from './store';
@@ -60,6 +60,10 @@ export interface ResultsView {
   casesWithoutTests: Array<{ caseId: string; title: string; reason: string | null }>;
   requests: { note: string; observed: number; referencingSuppliedData: number; notReferencing: number } | null;
   report: ReportStatus;
+  /** The run executing now (in memory only), so the latest run can be shown while it is going. The saved results below it are then the previous run's. */
+  live: LiveRun | null;
+  /** The latest run ended without results and failed after the saved results were written (or none exist): what the state recorded. Names and reasons only. */
+  lastFailure: { stage: string; message: string; at: string } | null;
 }
 
 const oneLine = (s: string): string => s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -164,7 +168,7 @@ export class ExecutionPlaywrightExecuteService {
     const runStatus: ExecuteStatus = run.status === 'completed' ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed';
     if (run.status === 'failed') say(`The run failed: ${run.failure?.message ?? 'no reason recorded'}`, 'error');
     else if (run.status === 'cancelled') say('The run was cancelled. Partial results were stored.', 'warn');
-    else say(`The run finished${run.totals ? `: ${run.totals.passed} passed, ${run.totals.failed} failed and ${run.totals.notVerified} not verified expected result(s)` : ''}.`);
+    else say(`The run finished${run.totals ? `: ${run.totals.testsPassed} test(s) passed, ${run.totals.testsFailed} failed, ${run.totals.testsOther} blocked or not run; of ${run.totals.expectedResults} expected result(s), ${run.totals.passed} passed, ${run.totals.failed} failed, ${run.totals.notVerified} not verified` : ''}.`);
 
     // ---- 3. report (also after a failed or cancelled run: it is made from the stored results)
     say('Step 3 of 3: making the report');
@@ -216,8 +220,11 @@ export class ExecutionPlaywrightExecuteService {
   /** The case outcomes of the stored results, derived by the backend (the same derivation as the report). Reads only. */
   outcomes(ids: StoryIds): ResultsView {
     const report = this.reportStatus(ids);
-    const empty = (problem: string | null, forCurrentPlan = false): ResultsView => ({ available: false, problem, forCurrentPlan, run: null, counts: null, cases: [], casesWithoutTests: [], requests: null, report });
     const view = this.reporter.store.read(ids);
+    const live = liveRunOf(ids);
+    const lastError = view.state?.lastError ?? null;
+    const lastFailure = !live && lastError && (!view.state?.results || lastError.at > view.state.results.endedAt) ? { stage: lastError.stage, message: lastError.message, at: lastError.at } : null;
+    const empty = (problem: string | null, forCurrentPlan = false): ResultsView => ({ available: false, problem, forCurrentPlan, run: null, counts: null, cases: [], casesWithoutTests: [], requests: null, report, live, lastFailure });
     if (!view.state?.results) return empty(null);
     const text = this.reporter.store.readResults(ids);
     if (text === null) return empty(view.problems.find((p) => p.startsWith('playwright-results') || p.startsWith('playwright-evidence/')) ?? 'The recorded results do not verify and are not shown.');
@@ -239,7 +246,7 @@ export class ExecutionPlaywrightExecuteService {
       })),
       casesWithoutTests: model.casesWithoutTests,
       requests: { note: model.requests.note, observed: model.requests.observed, referencingSuppliedData: model.requests.referencingSuppliedData, notReferencing: model.requests.notReferencing },
-      report,
+      report, live, lastFailure,
     };
   }
 }

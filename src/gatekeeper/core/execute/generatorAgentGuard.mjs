@@ -40,6 +40,9 @@ function formProblem(policy, fields) {
   return null;
 }
 /** Words that mark a field as a credential or secret: nothing is ever typed into it. */
+// The dedicated sign-in account (owner decision 2026-12-15): the guard knows only the hashes of the login ID and password. The password goes only into a password field, the login ID only into an account or e-mail field.
+const PASSWORD_FIELD = /\b(password|passcode)\b/i;
+const ACCOUNT_FIELD = /\b(e-?mail|account|user ?name|login( id)?|sign[- ]?in)\b/i;
 export const SECRET_ELEMENT = /\b(password|passcode|passphrase|secret|token|api[ -]?key|credential\w*|otp|mfa|verification code)\b/i;
 const SPEC_NAME = /^[a-z0-9][a-z0-9-]{0,60}\.spec\.ts$/;
 const NAVIGATION_KEYS = new Set(['Tab', 'Shift+Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Escape']);
@@ -98,6 +101,9 @@ export function decide(policy, tool, input, prior, last = null) {
     case 'browser_click': { const why = outsideScope(policy, element); return why ? deny(why) : allow(); }
     case 'browser_select_option': { if (SECRET_ELEMENT.test(element)) return deny('nothing is chosen in a credential or secret field'); const why = outsideScope(policy, element); return why ? deny(why) : allow(); }
     case 'browser_type': {
+      const typed = typeof i.text === 'string' ? i.text.trim() : '';
+      if (typed && policy.signInPasswordSha256 && sha(typed) === policy.signInPasswordSha256) return PASSWORD_FIELD.test(element) ? allow() : deny('the sign-in password is typed only into a password field');
+      if (typed && policy.signInLoginSha256 && sha(typed) === policy.signInLoginSha256) return ACCOUNT_FIELD.test(element) && !SECRET_ELEMENT.test(element) ? allow() : deny('the sign-in account is typed only into an account or e-mail field');
       if (SECRET_ELEMENT.test(element)) return deny('nothing is typed into a credential or secret field');
       return typeof i.text === 'string' && policy.suppliedSha256.includes(sha(i.text.trim())) ? allow() : deny('only supplied test data may be typed');
     }

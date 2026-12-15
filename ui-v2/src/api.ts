@@ -205,9 +205,16 @@ export interface PlaywrightResultsView {
   cases: PlaywrightCaseOutcome[]; casesWithoutTests: Array<{ caseId: string; title: string; reason?: string | null }>;
   requests: { note: string; observed: number; referencingSuppliedData: number; notReferencing: number } | null;
   report: PlaywrightReportStatus;
+  /** The run executing now (kept in memory by the backend): the latest run, while it is going. */
+  live?: { startedAt: string; total: number; finished: Array<{ caseId: string; title: string; status: 'passed' | 'failed' | 'blocked' | 'notRun' }> } | null;
+  /** The latest run failed after (or without) saved results: what the backend recorded. */
+  lastFailure?: { stage: string; message: string; at: string } | null;
 }
 /** One typed name starts generation (valid tests are reused), the run and the report as one job. Nothing else is sent. */
 export const startPlaywrightExecute = (storiesUrl: string, executionId: string, typedName: string) => post<Job>(`${playwrightPlanUrl(storiesUrl, executionId)}/execute`, { typedName });
+export interface HealStatusView { enabled: boolean; visible: boolean; available: boolean; reason: string | null; failed: Array<{ caseId: string; title: string; file: string }> }
+export const getPlaywrightHeal = (storiesUrl: string, executionId: string) => get<HealStatusView>(`${playwrightPlanUrl(storiesUrl, executionId)}/heal`);
+export const startPlaywrightHeal = (storiesUrl: string, executionId: string, typedName: string) => post<Job>(`${playwrightPlanUrl(storiesUrl, executionId)}/heal`, { typedName });
 export const getPlaywrightResults = (storiesUrl: string, executionId: string) => get<PlaywrightResultsView>(`${playwrightPlanUrl(storiesUrl, executionId)}/results`);
 /** Makes the report again from the stored results. Starts no test. */
 export const generatePlaywrightReport = (storiesUrl: string, executionId: string) => post<PlaywrightReportStatus>(`${playwrightPlanUrl(storiesUrl, executionId)}/report`, {});

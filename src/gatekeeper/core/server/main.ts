@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel } from '../../env';
 import { GeneratorAgentRunner } from '../execute/generatorAgent';
+import { HealerAgentRunner } from '../execute/healerAgent';
 import { PlannerAgentRunner } from '../execute/plannerAgent';
 import { createApp } from './app';
 import { createSecrets } from './security';
@@ -101,6 +102,15 @@ export function resolveGeneratorAgent(repoRoot: string, env: NodeJS.ProcessEnv =
   throw new Error(`${settingLabel(view, 'SM1_GENERATOR_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
 }
 
+/** Same switch for the Healer agent (`GATEKEEPER_HEALER_AGENT`, legacy `SM1_HEALER_AGENT`): on or off (default); anything else stops startup. */
+export function resolveHealerAgent(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_HEALER_AGENT;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_HEALER_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
 /** The shared switch for the Planner and Generator agents' coordinate tools (`GATEKEEPER_PLAYWRIGHT_VISION`, legacy `SM1_PLAYWRIGHT_VISION`): on or off (default); anything else stops startup. */
 export function resolvePlaywrightVision(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
@@ -140,6 +150,7 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const dev = Boolean(opts.dev);
   const plannerAgent = resolvePlannerAgent(repoRoot);
   const generatorAgent = resolveGeneratorAgent(repoRoot);
+  const healerAgent = resolveHealerAgent(repoRoot);
   const vision = resolvePlaywrightVision(repoRoot);
   // Environment first, then .env (only the port setting is used here).
   const firstPort = resolveUiPort(repoRoot);
@@ -148,10 +159,11 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const allowedHosts = () => [`${HOST}:${port}`, `localhost:${port}`];
 
   if (!dev) await buildUiIfStale(uiRoot, distDir);
-  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner({ vision }) } : {}), ...(generatorAgent ? { generatorAgent: new GeneratorAgentRunner({ vision }) } : {}) });
+  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner({ vision }) } : {}), ...(generatorAgent ? { generatorAgent: new GeneratorAgentRunner({ vision }) } : {}), ...(healerAgent ? { healerAgent: new HealerAgentRunner({ vision }) } : {}) });
   if (plannerAgent) console.log('Save Plan uses the standalone Planner agent (GATEKEEPER_PLANNER_AGENT=on).');
   if (generatorAgent) console.log('Generate uses the standalone Generator agent (GATEKEEPER_GENERATOR_AGENT=on).');
-  if (vision && (plannerAgent || generatorAgent)) console.log('The agents may use the bounded coordinate tools (GATEKEEPER_PLAYWRIGHT_VISION=on).');
+  if (healerAgent) console.log('Execute offers Heal and run again with the standalone Healer agent (GATEKEEPER_HEALER_AGENT=on).');
+  if (vision && (plannerAgent || generatorAgent || healerAgent)) console.log('The agents may use the bounded coordinate tools (GATEKEEPER_PLAYWRIGHT_VISION=on).');
   const server = http.createServer(app);
 
   if (dev) {

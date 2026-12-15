@@ -57,7 +57,23 @@ export interface AuthWaitOptions {
 }
 
 type Seen = Partial<Record<IdpFeature, string | null>>; // feature seen on this page -> the first textbox reference of the match, if any
-interface AutoState { emailTyped: boolean; passwordTyped: boolean; polls: number; afterPassword: number; stayKeySent: boolean; appLoginPolls: number }
+interface AutoState {
+  emailTyped: boolean; passwordTyped: boolean;
+  /** Looks at the current sign-in page that found nothing to type. Reset whenever the page changes or the e-mail was entered. */
+  polls: number;
+  /** A comparison key of the current page (address and title), kept in memory only: never stored, logged or shown. */
+  pageKey: string;
+  afterPassword: number; stayKeySent: boolean; appLoginPolls: number;
+  /** The one click on the sign-in button after the e-mail was entered: null = not tried, else a fixed label (`clicked`, `no-button`, `click-failed`). */
+  loginClick: string | null;
+}
+
+/**
+ * Looks (2.5 s apart, about a minute) at one sign-in page with no field to type before the checkpoint gives up with `no-field`. A page that is still
+ * loading or redirecting is given this time again each time it changes, so a slow identity provider is waited for; a page that stays as it is
+ * and offers nothing to type is not. The overall wait (`waitMs`) is still the outer bound.
+ */
+export const NO_FIELD_POLLS = 24;
 
 export async function currentTab(c: McpHttpClient): Promise<{ url: string | null; title: string | null; tabs: number }> {
   const r = await c.callTool('browser_tabs', { action: 'list' });
@@ -77,7 +93,7 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
     features: { emailField: false, passwordField: false, accountPicker: false, mfa: false, staySignedIn: false, error: false },
     ssoEmailEntered: false, autoSignIn: o.autoSignIn ? 'not-needed' : 'off', autoSignInReason: null, durationMs: 0, landingTitle: null, landingPath: null,
   };
-  const auto: AutoState = { emailTyped: false, passwordTyped: false, polls: 0, afterPassword: 0, stayKeySent: false, appLoginPolls: 0 };
+  const auto: AutoState = { emailTyped: false, passwordTyped: false, polls: 0, pageKey: '', afterPassword: 0, stayKeySent: false, appLoginPolls: 0, loginClick: null };
   const block = (reason: string): void => {
     obs.autoSignIn = 'blocked'; obs.autoSignInReason = reason; obs.manualStep = false; obs.outcome = 'sign-in-required';
     o.notify.error(`Automated sign-in stopped (${reason}); the case is Blocked. Nothing was retried and no value is shown.`);
@@ -126,6 +142,9 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
       if (o.autoSignIn) {
         // Hands-free: only the trusted checkpoint acts, only on an approved identity-provider host; no manual step is announced and a person is never waited for.
         if (loc === 'identity-provider') {
+          // A different page (address or title) restarts the count of looks without a field: it is still loading or moving on.
+          const pageKey = `${st.url ?? ''}\n${st.title ?? ''}`;
+          if (pageKey !== auto.pageKey) { auto.pageKey = pageKey; auto.polls = 0; }
           const reason = await autoStep(c, o, o.autoSignIn, auto, origin, seen, obs);
           if (reason) { block(reason); break; }
         } else if (++auto.appLoginPolls > APP_LOGIN_GRACE_POLLS) {
@@ -166,6 +185,36 @@ export function typeFailureLabel(error: unknown): string {
   if (/invalid|required|expected|schema|argument|unrecognized|unknown (parameter|argument)/i.test(t)) return 'bad-arguments';
   if (/closed|disconnect|econn|socket|fetch failed|crash/i.test(t)) return 'browser-gone';
   return 'other';
+}
+
+/** Labels of the sign-in button that may be clicked, matched exactly (never "Continue with …", "Forgot password" or another provider's button). */
+const LOGIN_BUTTON_LABEL = /^(log ?in|sign ?in|next|continue)$/i;
+const LOGIN_BUTTON_FIND = '/button[^\\n]*(log ?in|sign ?in|next|continue)/i';
+
+/** The reference of the first button in a browser_find result whose whole accessible name is one of the fixed labels, else null. */
+export function loginButtonRef(findText: string): string | null { return loginButton(findText)?.ref ?? null; }
+
+/** The same, with whether the page's own snapshot marks the button disabled (a disabled button can only time out when clicked). */
+export function loginButton(findText: string): { ref: string; disabled: boolean } | null {
+  for (const line of findText.split('\n')) {
+    const m = /button\s+"([^"]*)"/i.exec(line);
+    if (!m || !LOGIN_BUTTON_LABEL.test(m[1].trim())) continue;
+    const ref = /\[ref=(e\d+)\]/.exec(line)?.[1];
+    if (ref) return { ref, disabled: /\[disabled\]/i.test(line) };
+  }
+  return null;
+}
+
+/** Clicks the sign-in button once. Returns a fixed label only; the page text and the click error are never kept. */
+async function clickLoginButton(c: McpHttpClient): Promise<string> {
+  try {
+    const r = await c.callTool('browser_find', { regex: LOGIN_BUTTON_FIND, maxResults: 6 });
+    const b = foundMatch(r.text) ? loginButton(r.text) : null;
+    if (!b) return 'no-button';
+    if (b.disabled) return 'button-disabled'; // nothing is clicked: a disabled button only times out
+    const k = await c.callTool('browser_click', { element: 'sign-in button', target: b.ref });
+    return k.isError ? `click-failed:${typeFailureLabel(k.text)}` : 'clicked';
+  } catch (e) { return `click-failed:${typeFailureLabel(e)}`; }
 }
 
 /** Typing needs a reference to the real field; the value goes only into this one MCP call and is never read back, logged or notified. Returns null on success, otherwise a fixed failure label. */
@@ -209,10 +258,18 @@ async function autoStep(c: McpHttpClient, o: AuthWaitOptions, creds: SignInCrede
   if (typeof emailRef === 'string' && !st.emailTyped) {
     { const why = await typeInto(c, 'sign-in account field', emailRef, creds.loginId); if (why) return `input-failed:account:${why}`; }
     st.emailTyped = true;
+    st.polls = 0; // the next page (the password) is given its own time to appear
     obs.ssoEmailEntered = true;
     return null;
   }
-  // Nothing to type yet (the next page is loading). A page with no usable field for too long is not a sign-in this checkpoint understands.
+  // Nothing to type yet (the next page is loading). A page that stays the same with no usable field for too long is not a sign-in this checkpoint understands.
   st.polls += 1;
-  return st.polls >= 8 ? 'no-field' : null;
+  // The e-mail went in but the page did not move on (Enter alone did not submit it): click the sign-in button, once.
+  if (st.emailTyped && st.loginClick === null && st.polls >= 2) {
+    st.loginClick = await clickLoginButton(c);
+    if (st.loginClick === 'clicked') st.polls = 0; // the next page gets its own time to appear
+    return null;
+  }
+  // A fixed diagnostic suffix says how far the sign-in got; it never contains page text.
+  return st.polls >= NO_FIELD_POLLS ? (st.emailTyped ? `no-field:${st.loginClick ?? 'email-sent'}` : 'no-field') : null;
 }

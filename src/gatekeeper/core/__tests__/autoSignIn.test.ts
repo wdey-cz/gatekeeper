@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { describe, it } from 'node:test';
-import { typeFailureLabel, waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
+import { loginButton, loginButtonRef, NO_FIELD_POLLS, typeFailureLabel, waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
 import { BrowserConfigError, loadEnvironmentBrowserConfig, requireAutoSignIn, SignInCredentials, type AppTarget } from '../browser/config';
 import type { McpCallResult, McpHttpClient } from '../browser/mcpClient';
 import { disablePasswordSaving, playwrightMcpArgs } from '../browser/mcpServer';
@@ -22,7 +22,7 @@ const APP_URL = 'https://devtest.example.com/orion/queue';
 const IDP_URL = 'https://login.idp.example/authorize?client_id=1&state=secret-state';
 const APP: AppTarget = { key: 'orion', label: 'Orion', url: APP_URL, origin: 'https://devtest.example.com', host: 'devtest.example.com', pathPrefix: '/orion' };
 
-type Page = { url: string; title: string; features: Partial<Record<IdpFeature, string | true>> };
+type Page = { url: string; title: string; features: Partial<Record<IdpFeature, string | true>>; buttons?: string[] };
 const EMAIL_PAGE: Page = { url: IDP_URL, title: 'Sign in', features: { emailField: 'e10' } };
 const PASSWORD_PAGE: Page = { url: IDP_URL, title: 'Sign in', features: { passwordField: 'e11' } };
 const APP_PAGE: Page = { url: APP_URL, title: 'Orion', features: {} };
@@ -31,13 +31,18 @@ const APP_PAGE: Page = { url: APP_URL, title: 'Orion', features: {} };
 class FakeBrowser {
   calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   index = 0;
-  constructor(private pages: Page[], private advanceOn: Array<'type' | 'key' | 'poll'>) {}
+  constructor(private pages: Page[], private advanceOn: Array<'type' | 'key' | 'poll' | 'click'>) {}
   get page(): Page { return this.pages[Math.min(this.index, this.pages.length - 1)]; }
-  private advance(kind: 'type' | 'key' | 'poll'): void { if (this.advanceOn[this.index] === kind && this.index < this.pages.length - 1) this.index += 1; }
+  private advance(kind: 'type' | 'key' | 'poll' | 'click'): void { if (this.advanceOn[this.index] === kind && this.index < this.pages.length - 1) this.index += 1; }
   async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
     this.calls.push({ name, args });
     const ok = (text: string, isError = false): McpCallResult => ({ isError, content: [{ type: 'text', text }], text });
     if (name === 'browser_tabs') { const t = `### Result\n- 0: (current) [${this.page.title}](${this.page.url})`; this.advance('poll'); return ok(t); }
+    if (name === 'browser_find' && String(args.regex).startsWith('/button')) {
+      const b = this.page.buttons ?? [];
+      return b.length ? ok(`Found ${b.length} match\n` + b.map((l, i) => `- button "${l}" [ref=e${50 + i}]`).join('\n')) : ok('No matches');
+    }
+    if (name === 'browser_click') { this.advance('click'); return ok('clicked'); }
     if (name === 'browser_find') {
       const f = (Object.keys(IDP_PATTERNS) as IdpFeature[]).find((k) => IDP_PATTERNS[k] === args.regex);
       const v = f ? this.page.features[f] : undefined;
@@ -64,6 +69,51 @@ function options(over: Partial<AuthWaitOptions> = {}): { o: AuthWaitOptions; mes
 }
 const run = (b: FakeBrowser, o: AuthWaitOptions): Promise<AuthObservation> => waitForApplication(b as unknown as McpHttpClient, APP, o);
 const everything = (b: FakeBrowser, obs: AuthObservation, messages: string[]): string => JSON.stringify({ calls: b.calls.filter((c) => c.name !== 'browser_type'), obs, messages });
+
+describe('automated sign-in: the sign-in button click', () => {
+  const STUCK: Page = { ...EMAIL_PAGE, buttons: ['Log in', 'Forgot password or first time login?', 'Continue with vaticahealth.com'] };
+  it('clicks the sign-in button once when the e-mail was entered and the page did not move on', async () => {
+    const b = new FakeBrowser([STUCK, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['type', 'click', 'type', 'poll']);
+    // the e-mail was typed (advance stays: the first 'type' moves on, so use a page list that stays)
+    const stay = new FakeBrowser([STUCK, STUCK, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['poll', 'click', 'type', 'poll', 'poll']);
+    void b;
+    const obs = await run(stay, options().o);
+    assert.equal(stay.calls.filter((c) => c.name === 'browser_click').length, 1);
+    assert.equal(stay.calls.find((c) => c.name === 'browser_click')?.args.target, 'e50');
+    assert.equal(obs.autoSignIn, 'succeeded');
+  });
+  it('never clicks a button whose whole name is not an exact sign-in label', () => {
+    assert.equal(loginButtonRef('Found 2 match\n- button "Continue with vaticahealth.com" [ref=e7]\n- button "Forgot password or first time login?" [ref=e8]'), null);
+    assert.equal(loginButtonRef('Found 2 match\n- button "Continue with vaticahealth.com" [ref=e7]\n- button "Log in" [ref=e9]'), 'e9');
+  });
+  it('reads whether the page marks the sign-in button disabled, and never clicks a disabled one', async () => {
+    assert.deepEqual(loginButton('Found 1 match\n- button "Log in" [disabled] [ref=e9]'), { ref: 'e9', disabled: true });
+    assert.deepEqual(loginButton('Found 1 match\n- button "Log in" [ref=e9]'), { ref: 'e9', disabled: false });
+    class DisabledBrowser extends FakeBrowser {
+      async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
+        if (name === 'browser_find' && String(args.regex).startsWith('/button')) { this.calls.push({ name, args }); return { isError: false, content: [], text: 'Found 1 match\n- button "Log in" [disabled] [ref=e50]' }; }
+        return super.callTool(name, args);
+      }
+    }
+    const b = new DisabledBrowser([EMAIL_PAGE], ['poll']);
+    const obs = await run(b, options({ waitMs: 600_000 }).o);
+    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 0);
+    assert.equal(obs.autoSignInReason, 'no-field:button-disabled');
+  });
+  it('a page with no matching button is never clicked and ends as no-field with a fixed diagnostic label', async () => {
+    const page: Page = { ...EMAIL_PAGE, buttons: ['Continue with vaticahealth.com'] };
+    const b = new FakeBrowser([page], ['poll']);
+    const obs = await run(b, options().o);
+    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 0);
+    assert.equal(obs.autoSignInReason, 'no-field:no-button');
+  });
+  it('the click happens at most once even when the page never changes', async () => {
+    const b = new FakeBrowser([STUCK], ['poll']);
+    const obs = await run(b, options({ waitMs: 600_000 }).o);
+    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 1);
+    assert.equal(obs.autoSignInReason, 'no-field:clicked');
+  });
+});
 
 describe('automated sign-in: the checkpoint', () => {
   it('types the login ID, then the password, once each, and reports success', async () => {
@@ -143,10 +193,38 @@ describe('automated sign-in: the checkpoint', () => {
     assert.equal(b.typed().filter((a) => a.text === PASSWORD).length, 1);
   });
 
-  it('a sign-in page without a usable field blocks as no-field', async () => {
+  it('a sign-in page without a usable field blocks as no-field, after the full number of looks and with nothing typed', async () => {
     const b = new FakeBrowser([{ url: IDP_URL, title: 'Sign in', features: {} }], ['poll']);
     const obs = await run(b, options().o);
     assert.equal(obs.autoSignInReason, 'no-field');
+    assert.equal(b.typed().length, 0);
+    assert.equal(b.calls.filter((c) => c.name === 'browser_tabs').length, NO_FIELD_POLLS, 'it looked the full number of times first');
+    assert.equal(NO_FIELD_POLLS, 24);
+  });
+
+  it('a slow identity provider is waited for: every page change restarts the count, so many loading pages in a row do not block', async () => {
+    const loading = Array.from({ length: 40 }, (_, i): Page => ({ url: IDP_URL, title: `Loading ${i}`, features: {} }));
+    const b = new FakeBrowser([...loading, EMAIL_PAGE, PASSWORD_PAGE, APP_PAGE, APP_PAGE], [...loading.map(() => 'poll' as const), 'type', 'type', 'poll', 'poll']);
+    const obs = await run(b, options({ waitMs: 600_000 }).o);
+    assert.equal(obs.autoSignIn, 'succeeded');
+    assert.deepEqual(b.typed().map((a) => a.text), [LOGIN, PASSWORD], 'one e-mail and one password entry, as before');
+  });
+
+  it('the same page that is slow to show its field is waited for up to the limit, and then the password page gets its own time after the e-mail', async () => {
+    const same = (n: number): Page[] => Array.from({ length: n }, () => ({ url: IDP_URL, title: 'Sign in', features: {} }));
+    const slow = new FakeBrowser([...same(NO_FIELD_POLLS - 1), EMAIL_PAGE, ...same(NO_FIELD_POLLS - 1), PASSWORD_PAGE, APP_PAGE, APP_PAGE],
+      [...same(NO_FIELD_POLLS - 1).map(() => 'poll' as const), 'type', ...same(NO_FIELD_POLLS - 1).map(() => 'poll' as const), 'type', 'poll', 'poll']);
+    const ok = await run(slow, options({ waitMs: 600_000 }).o);
+    assert.equal(ok.autoSignIn, 'succeeded');
+    assert.deepEqual(slow.typed().map((a) => a.text), [LOGIN, PASSWORD]);
+  });
+
+  it('the outer wait still ends a page that keeps changing and never offers a field', async () => {
+    const loading = Array.from({ length: 200 }, (_, i): Page => ({ url: IDP_URL, title: `Loading ${i}`, features: {} }));
+    const b = new FakeBrowser(loading, loading.map(() => 'poll' as const));
+    const obs = await run(b, options({ waitMs: 30_000 }).o);
+    assert.equal(obs.autoSignIn, 'blocked');
+    assert.equal(obs.autoSignInReason, 'timeout');
     assert.equal(b.typed().length, 0);
   });
 

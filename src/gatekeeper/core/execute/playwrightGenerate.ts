@@ -323,7 +323,19 @@ export function validateExecutionGeneration(output: PlaywrightGenerationOutput, 
   if (issues.length) return { issues: issues.slice(0, 25), value: null };
 
   const tests = base.value.tests.map((t) => ({ file: t.file, name: t.name, caseIds: t.caseIds }));
-  const files: GeneratedTestFile[] = base.value.files.map((f) => ({ name: f.path, content: f.content, caseIds: [...new Set(tests.filter((t) => t.file === f.path).flatMap((t) => t.caseIds))] }));
+  // The run executes the stored files in order, and each file's tests in source order. That sequence must be the plan's order, so the stored files are put
+  // in plan order (by the first case of each file) and a sequence that still goes backwards is refused.
+  const rank = new Map(ctx.planCases.map((p, i) => [p.caseId, i]));
+  const firstRank = (file: string): number => { const r = tests.filter((t) => t.file === file).flatMap((t) => t.caseIds).map((id) => rank.get(id)).filter((n): n is number => n !== undefined); return r.length ? Math.min(...r) : Number.POSITIVE_INFINITY; };
+  const ordered = base.value.files.map((f, i) => ({ f, i, r: firstRank(f.path) })).sort((a, b) => (a.r === b.r ? a.i - b.i : a.r - b.r)).map((x) => x.f);
+  const sequence = ordered.flatMap((f) => tests.filter((t) => t.file === f.path)).flatMap((t) => t.caseIds);
+  const backwards: string[] = [];
+  for (let i = 1; i < sequence.length; i++) {
+    const before = rank.get(sequence[i - 1]); const now = rank.get(sequence[i]);
+    if (before !== undefined && now !== undefined && now < before) backwards.push(`${sequence[i]} comes before ${sequence[i - 1]} in the plan, but its test is written after it`);
+  }
+  if (backwards.length) return { issues: [`the tests are not in the order of the plan: ${[...new Set(backwards)].slice(0, 4).join('; ')}`], value: null };
+  const files: GeneratedTestFile[] = ordered.map((f) => ({ name: f.path, content: f.content, caseIds: [...new Set(tests.filter((t) => t.file === f.path).flatMap((t) => t.caseIds))] }));
   const mappedIds = new Set(tests.flatMap((t) => t.caseIds));
   const why = new Map(omissions.map((o) => [o.caseId, o.reason]));
   return {
@@ -429,7 +441,8 @@ export class ExecutionPlaywrightGenerateService {
       if (allCases.length === 0 || allCases.length !== planned.length || allCases.some((c) => !planned.includes(c.localCaseId))) throw new Failure('plan-mismatch', 'The approved cases no longer match the saved plan; save a new plan.');
       // Cases the plan skipped (their test data is unavailable) get no test; they are recorded as omitted with the plan's reason.
       const skippedByPlan = allPlanCases.filter((p) => p.skipped !== undefined).map((p) => ({ caseId: p.caseId, reason: p.skipped as string }));
-      const cases = allCases.filter((c) => !skippedByPlan.some((s) => s.caseId === c.localCaseId));
+      // The generator works in the order of the saved plan, which is the order of the execution story: the run executes the tests in that order.
+      const cases = allPlanCases.filter((p) => p.skipped === undefined).map((p) => allCases.find((c) => c.localCaseId === p.caseId)!);
       const caseIds = cases.map((c) => c.localCaseId);
       const planCases = allPlanCases.filter((p) => p.skipped === undefined);
       if (cases.length === 0) throw new Failure('no-executable-cases', 'No executable cases are available: the saved plan skips every approved case.');
@@ -488,11 +501,11 @@ export class ExecutionPlaywrightGenerateService {
         const agent = await this.deps.signedIn.withSignedInProfile({
           environment, cases, attemptKey, progress: agentProgress,
           hooks: { step: (n) => { abortCheck(); stage(`Playwright generation: ${n === 2 ? 'starting the browser' : n === 3 ? 'checking sign-in' : 'writing tests with the Generator agent'}`); } },
-        }, ({ bcfg, startUrl }) => this.deps.generatorAgent!.run({
-          bcfg, startUrl, attemptDir: path.join(this.config.artifactRoot, '..', '.generator-agent', attemptKey), storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId,
+        }, ({ bcfg, startUrl, cdpEndpoint }) => this.deps.generatorAgent!.run({
+          bcfg, startUrl, ...(cdpEndpoint ? { cdpEndpoint } : {}), attemptDir: path.join(this.config.artifactRoot, '..', '.generator-agent', attemptKey), storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId,
           caseIds, approvedCases, testData,
           inputs: { 'story.json': context, 'conventions.json': conventions, ...(instructionText ? { 'instructions.json': { text: instructionText } } : {}) },
-          textInputs, suppliedValues: [...values.map((v) => v.value), ...(instructionText ? instructionValues(instructionText) : [])], ...(progress.signal ? { signal: progress.signal } : {}),
+          textInputs, suppliedData: values, suppliedValues: [...values.map((v) => v.value), ...(instructionText ? instructionValues(instructionText) : [])], ...(progress.signal ? { signal: progress.signal } : {}),
           onProgress: (e) => { if (e.kind !== 'tool') say(`Generator agent: ${e.detail}`); },
           trace: (e) => { if (e.kind === 'tool-call') mcTrace.write('tool-call', { seq: e.seq, name: e.name, input: e.input, result: e.resultText, isError: e.isError }, e.isError ? 'warn' : 'info'); else mcTrace.write('guard', { at: e.at, tool: e.tool, decision: e.decision, reason: e.reason }, e.decision === 'allow' ? 'info' : 'warn'); },
         }));

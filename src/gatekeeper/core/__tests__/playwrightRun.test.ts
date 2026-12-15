@@ -19,7 +19,7 @@ import { ExecutionStoryService, type ExecutionPlanFile } from '../execute/execut
 import { ExecutionPlaywrightGenerateService, parsePlanCases, testTitle } from '../execute/playwrightGenerate';
 import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
 import { parseResults, type PlaywrightResults } from '../execute/playwrightResults';
-import { DEFAULT_GLUE, ExecutionPlaywrightRunService, prepareGkWorkspace, RUN_STEP_COUNT } from '../execute/playwrightRun';
+import { DEFAULT_GLUE, ExecutionPlaywrightRunService, prepareGkWorkspace, liveRunOf, RUN_STEP_COUNT } from '../execute/playwrightRun';
 import type { DiscoveryInput, PlanProgress } from '../execute/service';
 import { ExecuteError } from '../execute/store';
 import { loadRun } from '../publish/runs';
@@ -297,6 +297,21 @@ describe('Run: the happy path', () => {
 });
 
 describe('Run: expected-result facts', () => {
+  it('keeps the progress of the run in memory while it executes, so the latest run can be shown, and drops it when the run ends', async () => {
+    const s = await setup();
+    const ids = s.plan.find((p) => p.caseId === 'TC-001')!.expectedIds;
+    const seen: Array<ReturnType<typeof liveRunOf>> = [];
+    const f: FakeRun = { calls: [], tests: { 'TC-001': { status: 'failed', failure: true, error: 'Error: it failed', verifies: [{ e: ids[0], s: 'failed' as const, m: 'x' }] } }, onRun: () => { seen.push(liveRunOf(IDS)); } } as never;
+    assert.equal(liveRunOf(IDS), null, 'nothing before the run');
+    assert.equal((await go(s, service(s, f))).status, 'completed');
+    assert.ok(seen.length > 0 && seen.every((x) => x !== null), 'a live view exists while a test runs');
+    assert.ok(seen[0]!.total >= 1);
+    assert.deepEqual(seen[0]!.finished, [], 'the first test has not finished when it starts');
+    const last = seen[seen.length - 1]!;
+    assert.equal(last.finished.length, seen.length - 1, 'one more finished test for each test that started');
+    assert.equal(liveRunOf(IDS), null, 'dropped when the run ends');
+  });
+
   it('a failed verify is failed, and the later expected results of its test are not verified with earlier-failure', async () => {
     const s = await setup();
     const ids = s.plan.find((p) => p.caseId === 'TC-001')!.expectedIds;

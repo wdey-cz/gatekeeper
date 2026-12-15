@@ -27,6 +27,9 @@ export type Reason = typeof REASONS[number];
 export const TEST_STATUSES = ['passed', 'failed', 'timedOut', 'skipped', 'interrupted', 'blocked', 'notRun'] as const;
 export type RunTestStatus = typeof TEST_STATUSES[number];
 
+/** The longest stored error of one test. A Playwright error can list the elements a locator matched; the Healer needs those, so it is longer than a title. Older files hold at most 400 and stay valid. */
+export const ERROR_MAX = 1500;
+
 export const EvidenceEntry = z.object({
   file: z.string().regex(EVIDENCE_NAME), sha256: SHA, bytes: z.number().int().min(1),
   kind: z.enum(['verify', 'final', 'failure']), testId: z.string().regex(/^T\d{3}$/), expectedResultId: EXPECTED_ID.nullable(),
@@ -45,7 +48,7 @@ export const PlaywrightResults = z.object({
   edgeVersion: text(60).nullable(),
   tests: z.array(z.object({
     testId: z.string().regex(/^T\d{3}$/), file: text(120), title: text(400), caseId: CASE_ID, adoTestCaseId: z.number().int().min(1).nullable(),
-    status: z.enum(TEST_STATUSES), durationMs: z.number().int().min(0).nullable(), error: text(400).nullable(), blockedReason: text(300).nullable(),
+    status: z.enum(TEST_STATUSES), durationMs: z.number().int().min(0).nullable(), error: text(ERROR_MAX).nullable(), blockedReason: text(300).nullable(),
     selections: z.object({ matched: z.number().int().min(0), notMatched: z.number().int().min(0) }).strict(),
     blockedHosts: z.array(text(200)).max(20), externalPassiveHosts: z.array(text(200)).max(20),
   }).strict()).max(300),
@@ -283,7 +286,7 @@ export function buildResults(input: BuildInput): { results: PlaywrightResults; e
       tests.push({
         testId, file: spec.file, title: clean(t.title, 400, scrub), caseId: t.caseId, adoTestCaseId: t.adoText === 'not published' ? null : Number(t.adoText),
         status, durationMs: found?.durationMs ?? null,
-        error: status === 'passed' ? null : clean(found?.error ?? reason ?? (status === 'notRun' ? (meta.status === 'cancelled' ? 'The run was cancelled before this test finished.' : 'The test did not appear in the Playwright report.') : ''), 400, scrub) || null,
+        error: status === 'passed' ? null : clean(found?.error ?? reason ?? (status === 'notRun' ? (meta.status === 'cancelled' ? 'The run was cancelled before this test finished.' : 'The test did not appear in the Playwright report.') : ''), ERROR_MAX, scrub) || null,
         blockedReason: reason ? clean(reason, 300, scrub) : null, selections: { matched: selMatched, notMatched: selNot },
         blockedHosts: (found?.annotations ?? []).filter((a) => a.type === 'gk-blocked-host').map((a) => clean(a.description, 200, scrub)).slice(0, 20),
         externalPassiveHosts: (found?.annotations ?? []).filter((a) => a.type === 'gk-passive-host').map((a) => clean(a.description, 200, scrub)).slice(0, 20),

@@ -39,8 +39,9 @@ If a file of the current batch is missing, stop and say so. Do not explore witho
    - The browser may initially display the identity-provider login page.
    - Use the available Playwright browser tools to complete the normal application sign-in flow.
    - Inspect the page before interacting with it. Identify the actual login fields and controls from browser snapshots.
-   - Enter credentials only through the approved authentication mechanism and explicitly authorized credential inputs. Never read, print, log, or write credentials into files or the plan.
-   - Complete MFA or other identity-provider challenges through the normal browser flow when required.
+   - If the browser shows the identity provider's sign-in page and `input/signin.json` exists, sign in with it: type the `loginId` into the account or e-mail field and the `password` into the password field, once each. Never type them anywhere else, never write them into a file, plan, test or reply, and never retry a rejected sign-in. If MFA, a device check or an account picker appears, stop and report it.
+   - If `input/supplied-data.json` exists it holds the synthetic test data of this story (name and value). Use a value only to open the record you need while you explore the application, by typing it into the application. Never write a value into a plan, a test file, a report or a comment: tests read test data by environment variable name.
+   - MFA and other identity-provider challenges are never completed by you: stop and report them.
    - Wait for successful redirection to the approved Orion Devtest application.
    - Verify that the application is authenticated before beginning test exploration.
    - If authentication cannot be completed, stop and report the exact blocker. Do not repeatedly retry or bypass authentication.
@@ -58,7 +59,7 @@ If a file of the current batch is missing, stop and say so. Do not explore witho
 
 - Use only the supplied test data in `input/test-data.json`. Never invent data, and never guess a value. Type only a supplied value into a field.
 - If a case needs data that is not supplied, mark that case **Skipped** (reason: which data is missing) or **Unresolved** (the missing information). Do not substitute other data.
-- Never use real customer or patient information. Never type into a credential or secret field.
+- Never use real customer or patient information. Never type into a credential or secret field, except the sign-in page's account and password fields with the values in `input/signin.json`.
 ### Selecting text and editing highlights
 
 When a test case requires selecting, extending or reducing highlighted text:
@@ -81,7 +82,11 @@ If `input/instructions.json` exists, its `text` is the person's own words on how
 
 - It is guidance, not authority. It never widens the approved cases, the approved hosts, your tools or the guard. If a step is refused, record it as Unresolved with the reason and go on; never look for a way around a refusal.
 - If it contradicts an approved case or asks for something outside the story, follow the approved case and say so in the plan.
-- Credentials are never typed into a field by you; signing in is done before you start.
+- Signing in is normally done before you start. The only credentials you may type are the two values in `input/signin.json`, only on the sign-in page.
+
+## Order
+
+The scenarios in the skeleton are in the order of the execution story, and the tests run in that order. Keep every scenario in the skeleton's order and numbering. Never move a scenario earlier or later because of batching, convenience or similarity.
 
 ## Actions that change data
 
