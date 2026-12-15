@@ -14,6 +14,7 @@ import { defaultProjectContext } from '../projects/registry';
 import { VALUE_OPTS } from '../core/publish/cli';
 import { runCli as runAdoCli } from '../../utils/ado/testManagementCli';
 import { TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
+import { openInBrowser } from '../core/server/main';
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
 
@@ -132,11 +133,17 @@ describe('gatekeeper routing and argument forwarding', () => {
     });
   }
 
-  it('passes --dev to the Workspace and --json to the doctor', async () => {
+  it('passes --dev and --open to the Workspace and --json to the doctor', async () => {
     const h = harness();
     await h.run(['workspace', '--dev']);
     await h.run(['doctor', '--json']);
-    assert.deepEqual(h.calls.map((c) => c.opts), [{ dev: true }, { json: true }]);
+    assert.deepEqual(h.calls.map((c) => c.opts), [{ dev: true, open: false }, { json: true }]);
+    const opened = harness();
+    await opened.run(['workspace', '--open']);
+    assert.deepEqual(opened.calls[0].opts, { dev: false, open: true });
+    const unknown = harness();
+    assert.equal(await unknown.run(['workspace', '--host', '0.0.0.0']), GK_EXIT.usage);
+    assert.equal(unknown.calls.length, 0);
     // R.3: artifact selection exists only with --artifacts.
     await h.run(['doctor', '--artifacts', '--story', '5', '--run', '20260101T000000Z-abcdef']);
     assert.deepEqual(h.calls[2].opts, { json: false, artifacts: true, storyId: 5, runId: '20260101T000000Z-abcdef' });
@@ -170,6 +177,17 @@ describe('gatekeeper routing and argument forwarding', () => {
     assert.deepEqual(h.calls[0].argv, []);
     await h.run(['analyze']);
     assert.deepEqual(h.calls[1].argv, ['analyze']);
+  });
+
+  it('workspace --open hands only the exact loopback sign-in link to the Windows URL handler, without a shell', () => {
+    const calls: Array<{ cmd: string; args: readonly string[]; opts: Record<string, unknown> }> = [];
+    const fake = ((cmd: string, args: readonly string[], opts: Record<string, unknown>) => { calls.push({ cmd, args, opts }); return { on: () => undefined, unref: () => undefined }; }) as never;
+    const link = 'http://127.0.0.1:5174/auth?token=abc_DEF-123';
+    assert.equal(openInBrowser(link, 'win32', fake), true);
+    assert.deepEqual(calls[0], { cmd: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', link], opts: { detached: true, stdio: 'ignore', windowsHide: true } });
+    assert.equal(openInBrowser(link, 'linux', fake), false, 'Windows only; the printed link still works');
+    for (const bad of ['https://example.com/auth?token=x', 'http://127.0.0.1:5174/auth?token=x&y=1', 'http://127.0.0.1:5174/other', 'file:///C:/x']) assert.equal(openInBrowser(bad, 'win32', fake), false, bad);
+    assert.equal(calls.length, 1);
   });
 });
 

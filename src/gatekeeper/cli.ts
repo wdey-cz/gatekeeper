@@ -40,7 +40,7 @@ export interface Handlers {
   publish: (argv: string[], ctx: CommandContext) => Promise<number>;
   execute: (argv: string[], ctx: CommandContext) => Promise<number>;
   browserCheck: (ctx: CommandContext) => Promise<number>;
-  workspace: (ctx: CommandContext, opts: { dev: boolean }) => Promise<number>;
+  workspace: (ctx: CommandContext, opts: { dev: boolean; open: boolean }) => Promise<number>;
   ado: (argv: string[], ctx: CommandContext) => Promise<number>;
   results: (argv: string[], ctx: CommandContext) => Promise<number>;
   report: (argv: string[], ctx: CommandContext) => Promise<number>;
@@ -58,7 +58,7 @@ export const defaultHandlers: Handlers = {
   // R.5: resolved through the narrow capability registry, so the dispatcher names no project.
   browserCheck: (ctx) => capabilityOf(PROJECT_IMPLEMENTATIONS, ctx.projectContext, 'browserCheck')({ repoRoot: ctx.repoRoot, env: ctx.env, project: ctx.projectContext }),
   // Startup errors (for example a configuration conflict) are reported like npm run sm1:ui reports them.
-  workspace: (ctx, opts) => (require('./core/server/main') as typeof import('./core/server/main')).startWorkspace({ repoRoot: ctx.repoRoot, dev: opts.dev, project: ctx.projectContext }).catch((error: unknown) => {
+  workspace: (ctx, opts) => (require('./core/server/main') as typeof import('./core/server/main')).startWorkspace({ repoRoot: ctx.repoRoot, dev: opts.dev, open: opts.open, project: ctx.projectContext }).catch((error: unknown) => {
     ctx.io.err(`${PRODUCT_NAME} Workspace failed to start: ${error instanceof Error ? error.message : String(error)}\n`);
     return GK_EXIT.failure;
   }),
@@ -106,7 +106,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: 'results', summary: 'Read-only inspection of execution results', usage: 'gatekeeper results <story> [--run <runId>] [--execution <id> [--attempt <X001>]] [--json]', legacy: '(new; Workspace Execute tab)', valueOptions: RESULTS_VALUE_OPTIONS, storyIndex: 0 },
   { name: 'report', summary: 'Consolidated QA report (PDF) of one run, generated locally from the stored records', usage: 'gatekeeper report <story> [--run <runId>] [--execution <id> [--attempt <X001>]] [--json]', legacy: '(new; Workspace Results tab)', valueOptions: REPORT_VALUE_OPTIONS, storyIndex: 0 },
   { name: 'browser-check', summary: 'Read-only Playwright MCP discovery against Devtest (opens Edge)', usage: 'gatekeeper browser-check', legacy: 'npm run sm1:browser-check', storyIndex: null },
-  { name: 'workspace', summary: 'Starts the Gatekeeper Workspace (local web UI, 127.0.0.1 only)', usage: 'gatekeeper workspace [--dev]', legacy: 'npm run sm1:ui (--dev: npm run sm1:ui:dev)', storyIndex: null },
+  { name: 'workspace', summary: 'Starts the Gatekeeper Workspace (local web UI, 127.0.0.1 only)', usage: 'gatekeeper workspace [--dev] [--open]', legacy: 'npm run sm1:ui (--dev: npm run sm1:ui:dev)', storyIndex: null },
   { name: 'ado', summary: 'Azure DevOps test management utility (dry run unless --apply and ADO_ALLOW_WRITES)', usage: `gatekeeper ado <${ADO_SUBCOMMANDS.join('|')}> [options]`, legacy: 'npm run ado:<subcommand> -- [options]', storyIndex: null },
   { name: 'doctor', summary: 'Read-only local configuration and runtime diagnostics', usage: 'gatekeeper doctor [--json]  |  gatekeeper doctor --artifacts [--snapshot] [--json] [--story <id> [--run <runId>]]', legacy: '(new)', storyIndex: null },
   { name: 'project', summary: 'Registered projects (list only; R.4: from the validated project registry)', usage: 'gatekeeper project list [--json]', legacy: '(new)', storyIndex: null },
@@ -302,8 +302,9 @@ export async function runGatekeeper(argv: readonly string[], opts: RunOptions): 
     }
     case 'workspace': {
       const dev = args.includes('--dev');
-      const other = args.filter((a) => a !== '--dev');
-      return other.length ? usage(`gatekeeper workspace accepts only --dev (got ${other.join(' ')}).`) : handlers.workspace(ctx, { dev });
+      const open = args.includes('--open');
+      const other = args.filter((a) => a !== '--dev' && a !== '--open');
+      return other.length ? usage(`gatekeeper workspace accepts only --dev and --open (got ${other.join(' ')}).`) : handlers.workspace(ctx, { dev, open });
     }
     case 'ado': {
       if (!args.length || !ADO_SUBCOMMANDS.includes(args[0])) return usage(`gatekeeper ado needs a subcommand: ${ADO_SUBCOMMANDS.join(', ')}.`);

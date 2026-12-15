@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -134,8 +135,24 @@ export interface WorkspaceOptions {
   /** Defaults to this file's repository. */
   repoRoot?: string;
   dev?: boolean;
+  /** Opens the one-time sign-in link in the default browser once the server listens (Windows; the Gatekeeper Launcher uses it). */
+  open?: boolean;
   /** Milestone R.4: the selected project (default: the registry's default project, SM1). */
   project?: import('../../projects/context').ProjectContext;
+}
+
+/**
+ * Opens a URL in the default browser on Windows (rundll32's URL handler, no shell, so nothing in the URL is interpreted). Returns
+ * false elsewhere or when it cannot be started; the link is printed on the console either way.
+ */
+export function openInBrowser(url: string, platform: NodeJS.Platform = process.platform, run: typeof spawn = spawn): boolean {
+  if (platform !== 'win32' || !/^http:\/\/127\.0\.0\.1:\d{2,5}\/auth\?token=[A-Za-z0-9_-]+$/.test(url)) return false;
+  try {
+    const child = run('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => { /* the printed link still works */ });
+    child.unref();
+    return true;
+  } catch { return false; }
 }
 
 /**
@@ -188,7 +205,9 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   console.log('');
   console.log(`${PRODUCT_NAME} Workspace${dev ? ' (development mode)' : ''} is running on http://${HOST}:${port}/  (project ${config.project.displayName})`);
   console.log('Open this one-time sign-in link in your browser (it sets a local session cookie; do not share it):');
-  console.log(`  http://${HOST}:${port}/auth?token=${secrets.token}`);
+  const signIn = `http://${HOST}:${port}/auth?token=${secrets.token}`;
+  console.log(`  ${signIn}`);
+  if (opts.open) console.log(openInBrowser(signIn) ? 'Opening it in your default browser...' : 'It could not be opened automatically; copy it into your browser.');
   console.log('Press Ctrl+C to stop. Running Claude jobs are cancelled; a running publication stops before its next write phase.');
 
   let stopping = false;
