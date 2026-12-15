@@ -8,7 +8,7 @@ allowed-tools: ToolSearch
 
 # Gatekeeper execution story
 
-Story: `$ARGUMENTS`. A person approved a set of test cases. You turn ALL of them into one consolidated execution story: a single ordered list of instructions that a later browser session can follow. You have no tools: you cannot open, run or check anything, and you write no file. Gatekeeper validates what you return and stores it.
+Story: `$ARGUMENTS`. A person approved a set of test cases. You turn ALL of them into one consolidated execution story: a single ordered list of instructions that a later browser session can follow. You have no tools: you cannot open, run or check anything, and you write no file. Gatekeeper validates what you return and stores it. The `instructions` stay the execution story; the `features` are an additional Gherkin view of the same approved cases.
 
 ## What you receive
 
@@ -36,9 +36,17 @@ Story: `$ARGUMENTS`. A person approved a set of test cases. You turn ALL of them
    - A **credential** is never listed and never used (see above).
    Name each identifier item by what it is, for example "Visit ID of a review with an AIEE highlight", and say in its `description` which kind of identifier it is. If the application knowledge or the approved cases do not show how an identifier locates its record, write the instruction as "locate <item> using the application's search" and say in the instruction that the exact workflow is not documented, so the browser session inspects the page. Never invent a route or a control. Never write a value you were not given, and never invent one. If an approved case already states a value, use it as written.
 
+4. `features`: the same approved cases as Gherkin, for people and for the later planning and test-writing steps. Return it in addition to `instructions`; never in place of them.
+   - Group related cases into features (`file` is a lowercase name with letters, digits and hyphens, for example `evidence-highlight-management`; `name` is the readable feature name). Do not group unrelated cases.
+   - Exactly one scenario per approved case, in `scenarios`: `case_id`, a `title`, and `status` `covered`. Every approved case appears in exactly one scenario of exactly one feature.
+   - Write `given`, `when` and `then` as business behaviour in plain sentences: the starting situation, what the user does, what must be observed. They describe what to test, not browser steps: do not name selectors, coordinates, element IDs or scripts, and do not invent UI controls, values, expected results or rules that the approved case does not state.
+   - Every `then` line lists in `expected_result_ids` the approved expected results it states. The IDs are `<case id>.S<step number>` of the approved step that states the expected result (for example `TC-001.S2` for the expected result of step 2 of TC-001). Each expected result of the case appears in exactly one `then` line: none omitted, none repeated, none invented, and none from another case. Keep the meaning of the approved expected result.
+   - Refer to test data by its name in angle brackets (for example `<Visit ID>`), never by a value. Never write credentials or personal data.
+   - If a case cannot be expressed without inventing something, give it `status` `unresolved`, a `reason` that says what is missing, and empty `given`, `when` and `then`. Do not drop the case. A covered scenario has `reason` null, at least one `when` and, when the case has expected results, at least one `then`.
+
 ## Rules
 
-- Cover every approved case. Each approved case ID must appear in at least one instruction's `test_case_ids`, and no other case ID may appear. A story that omits a case is rejected and nothing is saved.
+- Cover every approved case. Each approved case ID must appear in at least one instruction's `test_case_ids`, and no other case ID may appear. A story that omits a case is rejected and nothing is saved. The same holds for `features`: a case missing from them, an expected-result ID that is missing, repeated or invented, or an unsupported scenario is rejected and nothing is saved.
 - Keep the order sequential and executable: a later instruction may rely on the state the earlier ones produced. Order cases so shared setup comes first.
 - Stay within the behaviour the approved cases describe. Do not add checks, features, selectors, URLs, credentials or business rules they do not contain. Where a case is ambiguous, say so in the instruction text rather than guessing.
 - Never write credentials, tokens, e-mail addresses or personal data you invented. Use data item names, not values.

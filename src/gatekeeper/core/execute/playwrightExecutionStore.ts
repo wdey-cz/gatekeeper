@@ -240,7 +240,7 @@ export class PlaywrightExecutionStore {
   }
 
   /** Starts one operation. A second operation for the same execution story is refused while one is recorded. */
-  async begin(ids: Ids, operation: Operation, expectedRevision: number): Promise<{ token: string; revision: number }> {
+  async begin(ids: Ids, operation: Operation, expectedRevision: number, extra: { instructions?: string | null } = {}): Promise<{ token: string; revision: number }> {
     return this.mutate(ids, (cur) => {
       if ((cur?.revision ?? 0) !== expectedRevision) throw new ExecuteError('invalid-state', 'The Playwright state changed since it was read; reload and try again.');
       if (cur?.busy) {
@@ -261,6 +261,8 @@ export class PlaywrightExecutionStore {
       const next = this.save(ids, cur, {
         status: RUNNING_STATUS[operation], busy, lastError: null,
         ...(operation === 'generate' ? { tests: null } : {}),
+        // A new plan request carries the person's current instructions (empty clears them); generation and runs keep what the plan used.
+        ...(operation === 'plan' ? { instructions: extra.instructions && extra.instructions.trim() ? { text: extra.instructions, savedAt: this.now().toISOString() } : null } : {}),
       });
       return { token, revision: next.revision };
     });

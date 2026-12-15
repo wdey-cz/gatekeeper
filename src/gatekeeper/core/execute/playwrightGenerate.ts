@@ -3,15 +3,18 @@ import type { GatekeeperConfig } from '../config';
 import { resolveClaudeExecutable } from '../runtime/executable';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { applicationKnowledge, promptProjectContext } from '../../projects/context';
-import { storyStaleReason, type ExecutionStoryService } from './executionStory';
-import { executionKnowledge } from './projectKnowledge';
+import type { ExecutionStoryService } from './executionStory';
+import { featureCaseFacts, featureFilesBlock } from './gherkin';
 import { dataEnvName, FIXED_ENV_NAMES, urlEnvName, validateGeneration, type GenerationContext } from './generate';
 import { PlaywrightExecutionStore, type GeneratedTestFile } from './playwrightExecutionStore';
 import { TEST_FILE_NAME, type TestFileRecord } from './playwrightExecutionSchema';
+import { DebugLog } from './debugLog';
 import { expectedResultId, redactValues, type StoryIds } from './playwrightPlan';
 import { playwrightGeneratePrompt, playwrightGenerateSystemPrompt } from './prompt';
-import { PlaywrightGenerationOutput, playwrightGenerationJsonSchema } from './schema';
-import { safeMessage, type PlanProgress } from './service';
+import { GENERATION_OUTPUT_VERSION, PlaywrightGenerationOutput, playwrightGenerationJsonSchema } from './schema';
+import { safeMessage, type PlanProgress, type PlaywrightPlanService } from './service';
+import type { GeneratorAgentRunner } from './generatorAgent';
+import { instructionValues } from './plannerAgent';
 import { ExecuteError } from './store';
 
 /**
@@ -137,11 +140,8 @@ const shownName = (p: string): string => (p.length > 30 ? `${p.slice(0, 12)}…$
 
 const CALL = (name: string): RegExp => new RegExp(`(?<![\\w$.])${name}\\s*\\(`, 'g');
 const FORBIDDEN: Array<[RegExp, string]> = [
-  [/\bmouse\s*\./, 'page.mouse (use gk.selectText for text selection)'],
-  [/\.keyboard\b/, 'page.keyboard'],
   [/\.(?:evaluate|evaluateHandle|evaluateAll|\$eval|\$\$eval)\s*\(/, 'evaluate and $eval (page scripting)'],
   [/(?<!\bgk)\.selectText\s*\(/, 'locator.selectText (use gk.selectText)'],
-  [/\bclickCount\b/, 'clickCount (multi-click selection)'],
   [/\bgetSelection\b|\bsetSelectionRange\b/, 'direct selection APIs'],
   [/\.dispatchEvent\s*\(/, 'dispatchEvent'],
   [/\baddInitScript\b|\bexposeFunction\b|\bexposeBinding\b/, 'page scripting hooks'],
@@ -338,6 +338,13 @@ export interface ExecutionGenerateDeps {
   now?: () => Date;
   run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
   executable?: string;
+  /**
+   * The standalone Generator agent (Playwright Test MCP, guarded by hooks, outside the ExecutionGateway). Used only when BOTH are given (the Workspace passes them
+   * when GATEKEEPER_GENERATOR_AGENT is on). There is no fallback to the tool-less session: if the agent fails, Generate fails.
+   */
+  generatorAgent?: Pick<GeneratorAgentRunner, 'run'>;
+  /** Signs the dedicated profile in (trusted checkpoint) and holds its lock while the agent runs. */
+  signedIn?: Pick<PlaywrightPlanService, 'withSignedInProfile'>;
 }
 
 export interface ExecutionGenerateResult {
@@ -381,7 +388,8 @@ export class ExecutionPlaywrightGenerateService {
     const { progress } = input;
     const ids: StoryIds = { storyId: input.storyId, runId: input.runId, executionId: input.executionId };
     let values: Array<{ name: string; value: string }> = [];
-    const say = (m: string, level: 'info' | 'warn' | 'error' = 'info'): void => progress.log(redactValues(`[Generator] ${m}`, values), level);
+    const dbg = new DebugLog(this.store.dir(ids), 'generator', (t) => redactValues(t, values));
+    const say = (m: string, level: 'info' | 'warn' | 'error' = 'info'): void => { dbg.write('log', m, level); progress.log(redactValues(`[Generator] ${m}`, values), level); };
     const fail = (kind: string, message: string, issues: string[] = []): ExecutionGenerateResult => ({ status: 'failed', failure: { kind, message }, issues, files: null, unmappedCases: [], notes: [] });
 
     const view = this.store.read(ids);
@@ -411,8 +419,7 @@ export class ExecutionPlaywrightGenerateService {
       const planSha = this.store.readState(ids)?.plan?.sha256 ?? '';
       const story = this.stories.read(ids.storyId, ids.runId, ids.executionId);
       if (story.status !== 'complete') throw new Failure('story', 'The execution story is not saved.');
-      const staleStory = storyStaleReason(story);
-      if (staleStory) throw new Failure('stale', staleStory);
+      if (story.clarifications?.status.stale) throw new Failure('stale', story.clarifications.status.reason ?? 'Review answers changed after the execution story was made; create it again.');
       values = story.test_data_required.filter((d) => d.status === 'supplied' && d.value).map((d) => ({ name: d.name, value: d.value as string }));
       const environment = story.execution_story.environment;
       if (environment !== this.stories.environment()) throw new Failure('environment', 'The execution story names an environment that cannot be used.');
@@ -435,6 +442,10 @@ export class ExecutionPlaywrightGenerateService {
 
       const project = this.config.project;
       const testData = story.test_data_required.map((d) => ({ name: d.name, descriptions: [d.description], kind: d.kind, valueSupplied: d.status === 'supplied', environmentVariable: dataEnvName(d.name), neededByCases: d.test_case_ids.filter((id) => caseIds.includes(id)) }));
+      // The same rendered feature files the planner received. The ADO IDs are the plan's own, so the text is identical; a supplied identifier appears
+      // only as the environment variable the test reads.
+      const featureFiles = featureFilesBlock({ features: story.features, ...ids, cases: featureCaseFacts(allCases), adoIds: new Map(allPlanCases.filter((p) => p.adoId !== null).map((p) => [p.caseId, p.adoId as number])), data: story.test_data_required }, (d) => `process.env.${dataEnvName(d.name)}`);
+      if (featureFiles) say(`${featureFiles.filter((f) => f.kind === 'feature').length} Gherkin feature file(s) given to the generator`);
       const urlVars = project.applications.map((a) => ({ application: a.id, environmentVariable: urlEnvName(a.id) }));
       const extraEnvNames = [...testData.map((d) => d.environmentVariable), ...urlVars.map((u) => u.environmentVariable)];
       const approvedCases = cases.map((c) => {
@@ -447,7 +458,7 @@ export class ExecutionPlaywrightGenerateService {
         gk: {
           module: GK_MODULE,
           verify: 'await gk.verify(page, "TC-001", "TC-001.S2", async () => { await expect(...)... }) executes the real assertion and records it for that expected result. Both IDs are plain string literals taken from expectedResultIds; the callback must call expect(...).',
-          selectText: 'await gk.selectText(page, locator, "exact text") selects text with a real pointer drag and checks that exactly that text is selected. The text is a plain string literal. Never use page.mouse, locator.selectText, triple click, a double click to select text, keyboard selection, evaluate or any other way to select text.',
+          selectText: 'await gk.selectText(page, locator, "exact text") selects text with a real pointer drag and checks that exactly that text is selected. The text is a plain string literal. Prefer it for selecting text, because it checks the selection. Never use locator.selectText, selection scripting or evaluate to select text. Other mouse and keyboard actions (clicks, drags, key presses such as Enter) are ordinary Playwright and allowed.',
           adjustSelection: 'To change an EXISTING highlight, use real-mouse helpers: const text = await gk.inspectSelection(page, highlightLocator) returns the exact text of the highlight element. await gk.adjustSelection(page, containerLocator, highlightLocator, { edge: "end", by: 5, unit: "words" }) moves one boundary (by > 0 extends, by < 0 shortens; edge "start" or "end"; unit "characters" or "words", plain literals only) with a mouse drag and fails unless exactly the resulting text is selected. gk.selectText replaces the selection with a literal span. Click Save only after one of these succeeded; if it throws, nothing is saved. Never set a selection any other way.',
           doubleClick: 'A plain double click is allowed on any locator, for example to open an entry: await page.getByRole("button", { name: "..." }).dblclick(). No option except timeout (no position, delay or force). It is not a way to select text; use gk.selectText for that.',
           overlays: 'Never assume that a modal, panel or overlay exposes role=dialog. Locate it from what the plan observed: its visible text (for example the title, a hint such as "Press ESC to close", a heading) or its Close button, and scope further locators to something observed inside it. Do not weaken an assertion to make a locator work.',
@@ -464,13 +475,46 @@ export class ExecutionPlaywrightGenerateService {
 
       lastStage = 'Generating tests';
       stage('Playwright generation: generating tests');
-      say(`Generating tests for ${cases.length} approved case(s) (tool-less session)`);
+      let structured: unknown;
       const g = this.config.generation;
+      if (this.deps.generatorAgent && this.deps.signedIn) {
+        say(`Generating tests for ${cases.length} approved case(s) with the Generator agent (Playwright Test MCP, guarded by hooks)`);
+        const mcTrace = new DebugLog(this.store.dir(ids), 'generator_mc_debug', (t) => redactValues(t, values));
+        const instructionText = this.store.readState(ids)?.instructions?.text ?? '';
+        const textInputs: Record<string, string> = { 'plan.md': planText };
+        for (const f of featureFiles ?? []) textInputs[`features/${path.basename(f.path)}`] = f.content;
+        const attemptKey = token ?? 'generate';
+        const agentProgress: PlanProgress = { ...(progress.signal ? { signal: progress.signal } : {}), stage, log: (m, l) => say(m, l) };
+        const agent = await this.deps.signedIn.withSignedInProfile({
+          environment, cases, attemptKey, progress: agentProgress,
+          hooks: { step: (n) => { abortCheck(); stage(`Playwright generation: ${n === 2 ? 'starting the browser' : n === 3 ? 'checking sign-in' : 'writing tests with the Generator agent'}`); } },
+        }, ({ bcfg, startUrl }) => this.deps.generatorAgent!.run({
+          bcfg, startUrl, attemptDir: path.join(this.config.artifactRoot, '..', '.generator-agent', attemptKey), storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId,
+          caseIds, approvedCases, testData,
+          inputs: { 'story.json': context, 'conventions.json': conventions, ...(instructionText ? { 'instructions.json': { text: instructionText } } : {}) },
+          textInputs, suppliedValues: [...values.map((v) => v.value), ...(instructionText ? instructionValues(instructionText) : [])], ...(progress.signal ? { signal: progress.signal } : {}),
+          onProgress: (e) => { if (e.kind !== 'tool') say(`Generator agent: ${e.detail}`); },
+          trace: (e) => { if (e.kind === 'tool-call') mcTrace.write('tool-call', { seq: e.seq, name: e.name, input: e.input, result: e.resultText, isError: e.isError }, e.isError ? 'warn' : 'info'); else mcTrace.write('guard', { at: e.at, tool: e.tool, decision: e.decision, reason: e.reason }, e.decision === 'allow' ? 'info' : 'warn'); },
+        }));
+        abortCheck();
+        say(`Generator agent finished (${agent.batches.completed} of ${agent.batches.total} batch(es); ${agent.toolCalls} tool call(s); guard allowed ${agent.guard.allowed}, refused ${agent.guard.denied})`);
+        for (const d of agent.guard.denials) say(`Refused by the guard: ${safeMessage(d, 200)}`, 'warn');
+        dbg.write('agent-output', { ok: agent.ok, failure: agent.failure, files: agent.files, omissions: agent.omissions }, agent.ok ? 'info' : 'error');
+        if (!agent.ok) throw new Failure('agent', `The generator agent failed: ${safeMessage(`${agent.failure?.kind ?? 'error'}: ${agent.failure?.message ?? ''}`)}`);
+        structured = {
+          schemaVersion: GENERATION_OUTPUT_VERSION, storyId: ids.storyId, generationRunId: ids.runId, planRevision: 1, planSha256: planSha,
+          files: agent.files, tests: agent.tests, notes: ['Written by the Generator agent; it did not run the tests.'], omissions: agent.omissions,
+        };
+      } else {
+      say(`Generating tests for ${cases.length} approved case(s) (tool-less session)`);
+      const generatePrompt = playwrightGeneratePrompt(skillPath, ids.storyId, { context, plan: planText, ...(featureFiles ? { featureFiles } : {}), approvedCases, testData, automationInventory: { pageObjects: [], notes: ['No Page Objects are available in this workflow; use locators and the gk contract.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: story.clarifications?.context ?? null });
+      const generateSystem = playwrightGenerateSystemPrompt(ids.storyId, ids.runId, environment, caseIds, project.id, 1, planSha);
+      dbg.write('prompt', { model: this.config.model, timeoutMs: this.config.timeoutMs, maxBudgetUsd: g.generateBudgetUsd, systemPrompt: generateSystem, prompt: generatePrompt });
       const outcome = await (this.deps.run ?? runClaude)({
         executable: this.deps.executable ?? resolveClaudeExecutable(this.config.claudePath),
         cwd: this.config.repoRoot,
-        prompt: playwrightGeneratePrompt(skillPath, ids.storyId, { context, plan: planText, approvedCases, testData, automationInventory: { pageObjects: [], notes: ['No Page Objects are available in this workflow; use locators and the gk contract.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: story.clarifications?.context ?? null, projectKnowledge: executionKnowledge(project) }),
-        appendSystemPrompt: playwrightGenerateSystemPrompt(ids.storyId, ids.runId, environment, caseIds, project.id, 1, planSha),
+        prompt: generatePrompt,
+        appendSystemPrompt: generateSystem,
         jsonSchema: playwrightGenerationJsonSchema(),
         model: this.config.model,
         timeoutMs: this.config.timeoutMs,
@@ -482,19 +526,24 @@ export class ExecutionPlaywrightGenerateService {
         ...(progress.signal ? { signal: progress.signal } : {}),
         onProgress: (e) => { if (e.kind === 'tool') say(`tool call: ${e.detail ?? ''}`); },
       });
+      dbg.write('model-output', { ok: outcome.ok, failure: outcome.failure ?? null, structuredOutput: outcome.result?.structuredOutput ?? null }, outcome.ok ? 'info' : 'error');
       if (progress.signal?.aborted || outcome.failure?.kind === 'cancelled') throw new Cancelled();
       if (!outcome.ok) throw new Failure('session', `The generator session failed: ${outcome.failure?.kind ?? 'unknown'}.`);
+      structured = outcome.result?.structuredOutput;
+      }
 
       lastStage = 'Validating the generated tests';
       stage('Playwright generation: validating tests');
       say('Validating the generated tests');
-      const parsed = PlaywrightGenerationOutput.safeParse(outcome.result?.structuredOutput);
+      const parsed = PlaywrightGenerationOutput.safeParse(structured);
+      if (!parsed.success) dbg.write('schema-issues', parsed.error.issues.slice(0, 50).map((i) => `${i.path.join('.')}: ${i.message}`), 'error');
       if (!parsed.success) throw new Failure('invalid-output', 'The generator output does not match the required structure.', parsed.error.issues.slice(0, 10).map((i) => safeMessage(`${i.path.join('.')}: ${i.message}`, 300)));
       const valid = validateExecutionGeneration(parsed.data, {
         storyId: ids.storyId, runId: ids.runId, planRevision: 1, planSha256: planSha,
         cases: cases.map((c) => ({ localCaseId: c.localCaseId, title: c.case.title })), dataNames: story.test_data_required.map((d) => d.name), extraEnvNames,
         generationDir: this.config.repoRoot, allowedImports: [], planCases, values,
       });
+      if (!valid.value) dbg.write('validation-issues', valid.issues, 'error');
       if (!valid.value) throw new Failure('invalid-output', 'The generated tests were refused by validation; nothing was stored.', valid.issues);
       abortCheck();
 

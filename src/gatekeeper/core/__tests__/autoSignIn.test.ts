@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { describe, it } from 'node:test';
-import { waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
+import { typeFailureLabel, waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
 import { BrowserConfigError, loadEnvironmentBrowserConfig, requireAutoSignIn, SignInCredentials, type AppTarget } from '../browser/config';
 import type { McpCallResult, McpHttpClient } from '../browser/mcpClient';
 import { disablePasswordSaving, playwrightMcpArgs } from '../browser/mcpServer';
@@ -155,7 +155,20 @@ describe('automated sign-in: the checkpoint', () => {
     const real = b.callTool.bind(b);
     b.callTool = async (name, args) => (name === 'browser_type' ? { isError: true, content: [], text: 'x' } : real(name, args));
     const obs = await run(b, options().o);
-    assert.equal(obs.autoSignInReason, 'input-failed');
+    assert.equal(obs.autoSignInReason, 'input-failed:password:other');
+  });
+
+  it('names why typing failed with a fixed label only, never the browser text', async () => {
+    const cases: Array<[string, string]> = [['Timeout 5000ms exceeded', 'timeout'], ['Ref e12 not found in the page snapshot', 'not-found'], ['Element is not editable', 'not-editable'], ['element intercepts pointer events', 'not-usable'], ['Invalid arguments: unrecognized key target', 'bad-arguments'], ['Target page closed', 'browser-gone'], ['something else', 'other']];
+    for (const [text, label] of cases) assert.equal(typeFailureLabel(text), label);
+    assert.equal(typeFailureLabel(new Error('Timeout')), 'timeout');
+    const b = new FakeBrowser([PASSWORD_PAGE], ['type']);
+    const real = b.callTool.bind(b);
+    b.callTool = async (name, args) => (name === 'browser_type' ? { isError: true, content: [], text: 'Ref e1 not found: secret-page-text' } : real(name, args));
+    const obs = await run(b, options().o);
+    assert.equal(obs.autoSignInReason, 'input-failed:password:not-found');
+    assert.ok(!JSON.stringify(obs).includes('secret-page-text'));
+    assert.ok((obs.autoSignInReason ?? '').length <= 40);
   });
 
   it('a timeout while signing in is Blocked, not a manual wait', async () => {

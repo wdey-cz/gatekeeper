@@ -23,6 +23,7 @@ import { ExecutionStoryRunService } from '../execute/executionStoryRun';
 import { ExecutionPlaywrightExecuteService } from '../execute/playwrightExecute';
 import { ExecutionPlaywrightGenerateService } from '../execute/playwrightGenerate';
 import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
+import type { GeneratorAgentRunner } from '../execute/generatorAgent';
 import type { PlannerAgentRunner } from '../execute/plannerAgent';
 import { ExecutionPlaywrightReportService } from '../execute/playwrightReportService';
 import { ExecutionPlaywrightRunService, type ExecutionRunDeps } from '../execute/playwrightRun';
@@ -113,6 +114,8 @@ export interface ServerDeps {
    * gateway-fronted planner session runs as before. The composition root decides; nothing here enables it by default.
    */
   plannerAgent?: Pick<PlannerAgentRunner, 'run'>;
+  /** The standalone Generator agent for Generate (GATEKEEPER_GENERATOR_AGENT=on); passed by `server/main.ts` only. */
+  generatorAgent?: Pick<GeneratorAgentRunner, 'run'>;
   dev?: boolean;
   /** Static directory with the built UI (production mode). */
   staticDir?: string;
@@ -892,7 +895,7 @@ export function createApp(deps: ServerDeps) {
   const execPlaywrightPlanner = (ctx?: JobContext) => new ExecutionPlaywrightPlanService(config, executionStories(ctx), playwrightPlanner(ctx), { now: deps.now, executeCheck: (ids) => execPwExecutor().readiness(ids), jobActive: playwrightJobActive, ...(deps.plannerAgent ? { plannerAgent: deps.plannerAgent } : {}) });
   // V2 Execute: one job = generate (valid tests are reused) -> run -> report, from the existing services only. Readiness is the backend's.
   const execPwReporter = new ExecutionPlaywrightReportService(config, { now: deps.now, render: deps.reportRenderer });
-  const execPwGenerator = (ctx?: JobContext) => new ExecutionPlaywrightGenerateService(config, executionStories(ctx), { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
+  const execPwGenerator = (ctx?: JobContext) => new ExecutionPlaywrightGenerateService(config, executionStories(ctx), { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, ...(deps.generatorAgent ? { generatorAgent: deps.generatorAgent, signedIn: playwrightPlanner(ctx) } : {}) });
   const execPwRunService = new ExecutionPlaywrightRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, ...(deps.executionPlaywright?.run ?? {}) });
   const execPwExecutor = (ctx?: JobContext) => new ExecutionPlaywrightExecuteService(config, executionStories(), execPwGenerator(ctx), deps.executionPlaywright?.runner ?? execPwRunService, execPwReporter, { now: deps.now, jobActive: playwrightJobActive, ...(deps.executionEngine?.browserConfig ? { browserConfig: deps.executionEngine.browserConfig } : {}), ...(deps.executionEngine?.environmentPolicy ? { environmentPolicy: deps.executionEngine.environmentPolicy } : {}) });
   const storyRunner = (ctx?: JobContext) => new ExecutionStoryRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, render: deps.reportRenderer });
@@ -901,8 +904,8 @@ export function createApp(deps: ServerDeps) {
     api, config, actor, storyParam, runParam, review: executeReview, planner: playwrightPlanner(), generator: playwrightGenerator(), runner: playwrightRunner(),
     stories: executionStories(),
     execPlan: execPlaywrightPlanner(),
-    startExecPlan: ({ storyId, runId, executionId }) => jobs.submit({ kind: 'execution-playwright-plan', storyId, runId }, async (ctx) => {
-      const r = await execPlaywrightPlanner(ctx).savePlan({ storyId, runId, executionId, actor, progress: ctx });
+    startExecPlan: ({ storyId, runId, executionId, instructions }) => jobs.submit({ kind: 'execution-playwright-plan', storyId, runId }, async (ctx) => {
+      const r = await execPlaywrightPlanner(ctx).savePlan({ storyId, runId, executionId, actor, progress: ctx, ...(instructions !== undefined ? { instructions } : {}) });
       return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId, status: r.status, ...(r.planned !== undefined ? { planned: r.planned, skipped: r.skipped ?? [] } : {}) }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
     }),
     execute: execPwExecutor(),

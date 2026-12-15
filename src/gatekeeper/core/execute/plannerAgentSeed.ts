@@ -29,6 +29,8 @@ export function plannerConfigSource(): string {
     '  testDir: \'./tests\',',
     '  workers: 1,',
     '  reporter: \'list\',',
+    '  // A stuck click or navigation fails with an error the agent can read, instead of waiting without limit (Playwright\'s default action timeout is none).',
+    '  use: { actionTimeout: 15_000, navigationTimeout: 30_000 },',
     '  projects: [{ name: \'msedge\' }],',
     '});',
     '',

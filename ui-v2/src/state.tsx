@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { get, post, setActiveAdoProject, setActiveProjectId, setActivePublishProject, type Job, type Overview, type RunSummary, type Settings, type StoryRow } from './api';
 import { errorText } from './components';
 
-export type Area = 'generate' | 'review' | 'execute' | 'failures' | 'publish' | 'resources' | 'history' | 'diagnostics' | 'settings';
+export type Area = 'generate' | 'review' | 'execute' | 'results' | 'publish' | 'resources' | 'history' | 'diagnostics' | 'settings';
 
 /** A story ID, or a work item address that names one. Anything else is no story. */
 export function storyIdOf(raw: string): number | null {
@@ -42,7 +42,7 @@ interface Ctx {
   sourceProject: string | null;
   /** The project chosen in Publish as the publication destination. Separate from Generate's adoProject. */
   publishProject: string | null; setPublishProject: (p: string) => void;
-  /** An execution to show when Execute opens (set when coming from Failures). */
+  /** An execution to show when Execute opens (set when coming from Results). */
   focusExecution: string | null; setFocusExecution: (id: string | null) => void;
   resolved: Resolved | null; resolveStory: (input?: string) => Promise<Resolved | null>; resolving: boolean; resolveError: string | null;
   runs: RunSummary[]; runId: string; setRunId: (id: string) => void; reloadRuns: () => Promise<void>;

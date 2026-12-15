@@ -244,7 +244,13 @@ describe('Run: the happy path', () => {
     assert.deepEqual(s.browser.life, { locked: 1, unlocked: 1, started: 1, stopped: 1, closed: 1 });
     assert.deepEqual(readdirSync(s.wsRoot), []);
     // the artifacts are exactly the approved ones
-    assert.deepEqual(listing(s.dir), ['execution_plan.json', 'plan.md', 'playwright-evidence', 'playwright-results.json', 'playwright-state.json', 'tests']);
+    assert.deepEqual(listing(s.dir), ['debug', 'execution_plan.json', 'plan.md', 'playwright-evidence', 'playwright-results.json', 'playwright-state.json', 'tests']);
+    const debugLog = readFileSync(path.join(s.dir, 'debug', 'runner.log'), 'utf8');
+    for (const line of debugLog.trim().split('\n')) { const e = JSON.parse(line); assert.ok(typeof e.t === 'string' && typeof e.event === 'string'); }
+    for (const m of ["runner-command","runner-result","Results saved"]) assert.ok(debugLog.includes(m), `debug log lacks ${m}`);
+    assert.ok(!debugLog.includes(VALUE), 'a supplied value is never written to a debug log');
+    assert.ok(listing(path.join(s.dir, 'debug')).includes('runner.log'));
+
     const st = s.store.readState(IDS)!;
     assert.equal(st.status, 'completed');
     assert.equal(st.busy, null);

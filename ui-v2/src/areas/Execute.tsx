@@ -1,13 +1,29 @@
 import { useCallback, useEffect, useState } from 'react';
-import { generatePlaywrightReport, get, getPlaywrightPlan, getPlaywrightResults, playwrightReportUrl, post, put, runUrl, savePlaywrightPlanText, startPlaywrightExecute, startPlaywrightPlan, type ExecutionStoryList, type ExecutionStoryView, type Job, type PlaywrightPlanView, type PlaywrightResultsView } from '../api';
+import { get, getPlaywrightPlan, post, put, runUrl, savePlaywrightPlanText, startPlaywrightExecute, startPlaywrightPlan, type ExecutionStoryList, type ExecutionStoryView, type Job, type PlaywrightPlanView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
+import { StoryFeatures } from './StoryFeatures';
 import { StoryPicker, useStoryList, useStoryPick, when } from './StoryPicker';
 
 /** 708000 ms as '11 min 48 s'; under a minute as '45 s'. */
 const minutes = (ms: number): string => { const t = Math.max(0, Math.round(ms / 1000)); return t < 60 ? `${t} s` : `${Math.floor(t / 60)} min ${t % 60} s`; };
 /** How many of the newest progress messages are shown; older ones are dropped from the page. */
 const LATEST_MESSAGES = 2;
+/**
+ * Display only: the words every row starts with are said once instead of on every row. Needs at least two rows and three shared words; otherwise
+ * nothing is shortened. The stored text is never changed.
+ */
+export function sharedStart(texts: string[]): string {
+  if (texts.length < 2) return '';
+  const words = texts.map((t) => t.split(/\s+/));
+  let n = 0;
+  while (words.every((w) => w.length > n + 1 && w[n] === words[0][n])) n++;
+  return n >= 3 ? words[0].slice(0, n).join(' ') : '';
+}
+const capital = (t: string): string => (t ? t[0].toUpperCase() + t.slice(1) : t);
+const stripWords = (text: string, start: string): string => (start && text.startsWith(start + ' ') ? text.slice(start.length + 1) : text);
+/** The connecting words after a shared description start ("whose", "with", "in which") are dropped from the row. */
+const trimConnector = (t: string): string => t.replace(/^(?:whose|with|in which|that|having)\s+/i, '');
 const slug = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 const STORY_STATUS: Record<string, string> = {
   queued: 'Waiting to start…',
@@ -64,6 +80,9 @@ function StoryPanel({ url, view, setView }: { url: string; view: ExecutionStoryV
     } catch (e) { setErr(errorText(e)); } finally { setBusy(false); }
   };
   const story = view.execution_story;
+  const shown = view.test_data_required.filter((d) => d.status !== 'withheld');
+  const nameStart = sharedStart(shown.map((d) => d.name));
+  const descStart = sharedStart(shown.map((d) => d.description));
   const chapters = chaptersOf(story.instructions, view.test_cases_covered);
   // The whole story and every chapter start collapsed.
   const [storyOpen, setStoryOpen] = useState(false);
@@ -71,28 +90,33 @@ function StoryPanel({ url, view, setView }: { url: string; view: ExecutionStoryV
   useEffect(() => { setStoryOpen(false); setOpenChapters(new Set()); }, [view.executionId]);
   const toggleChapter = (n: number, open: boolean) => setOpenChapters((prev) => { if (prev.has(n) === open) return prev; const next = new Set(prev); if (open) next.add(n); else next.delete(n); return next; });
   return (
-    <section className="panel stack" data-testid="story-view">
+    <section className="panel stack story-card" data-testid="story-view">
+      <div className="story-meta small muted">
+        {view.status === 'complete' ? <Badge kind="ok">Saved</Badge> : <Badge kind="warn">Not saved yet</Badge>}
+        <span>Environment <span className="mono chip-text">{story.environment}</span></span>
+        <span>· created in {minutes(view.time_taken)}</span>
+      </div>
       <h2>{story.title}</h2>
-      <p>{story.summary}</p>
-      <p className="muted small">
-        {view.status === 'complete' ? <Badge kind="ok">Saved</Badge> : <Badge kind="warn">Not saved yet</Badge>}{' '}
-        Environment: <span className="mono">{story.environment}</span> · covers {view.test_cases_covered.length} approved test case{view.test_cases_covered.length === 1 ? '' : 's'}
-        {' '}· created in {minutes(view.time_taken)} · <Tokens t={view.tokens_used} />
-      </p>
-      <div className="small" data-testid="story-covered">{view.test_cases_covered.map((c) => <span key={c.test_case_id} className="mono" title={c.title}>{c.test_case_id}{' '}</span>)}</div>
-      {(view.knowledge?.stale || view.clarifications?.status.stale)
-        ? <div data-testid="story-clarifications-stale"><Notice kind="warn">{view.knowledge?.stale ? view.knowledge.reason : view.clarifications?.status.reason}</Notice></div>
+      <p className="story-summary-text">{story.summary}</p>
+      <div className="tiles" data-testid="story-summary">
+        <div className="tile" data-testid="story-tile-cases"><strong>{view.test_cases_covered.length}</strong><span>Approved test case{view.test_cases_covered.length === 1 ? '' : 's'}</span></div>
+        <div className="tile" data-testid="story-tile-chapters"><strong>{chapters.length}</strong><span>Chapter{chapters.length === 1 ? '' : 's'}</span></div>
+        <div className="tile" data-testid="story-tile-instructions"><strong>{story.instructions.length}</strong><span>Browser instruction{story.instructions.length === 1 ? '' : 's'}</span></div>
+        <div className="tile" data-testid="story-tile-features"><strong>{(view.features ?? []).length}</strong><span>Feature{(view.features ?? []).length === 1 ? '' : 's'} · {(view.features ?? []).reduce((n, f) => n + f.scenarios.length, 0)} scenario{(view.features ?? []).reduce((n, f) => n + f.scenarios.length, 0) === 1 ? '' : 's'}</span></div>
+      </div>
+      <div className="story-covers" data-testid="story-covered"><span className="muted small caps">Covers</span><div className="chips">{view.test_cases_covered.map((c) => <span key={c.test_case_id} className="chip mono" title={c.title}>{c.test_case_id}</span>)}</div></div>
+      {view.clarifications?.status.stale
+        ? <div data-testid="story-clarifications-stale"><Notice kind="warn">{view.clarifications.status.reason}</Notice></div>
         : view.clarifications && view.clarifications.status.items > 0
           && <p className="muted small" data-testid="story-clarifications">Made with {view.clarifications.status.items} Review answer{view.clarifications.status.items === 1 ? '' : 's'}: <span className="mono">{view.clarifications.status.gapIds.join(', ')}</span></p>}
 
       <div className="stack" data-testid="story-instructions">
-        <div className="row" style={{ alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-          <strong data-testid="story-summary">{view.test_cases_covered.length} approved test case{view.test_cases_covered.length === 1 ? '' : 's'} · {chapters.length} chapter{chapters.length === 1 ? '' : 's'} · {story.instructions.length} browser instruction{story.instructions.length === 1 ? '' : 's'}</strong>
-          <button type="button" className="small" data-testid="story-expand-all" onClick={() => { setStoryOpen(true); setOpenChapters(new Set(chapters.map((c) => c.index))); }}>Expand all</button>
-          <button type="button" className="small" data-testid="story-collapse-all" onClick={() => { setOpenChapters(new Set()); setStoryOpen(false); }}>Collapse all</button>
+        <div className="story-tools">
+          <button type="button" className="link small" data-testid="story-expand-all" onClick={() => { setStoryOpen(true); setOpenChapters(new Set(chapters.map((c) => c.index))); }}>Expand all</button>
+          <button type="button" className="link small" data-testid="story-collapse-all" onClick={() => { setOpenChapters(new Set()); setStoryOpen(false); }}>Collapse all</button>
         </div>
-        <details open={storyOpen} onToggle={(e) => setStoryOpen(e.currentTarget.open)} data-testid="story-body">
-          <summary><strong>Execution story</strong> <span className="muted small">{storyOpen ? 'click to collapse' : 'click to expand the chapters'}</span></summary>
+        <details className="story-details" open={storyOpen} onToggle={(e) => setStoryOpen(e.currentTarget.open)} data-testid="story-body">
+          <summary><span className="story-chevron" aria-hidden="true">{storyOpen ? '⌄' : '›'}</span><strong>Execution story</strong><span className="muted small story-counts">{chapters.length} chapter{chapters.length === 1 ? '' : 's'} · {story.instructions.length} browser instruction{story.instructions.length === 1 ? '' : 's'}</span></summary>
           <div className="stack" style={{ marginTop: 8 }}>
             {chapters.map((c) => (
               <details key={c.index} open={openChapters.has(c.index)} onToggle={(e) => toggleChapter(c.index, e.currentTarget.open)} data-testid={`story-chapter-${c.index}`}>
@@ -112,28 +136,35 @@ function StoryPanel({ url, view, setView }: { url: string; view: ExecutionStoryV
         </details>
       </div>
 
+      <StoryFeatures url={url} view={view} />
+
       {view.test_data_required.some((d) => d.status !== 'withheld') && (
         <div className="stack" data-testid="story-data">
-          <h3>Test data</h3>
+          <div><h3 style={{ margin: 0 }}>Test data</h3>{descStart && <p className="muted small" style={{ margin: '.15rem 0 0' }}>Each value is: {descStart}.</p>}</div>
           {view.status === 'needs-data' && <Notice kind="warn">The execution story is not saved yet. Enter the missing test data below to save it. Nothing is invented for you.</Notice>}
-          <table className="grid"><thead><tr><th>Name</th><th>What is needed</th><th>Test cases</th><th>Value</th></tr></thead><tbody>
-            {view.test_data_required.filter((d) => d.status !== 'withheld').map((d) => (
-              <tr key={d.name} data-testid={`story-data-${slug(d.name)}`}>
-                <td>{d.name}</td>
-                <td>{d.description}</td>
-                <td>{d.test_case_ids.map((id) => <span key={id} className="mono">{id} </span>)}</td>
-                <td>
-                  {d.status === 'supplied' && <span className="mono">{d.value}</span>}
-                  {d.status === 'missing' && <input aria-label={`Value for ${d.name}`} data-testid={`story-input-${slug(d.name)}`} value={values[d.name] ?? ''} maxLength={500} autoComplete="off" onChange={(e) => setValues({ ...values, [d.name]: e.target.value })} />}
-                </td>
-              </tr>
-            ))}
-          </tbody></table>
+          <div className="data-scroll">
+            <table className="data-table"><thead><tr><th>Name</th><th>What is needed</th><th>Test cases</th><th>Value</th></tr></thead><tbody>
+              {shown.map((d) => (
+                <tr key={d.name} data-testid={`story-data-${slug(d.name)}`}>
+                  <td><strong>{capital(stripWords(d.name, nameStart.split(' ').slice(0, -2).join(' ')))}</strong></td>
+                  <td>{capital(trimConnector(stripWords(d.description, descStart)))}</td>
+                  <td><div className="chips">{d.test_case_ids.map((id) => <span key={id} className="chip mono">{id}</span>)}</div></td>
+                  <td>
+                    {d.status === 'supplied' && <span className="mono">{d.value}</span>}
+                    {d.status === 'missing' && <input aria-label={`Value for ${d.name}`} data-testid={`story-input-${slug(d.name)}`} value={values[d.name] ?? ''} maxLength={500} autoComplete="off" onChange={(e) => setValues({ ...values, [d.name]: e.target.value })} />}
+                  </td>
+                </tr>
+              ))}
+            </tbody></table>
+          </div>
           {missing.length > 0 && <div><button disabled={busy || entered.length === 0} onClick={() => void save()} data-testid="save-story-data">{entered.length === missing.length ? 'Save test data and finish the execution story' : 'Save the entered test data'}</button></div>}
           {err && <Notice kind="bad">{err}</Notice>}
         </div>
       )}
-      {view.status === 'complete' && <p className="muted small" data-testid="story-saved">Saved as <span className="mono">execute/{view.executionId}/execution_plan.json</span>.</p>}
+      <div className="story-foot muted small">
+        <span data-testid="story-saved">{view.status === 'complete' ? <>Saved as <span className="mono">execute/{view.executionId}/execution_plan.json</span></> : ''}</span>
+        <span><Tokens t={view.tokens_used} /></span>
+      </div>
     </section>
   );
 }
@@ -153,87 +184,57 @@ const EXEC_STATUS: Record<string, string> = {
   failed: 'The execution did not finish.',
   cancelled: 'The execution was cancelled. Partial results were stored.',
 };
-const OUTCOME_KIND = { Passed: 'ok', Failed: 'bad', Blocked: 'warn', 'Not Verified': 'neutral' } as const;
-const REPORT_NOTE: Record<string, string> = { none: 'No report has been generated yet.', stale: 'The report was made from earlier results and is not offered for download.', invalid: 'The report files are damaged or incomplete and are not offered for download.' };
-
-/** The case outcomes of the stored results and the report. Every value comes from the backend; the browser derives nothing. */
-function Outcomes({ base, executionId, res, generating, onGenerate, reportErr }: { base: string; executionId: string; res: PlaywrightResultsView; generating: boolean; onGenerate: () => void; reportErr: string | null }) {
-  const c = res.counts;
-  return (
-    <div className="stack" data-testid="pw-results">
-      <h3>Results</h3>
-      {res.problem && <Notice kind="warn"><span data-testid="results-problem">{res.problem}</span></Notice>}
-      {res.run?.status === 'cancelled' && <Notice kind="warn"><span data-testid="results-cancelled">This run was cancelled. These results are partial: every case that did not finish is Not Verified.</span></Notice>}
-      {res.run && res.run.status !== 'cancelled' && res.run.partial && <Notice kind="warn"><span data-testid="results-partial">Partial run. {res.run.partialReasons.join(' ')}</span></Notice>}
-      {res.run && <p className="small muted" data-testid="results-run">Environment {res.run.environment} · finished {when(res.run.endedAt)} · {minutes(res.run.durationMs)}</p>}
-      {c && <p data-testid="results-counts">{(['Passed', 'Failed', 'Blocked', 'Not Verified'] as const).map((k) => <span key={k}><Badge kind={OUTCOME_KIND[k]}>{k}</Badge> {c.cases[k]}{'  '}</span>)}</p>}
-      {res.cases.length > 0 && (
-        <table className="grid" data-testid="results-cases"><thead><tr><th>Case</th><th>ADO ID</th><th>Title</th><th>Outcome</th><th>Expected results</th><th>Why</th></tr></thead><tbody>
-          {res.cases.map((x) => (
-            <tr key={x.caseId} data-testid={`case-outcome-${x.caseId}`}>
-              <td className="mono">{x.caseId}</td><td>{x.adoTestCaseId}</td><td>{x.title}</td>
-              <td><Badge kind={OUTCOME_KIND[x.outcome]}>{x.outcome}</Badge></td>
-              <td className="small">{x.expectedResults.passed} passed · {x.expectedResults.failed} failed · {x.expectedResults.notVerified} not verified</td>
-              <td className="small">{x.reasons.join('; ') || <span className="muted">—</span>}</td>
-            </tr>
-          ))}
-        </tbody></table>
-      )}
-      {res.casesWithoutTests.length > 0 && (
-        <div className="small" data-testid="results-no-tests"><p>No generated test (Not Verified):</p>
-          <ul>{res.casesWithoutTests.map((x) => <li key={x.caseId}><span className="mono">{x.caseId}</span>: {x.reason ? x.reason : <span className="muted">Unknown (the generator did not record why)</span>}</li>)}</ul></div>
-      )}
-      {res.requests && <p className="small muted" data-testid="results-requests">{res.requests.note}</p>}
-      <div className="row" style={{ gap: 12, alignItems: 'center', flexWrap: 'wrap' }} data-testid="report-area">
-        {res.report.state === 'fresh' ? (
-          <>
-            <a href={playwrightReportUrl(base, executionId, 'html')} data-testid="report-html" download>Download HTML report</a>
-            <a href={playwrightReportUrl(base, executionId, 'pdf')} data-testid="report-pdf" download>Download PDF report</a>
-          </>
-        ) : res.available && !res.forCurrentPlan ? (
-          <span className="muted small" data-testid="report-earlier">These results belong to an earlier plan. No report is offered for them; run Execute for the current plan.</span>
-        ) : res.available && (
-          <>
-            <button disabled={generating} onClick={onGenerate} data-testid="generate-report">Generate report</button>
-            <span className="muted small" data-testid="report-note">{res.report.reason ?? REPORT_NOTE[res.report.state]}</span>
-          </>
-        )}
-      </div>
-      {reportErr && <Notice kind="bad"><span data-testid="report-error">{reportErr}</span></Notice>}
-    </div>
-  );
-}
-
 /**
  * Save Plan and Execute. The backend reads the saved story, the approved cases and the test data itself; this sends nothing but the typed name of
  * Execute. Both buttons are controlled by backend responses: Execute is enabled only when the backend says it is ready. One Execute job prepares
  * the tests (valid ones are reused), runs them in Microsoft Edge and makes the report; the console shows the job's real progress lines.
  */
+/** One console line: its [Role] tag, and a leading "TC-nnn outcome:" in bold. Display only; the text is the job's own. */
+function ConsoleLine({ text }: { text: string }) {
+  const tag = /^\[(\w+)\]\s*([\s\S]*)$/.exec(text);
+  const body = tag ? tag[2] : text;
+  const lead = /^(TC-\d{3} [A-Za-z]+:)\s*([\s\S]*)$/.exec(body);
+  return (
+    <div className="console-line">
+      {tag && <><span className="console-tag">[{tag[1]}]</span>{' '}</>}
+      <span>{lead ? <><strong>{lead[1]}</strong>{' '}{lead[2]}</> : body}</span>
+    </div>
+  );
+}
+function ConsoleBox({ title, lines, testId, label = 'Latest entries' }: { title: string; lines: string[]; testId: string; label?: string }) {
+  return (
+    <div className="stack" style={{ gap: '.5rem' }}>
+      <div className="console-head"><h3>{title}</h3><span className="muted small">{label}</span></div>
+      <div className="console-box" data-testid={testId} aria-live="polite">{lines.map((l, i) => <ConsoleLine key={i} text={l} />)}</div>
+    </div>
+  );
+}
+
 function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, setStarting }: { base: string; executionId: string; job: Job | null; execJob: Job | null; follow: (j: Job) => void; cancel: () => void; starting: boolean; setStarting: (b: boolean) => void }) {
+  const a = useApp();
   const [pw, setPw] = useState<PlaywrightPlanView | null>(null);
-  const [res, setRes] = useState<PlaywrightResultsView | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [name, setName] = useState('');
-  const [reporting, setReporting] = useState(false);
-  const [reportErr, setReportErr] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  // The person's own words on how to run the test. Sent with Save Plan, kept by the backend exactly as typed.
+  const [words, setWords] = useState('');
+  const [wordsTouched, setWordsTouched] = useState(false);
   const active = !!job && (job.state === 'queued' || job.state === 'running');
   const execActive = !!execJob && (execJob.state === 'queued' || execJob.state === 'running');
   const jobId = job?.jobId ?? '';
+  // Shows the instructions the current plan was made with, until the person types.
+  useEffect(() => { if (!wordsTouched) setWords(pw?.instructions ?? ''); }, [pw?.instructions, wordsTouched]);
   const execId = execJob?.jobId ?? '';
   const load = useCallback(async () => {
     try { setPw(await getPlaywrightPlan(base, executionId)); setErr(null); } catch (e) { setErr(errorText(e)); }
   }, [base, executionId]);
-  const loadResults = useCallback(async () => {
-    try { setRes(await getPlaywrightResults(base, executionId)); } catch (e) { setErr(errorText(e)); }
-  }, [base, executionId]);
-  useEffect(() => { setPw(null); setRes(null); setConfirming(false); setName(''); setReportErr(null); void load(); void loadResults(); }, [load, loadResults]);
+  useEffect(() => { setPw(null); setConfirming(false); setName(''); void load(); }, [load]);
   // A job started, moved on or ended: read the state the backend now records.
   useEffect(() => { void load(); }, [jobId, job?.state, load]);
-  useEffect(() => { void load(); void loadResults(); }, [execId, execJob?.state, load, loadResults]);
+  useEffect(() => { void load(); }, [execId, execJob?.state, load]);
   // Reopening Execute while a job is running follows that job again: it lives in the backend, not in this page.
   useEffect(() => {
     if (job || execJob || !pw?.busy) return;
@@ -245,7 +246,7 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
   }, [pw?.busy?.operation]); // eslint-disable-line react-hooks/exhaustive-deps
   const save = async () => {
     setErr(null); setStarting(true);
-    try { follow(await startPlaywrightPlan(base, executionId)); } catch (e) { const m = errorText(e); void load().then(() => setErr(m)); } finally { setStarting(false); }
+    try { follow(await startPlaywrightPlan(base, executionId, words)); } catch (e) { const m = errorText(e); void load().then(() => setErr(m)); } finally { setStarting(false); }
   };
   const confirmExecute = async () => {
     setErr(null); setStarting(true);
@@ -254,27 +255,48 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
   const saveEdit = async () => {
     if (!pw) return;
     setErr(null); setSavingEdit(true);
-    try { await savePlaywrightPlanText(base, executionId, draft, pw.revision); setEditing(false); await load(); await loadResults(); } catch (e) { setErr(errorText(e)); } finally { setSavingEdit(false); }
-  };
-  const generateReport = async () => {
-    setReporting(true); setReportErr(null);
-    try { await generatePlaywrightReport(base, executionId); } catch (e) { setReportErr(errorText(e)); } finally { setReporting(false); void loadResults(); }
+    try { await savePlaywrightPlanText(base, executionId, draft, pw.revision); setEditing(false); await load(); } catch (e) { setErr(errorText(e)); } finally { setSavingEdit(false); }
   };
   // The gateway's refusals (why a call was not allowed) belong to the planner's story, so they are shown with its own lines.
   const lines = (job?.logs ?? []).map((l) => l.message).filter((m) => m.startsWith('[Planner]') || m.startsWith('tool call:') || m.startsWith('Refused by the gateway'));
   const execLines = (execJob?.logs ?? []).map((l) => l.message).filter((m) => /^\[(Execute|Generator|Executor)\]/.test(m) || m.startsWith('tool call:'));
   const planning = active || pw?.status === 'planning';
   const executing = execActive || pw?.status === 'generating' || pw?.status === 'running';
+  const planBadge = !pw ? null
+    : planning ? <Badge kind="info">Planning{job ? ` · ${minutes(job.elapsedMs)}` : ''}</Badge>
+    : /failed/.test(pw.status) ? <Badge kind="bad">Failed</Badge>
+    : executing ? <Badge kind="info">Executing</Badge>
+    : pw.planSaved ? <Badge kind="ok">{job?.state === 'completed' ? `Completed · ${minutes(job.elapsedMs)}` : 'Saved'}</Badge>
+    : null;
   const rep = execJob?.result?.report as { state?: string; message?: string | null; basis?: string | null } | undefined;
   return (
     <section className="panel stack" data-testid="plan-panel">
-      <h2>Playwright plan</h2>
-      {pw && <p data-testid="plan-status">{PLAN_STATUS[pw.status] ?? pw.status}{pw.planSaved && pw.planVerified && !/failed/.test(pw.status) && ' It matches the execution story.'}</p>}
-      <div style={{ display: 'flex', gap: 12 }}>
-        <button disabled={!pw || !pw.canSavePlan || planning || executing || starting} onClick={() => void save()} data-testid="save-plan">Save Plan</button>
-        {/* Enabled only from the backend's own readiness; the typed name below is the one confirmation. */}
-        <button disabled={!pw?.executeReady || planning || executing || starting || confirming} onClick={() => setConfirming(true)} data-testid="playwright-execute" title={pw?.executeNote ?? undefined}>Execute</button>
-        {execActive && <button onClick={cancel} data-testid="execute-cancel">Cancel</button>}
+      <div className="plan-head">
+        <div className="stack" style={{ gap: '.4rem' }}>
+          <div className="plan-title"><h2>Playwright plan</h2>{planBadge}</div>
+          {pw && <p className="plan-status" data-testid="plan-status">{pw.planSaved && pw.planVerified && !/failed/.test(pw.status) && <span className="check" aria-hidden="true">✓</span>}<span>{PLAN_STATUS[pw.status] ?? pw.status}{pw.planSaved && pw.planVerified && !/failed/.test(pw.status) && ' It matches the execution story.'}</span></p>}
+        </div>
+        <div className="plan-buttons">
+          <button className="secondary" disabled={!pw || !pw.canSavePlan || planning || executing || starting} onClick={() => void save()} data-testid="save-plan">Save Plan</button>
+          {/* Enabled only from the backend's own readiness; the typed name below is the one confirmation. */}
+          <button disabled={!pw?.executeReady || planning || executing || starting || confirming} onClick={() => setConfirming(true)} data-testid="playwright-execute" title={pw?.executeNote ?? undefined}>Execute</button>
+          {execActive && <button onClick={cancel} data-testid="execute-cancel">Cancel</button>}
+        </div>
+      </div>
+      {pw?.planCounts && (
+        <div className="tiles tiles-3" data-testid="plan-counts">
+          <div className="tile"><strong>{pw.planCounts.cases}</strong><span>Cases in story</span></div>
+          <div className="tile tile-ok"><strong>{pw.planCounts.planned}</strong><span>Planned</span></div>
+          <div className="tile"><strong>{pw.planCounts.skipped}</strong><span>Skipped or unresolved</span></div>
+        </div>
+      )}
+      <div className="inner-card stack" data-testid="explicit-instructions-section">
+        <div className="inner-head"><h3>Tell in your words how to run the test</h3><span className="muted small">Optional · stored exactly as typed</span></div>
+        <p className="muted small" style={{ margin: 0 }}>Write the steps the way you would tell a colleague: go to this Visit ID, check this, do that. The Planner and Generator agents use it as guidance for what the AI cannot know. It is sent to Claude as written and cannot change what the guard allows.</p>
+        <textarea aria-label="Explicit instructions" data-testid="explicit-instructions" rows={5} style={{ width: '100%' }} value={words} disabled={planning || executing}
+          placeholder="Go to the queue, search visit ID 12345, open Supporting evidence by double-clicking one of them, click Adjust highlight and change the highlight."
+          onChange={(e) => { setWords(e.target.value); setWordsTouched(true); }} />
+        <span className="muted small">Saved with the plan when you click Save Plan.</span>
       </div>
       {pw && !pw.executeReady && pw.executeNote && !active && !execActive && <p className="muted small" data-testid="execute-note">{pw.executeNote}</p>}
       {confirming && (
@@ -295,15 +317,10 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
       {(pw?.status === 'plan-saved' || pw?.status === 'generated') && pw.lastError && <Notice kind="warn"><span data-testid="replan-error">The last attempt to replace the plan did not finish ({pw.lastError.message}). The earlier plan{pw.testsGenerated ? ' and its tests are' : ' is'} kept.</span></Notice>}
       {pw && pw.problems.length > 0 && <ul className="tight" data-testid="plan-problems">{pw.problems.map((p, i) => <li key={i}>{p}</li>)}</ul>}
       {job && <p className="small muted" data-testid="plan-job">{job.state === 'queued' || job.state === 'running' ? job.stage : job.state} · {minutes(job.elapsedMs)} elapsed</p>}
-      {lines.length > 0 && (
-        <div>
-          <h3>Planner console</h3>
-          <pre className="mono small" data-testid="plan-console" aria-live="polite" style={{ whiteSpace: 'pre-wrap', maxHeight: 320, overflow: 'auto' }}>{lines.slice(-200).join('\n')}</pre>
-        </div>
-      )}
+      {lines.length > 0 && <ConsoleBox title="Planner console" lines={lines.slice(-200)} testId="plan-console" />}
       {pw?.planMarkdown && (
-        <details data-testid="plan-view">
-          <summary>View plan.md</summary>
+        <details className="story-details" data-testid="plan-view">
+          <summary><span className="story-chevron" aria-hidden="true">›</span><strong>View plan.md</strong></summary>
           {!editing && <pre className="mono small" style={{ whiteSpace: 'pre-wrap', maxHeight: 480, overflow: 'auto' }}>{pw.planMarkdown}</pre>}
           {!editing && <div><button className="small" disabled={planning || executing || starting || !pw.canSavePlan} onClick={() => { setDraft(pw.planMarkdown ?? ''); setEditing(true); setErr(null); }} data-testid="plan-edit">Edit plan.md</button></div>}
           {editing && (
@@ -324,17 +341,12 @@ function PlanPanel({ base, executionId, job, execJob, follow, cancel, starting, 
           <Notice kind={execJob.state === 'failed' ? 'bad' : execJob.state === 'cancelled' ? 'warn' : 'info'}><span data-testid="execute-status">{EXEC_STATUS[execJob.state] ?? execJob.state}</span></Notice>
           {execActive && <p className="small muted" data-testid="execute-step">Step: <strong>{execJob.stage}</strong> · {minutes(execJob.elapsedMs)} elapsed</p>}
           {execJob.state === 'failed' && execJob.error && <Notice kind="bad"><span data-testid="execute-error">{execJob.error}</span></Notice>}
-          {rep?.state === 'failed' && <Notice kind="warn"><span data-testid="execute-report-warning">The tests ran, but the report could not be made: {rep.message}. The results are kept. Use Generate report to try again; no test is run again.</span></Notice>}
+          {execJob.state === 'completed' && <div><button className="secondary" onClick={() => a.go('results')} data-testid="view-results">View results</button></div>}
+          {rep?.state === 'failed' && <Notice kind="warn"><span data-testid="execute-report-warning">The tests ran, but the report could not be made: {rep.message}. The results are kept. Open Results and use Generate report to try again; no test is run again.</span></Notice>}
           {rep?.basis === 'earlier-run' && <Notice kind="warn"><span data-testid="execute-earlier">This run stored no new results. The results and report shown are from an earlier run.</span></Notice>}
-          {execLines.length > 0 && (
-            <div>
-              <h3>Execute console</h3>
-              <pre className="mono small" data-testid="execute-console" style={{ whiteSpace: 'pre-wrap', maxHeight: 320, overflow: 'auto' }}>{execLines.slice(-300).join('\n')}</pre>
-            </div>
-          )}
+          {execLines.length > 0 && <ConsoleBox title="Execute console" lines={execLines.slice(-300)} testId="execute-console" />}
         </div>
       )}
-      {res && (res.available || res.problem) && <Outcomes base={base} executionId={executionId} res={res} generating={reporting || executing} onGenerate={() => void generateReport()} reportErr={reportErr} />}
     </section>
   );
 }
@@ -404,12 +416,17 @@ export function Execute() {
 
   return (
     <div className="stack">
-      <div className="panel"><h1>Execute <span className="muted small">Story #{resolved.storyId} · run {runId}</span></h1>
-        <p className="muted">Create execution story of approved test cases</p>
-        {chosenRun && <p className="muted small" data-testid="execute-run">Run <code>{chosenRun.runId}</code> · completed {when(chosenRun.finishedAt ?? chosenRun.createdAt)}</p>}
-        <p data-testid="approved-count">{approved === null ? 'Counting approved test cases…' : `${approved} approved test case${approved === 1 ? '' : 's'}`}</p>
-        <div style={{ marginTop: 16 }}><button className="small" onClick={() => { setChoosing(true); loadStories(); }}>Choose another story</button></div>
-        <div style={{ marginTop: 16 }}><button disabled={creating || !approved} onClick={() => void create()} data-testid="create-story">Create Execution Story</button></div>
+      <div className="panel exec-head">
+        <div className="exec-head-top">
+          <div><h1>Execute</h1><p className="muted">Create execution story of approved test cases</p></div>
+          <button className="secondary" onClick={() => { setChoosing(true); loadStories(); }}>Choose another story</button>
+        </div>
+        <div className="exec-facts">
+          <div><span className="muted small">Story</span><strong>#{resolved.storyId}</strong></div>
+          <div data-testid="execute-run"><span className="muted small">{chosenRun ? `Run · completed ${when(chosenRun.finishedAt ?? chosenRun.createdAt)}` : 'Run'}</span><code>{runId}</code></div>
+          <div><span className="muted small">Approved test cases</span><strong data-testid="approved-count">{approved === null ? '…' : approved}</strong></div>
+        </div>
+        <div className="exec-head-actions"><button disabled={creating || !approved} onClick={() => void create()} data-testid="create-story">Create Execution Story</button></div>
         {approved === 0 && <Notice kind="warn">There are no approved test cases in this run. Approve cases in Review first. <button className="link" onClick={() => a.go('review')}>Go to Review</button></Notice>}
       </div>
       {err && <Notice kind="bad">{err}</Notice>}

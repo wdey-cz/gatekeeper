@@ -31,7 +31,7 @@ export interface AuthObservation {
   ssoEmailEntered: boolean;
   /** `off`: not enabled for this call. `not-needed`: enabled, no sign-in was required. `succeeded` / `blocked`: it ran. */
   autoSignIn: 'off' | 'not-needed' | 'succeeded' | 'blocked';
-  /** A fixed label (mfa, account-picker, unapproved-host, rejected, input-failed, no-field, app-login, timeout), never page text. */
+  /** A fixed label (mfa, account-picker, unapproved-host, rejected, input-failed:<field>:<why>, no-field, app-login, timeout), never page text. */
   autoSignInReason: string | null;
   durationMs: number;
   landingTitle: string | null;
@@ -153,9 +153,27 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
   return obs;
 }
 
-/** Typing needs a reference to the real field; the value goes only into this one MCP call and is never read back, logged or notified. */
-async function typeInto(c: McpHttpClient, element: string, ref: string, text: string): Promise<boolean> {
-  try { return !(await c.callTool('browser_type', { element, target: ref, text, submit: true })).isError; } catch { return false; }
+/**
+ * Why a typing call failed, as a fixed label only. The browser's error text is inspected here and discarded: it can quote page content or the
+ * element description, so it is never stored, logged or shown. Labels stay short (the stored reason is limited to 40 characters).
+ */
+export function typeFailureLabel(error: unknown): string {
+  const t = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  if (/timeout|timed out/i.test(t)) return 'timeout';
+  if (/not found|no element|stale|detached|not attached|could not find|unknown ref|invalid ref/i.test(t)) return 'not-found';
+  if (/not editable|readonly|read-only|not an input|not fillable|disabled/i.test(t)) return 'not-editable';
+  if (/intercept|obscur|cover|not visible|hidden|not stable|outside of the viewport/i.test(t)) return 'not-usable';
+  if (/invalid|required|expected|schema|argument|unrecognized|unknown (parameter|argument)/i.test(t)) return 'bad-arguments';
+  if (/closed|disconnect|econn|socket|fetch failed|crash/i.test(t)) return 'browser-gone';
+  return 'other';
+}
+
+/** Typing needs a reference to the real field; the value goes only into this one MCP call and is never read back, logged or notified. Returns null on success, otherwise a fixed failure label. */
+async function typeInto(c: McpHttpClient, element: string, ref: string, text: string): Promise<string | null> {
+  try {
+    const r = await c.callTool('browser_type', { element, target: ref, text, submit: true });
+    return r.isError ? typeFailureLabel(r.text) : null;
+  } catch (e) { return typeFailureLabel(e); }
 }
 
 /**
@@ -183,13 +201,13 @@ async function autoStep(c: McpHttpClient, o: AuthWaitOptions, creds: SignInCrede
   }
   const passwordRef = seen.passwordField;
   if (typeof passwordRef === 'string') {
-    if (!(await typeInto(c, 'sign-in password field', passwordRef, creds.reveal()))) return 'input-failed';
+    { const why = await typeInto(c, 'sign-in password field', passwordRef, creds.reveal()); if (why) return `input-failed:password:${why}`; }
     st.passwordTyped = true;
     return null;
   }
   const emailRef = seen.emailField;
   if (typeof emailRef === 'string' && !st.emailTyped) {
-    if (!(await typeInto(c, 'sign-in account field', emailRef, creds.loginId))) return 'input-failed';
+    { const why = await typeInto(c, 'sign-in account field', emailRef, creds.loginId); if (why) return `input-failed:account:${why}`; }
     st.emailTyped = true;
     obs.ssoEmailEntered = true;
     return null;

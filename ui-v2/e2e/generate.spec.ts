@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 
-// Generate, test resources, pipeline states and Failures (GateKeeper V2 visual design, 2026-12-12). Runs against the
+// Generate, test resources, pipeline states and Results (GateKeeper V2 visual design, 2026-12-12). Runs against the
 // synthetic fixture server. Azure DevOps Wiki and suite reads, and stored execution results, do not exist in the offline
 // fixture, so the tests that need them answer those few routes in the browser with synthetic data; the backend behaviour of
 // the same routes is covered by src/gatekeeper/core/__tests__/storyResourcesV2.test.ts.
@@ -278,10 +278,10 @@ test('pipeline: in-progress, failed and cancelled states come only from the job 
   }
 });
 
-test('failures: empty states, failed and blocked cases with errors and evidence, and the way back to the result', async ({ page }) => {
+test('results: empty states, failed and blocked cases with errors and evidence, and the way back to the result', async ({ page }) => {
   await signIn(page);
-  await nav(page, 'Failures');
-  await expect(page.getByTestId('failures-empty')).toContainText('No execution results available yet.');
+  await nav(page, 'Results');
+  await expect(page.getByTestId('results-empty')).toContainText('No execution results available yet.');
 
   const EX = 'EX-20261212T100000Z-aaaaaa';
   const list = { context: { eligible: [], environments: [] }, browser: { label: 'Microsoft Edge', installedVersion: null }, executions: [{ executionId: EX, createdAt: '2026-12-12T10:00:00.000Z', environment: 'devtest', cases: 3, activeApprovals: 3 }] };
@@ -301,7 +301,7 @@ test('failures: empty states, failed and blocked cases with errors and evidence,
   }));
   await page.getByRole('banner').getByRole('button', { name: 'History' }).click();
   await page.locator('tr', { hasText: RUN_A }).getByRole('button', { name: 'Execute' }).click();
-  await nav(page, 'Failures');
+  await nav(page, 'Results');
   const cards = page.getByTestId('failure');
   await expect(cards).toHaveCount(2);
   await expect(cards.nth(0)).toContainText('Failed');
@@ -312,14 +312,14 @@ test('failures: empty states, failed and blocked cases with errors and evidence,
   await expect(cards.nth(1)).toContainText('Blocked');
   await expect(cards.nth(1)).toContainText('Sign-in did not complete before the timeout.');
   await expect(page.getByText('TC-003')).toHaveCount(0);
-  await shot(page, 'failures');
+  await shot(page, 'results');
 
-  // Execute no longer shows execution results; Failures has no link into it and still shows the stored results on its own.
+  // Execute no longer shows execution results; Results has no link into it and still shows the stored results on its own.
   await expect(page.getByRole('button', { name: 'Open in Execute' })).toHaveCount(0);
   await nav(page, 'Execute');
   failing = false;
-  await nav(page, 'Failures');
-  await expect(page.getByTestId('failures-none')).toHaveText('No failures in this execution.');
+  await nav(page, 'Results');
+  await expect(page.getByTestId('results-none')).toHaveText('No failures in this execution.');
 });
 
 test('existing suite: a Test Plans link instead of IDs, select all, and more than 10 cases saved as several resources', async ({ page }) => {

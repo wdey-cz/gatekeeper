@@ -3,6 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel } from '../../env';
+import { GeneratorAgentRunner } from '../execute/generatorAgent';
 import { PlannerAgentRunner } from '../execute/plannerAgent';
 import { createApp } from './app';
 import { createSecrets } from './security';
@@ -91,6 +92,24 @@ export function resolvePlannerAgent(repoRoot: string, env: NodeJS.ProcessEnv = p
   throw new Error(`${settingLabel(view, 'SM1_PLANNER_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
 }
 
+/** Same switch for the Generator agent (`GATEKEEPER_GENERATOR_AGENT`, legacy `SM1_GENERATOR_AGENT`): on or off (default); anything else stops startup. */
+export function resolveGeneratorAgent(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_GENERATOR_AGENT;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_GENERATOR_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
+/** The shared switch for the Planner and Generator agents' coordinate tools (`GATEKEEPER_PLAYWRIGHT_VISION`, legacy `SM1_PLAYWRIGHT_VISION`): on or off (default); anything else stops startup. */
+export function resolvePlaywrightVision(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_PLAYWRIGHT_VISION;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_PLAYWRIGHT_VISION')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
 function listen(server: http.Server, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (error: NodeJS.ErrnoException) => { server.off('listening', onListening); reject(error); };
@@ -120,6 +139,8 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const distDir = path.join(uiRoot, 'dist');
   const dev = Boolean(opts.dev);
   const plannerAgent = resolvePlannerAgent(repoRoot);
+  const generatorAgent = resolveGeneratorAgent(repoRoot);
+  const vision = resolvePlaywrightVision(repoRoot);
   // Environment first, then .env (only the port setting is used here).
   const firstPort = resolveUiPort(repoRoot);
   const secrets = createSecrets();
@@ -127,8 +148,10 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const allowedHosts = () => [`${HOST}:${port}`, `localhost:${port}`];
 
   if (!dev) await buildUiIfStale(uiRoot, distDir);
-  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner() } : {}) });
+  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner({ vision }) } : {}), ...(generatorAgent ? { generatorAgent: new GeneratorAgentRunner({ vision }) } : {}) });
   if (plannerAgent) console.log('Save Plan uses the standalone Planner agent (GATEKEEPER_PLANNER_AGENT=on).');
+  if (generatorAgent) console.log('Generate uses the standalone Generator agent (GATEKEEPER_GENERATOR_AGENT=on).');
+  if (vision && (plannerAgent || generatorAgent)) console.log('The agents may use the bounded coordinate tools (GATEKEEPER_PLAYWRIGHT_VISION=on).');
   const server = http.createServer(app);
 
   if (dev) {

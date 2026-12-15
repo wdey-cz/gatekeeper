@@ -35,7 +35,7 @@ test('refuses access without the session link and lands on Generate, not on reso
   await signIn(page);
   await expect(page.getByRole('banner').locator('.project')).toHaveText('SM1');
   await expect(page.getByRole('heading', { name: 'New test plan' })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Workflow' }).getByRole('button')).toHaveText(['Generate', 'Review', 'Publish', 'Execute', 'Failures']);
+  await expect(page.getByRole('navigation', { name: 'Workflow' }).getByRole('button')).toHaveText(['Generate', 'Review', 'Publish', 'Execute', 'Results']);
   await expect(page.getByRole('button', { name: 'Generate test plan' })).toBeDisabled();
 });
 
@@ -208,7 +208,7 @@ test('guided flow: Generate, Review, then Execute and Publish stay separate and 
   // Execute: nothing is approved in Review, so there is nothing to build a story from; the button is disabled and nothing is started.
   await nav(page, 'Execute');
   await expect(page.getByRole('heading', { name: /^Execute/ })).toBeVisible();
-  await expect(page.getByTestId('approved-count')).toHaveText('0 approved test cases');
+  await expect(page.getByTestId('approved-count')).toHaveText('0');
   await expect(page.getByTestId('create-story')).toBeDisabled();
   await expect(page.getByRole('main')).toContainText('There are no approved test cases in this run');
   await expect(page.getByTestId('story-view')).toHaveCount(0);
@@ -232,7 +232,7 @@ test('execute: the simplified screen shows the approved count and Create Executi
   await more(page, 'History');
   await page.locator('tr', { hasText: RUN_A }).getByRole('button', { name: 'Execute' }).click();
   await expect(page.getByRole('heading', { name: /^Execute/ })).toBeVisible();
-  await expect(page.getByTestId('approved-count')).toHaveText(/^\d+ approved test cases?$/);
+  await expect(page.getByTestId('approved-count')).toHaveText(/^\d+$/);
   await expect(page.getByTestId('create-story')).toHaveText('Create Execution Story');
   // The old Execute sections are gone: no case list, test data, planner context, environment selector, plan, approval or run step.
   for (const id of ['approved-cases', 'test-data', 'planner-context', 'plan-create', 'plan-approve', 'run-step', 'execution-report']) await expect(page.getByTestId(id)).toHaveCount(0);

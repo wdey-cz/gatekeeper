@@ -14,7 +14,9 @@ import { ExecutionStoryService, type ExecutionPlanFile } from '../execute/execut
 import { parsePlanCases } from '../execute/playwrightGenerate';
 import { ExecutionPlaywrightPlanService, redactValues, renderExecutionPlan, unavailableData, validateStoryPlan } from '../execute/playwrightPlan';
 import { PlaywrightExecutionStore } from '../execute/playwrightExecutionStore';
-import { PlaywrightPlanOutput } from '../execute/schema';
+import { FeatureSet, featureCaseFacts, renderFeatureFile } from '../execute/gherkin';
+import { playwrightPlanPrompt } from '../execute/prompt';
+import { PlaywrightPlanOutput, playwrightPlanJsonSchema } from '../execute/schema';
 import { Cancelled, PlaywrightPlanService, StepFailure, type DiscoveryInput, type PlanProgress } from '../execute/service';
 import { ExecuteError } from '../execute/store';
 import { loadRun } from '../publish/runs';
@@ -128,7 +130,12 @@ describe('Save Plan: the happy path', () => {
     const before = readFileSync(path.join(s.dir, 'execution_plan.json'), 'utf8');
     const r = await save(s);
     assert.equal(r.status, 'succeeded', JSON.stringify(r.failure));
-    assert.deepEqual(listing(s.dir), ['execution_plan.json', 'plan.md', 'playwright-state.json']);
+    assert.deepEqual(listing(s.dir), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json']);
+    const debugLog = readFileSync(path.join(s.dir, 'debug', 'planner.log'), 'utf8');
+    for (const line of debugLog.trim().split('\n')) { const e = JSON.parse(line); assert.ok(typeof e.t === 'string' && typeof e.event === 'string'); }
+    for (const m of ["prompt-blocks","planner-output","Plan saved successfully"]) assert.ok(debugLog.includes(m), `debug log lacks ${m}`);
+    assert.ok(!debugLog.includes(VALUE), 'a supplied value is never written to a debug log');
+    assert.deepEqual(listing(path.join(s.dir, 'debug')), ['planner.log']);
     assert.equal(readFileSync(path.join(s.dir, 'execution_plan.json'), 'utf8'), before);
     const state = s.store.readState(IDS)!;
     assert.equal(state.status, 'plan-saved');
@@ -206,7 +213,7 @@ describe('Save Plan: the happy path', () => {
 });
 
 describe('Save Plan: failures leave no plan and can be retried', () => {
-  const noPlan = (s: Setup): void => { assert.equal(existsSync(path.join(s.dir, 'plan.md')), false); assert.deepEqual(listing(s.dir), ['execution_plan.json', 'playwright-state.json']); };
+  const noPlan = (s: Setup): void => { assert.equal(existsSync(path.join(s.dir, 'plan.md')), false); assert.deepEqual(listing(s.dir).filter((n) => n !== 'debug'), ['execution_plan.json', 'playwright-state.json']); };
 
   it('a planner session failure records plan-failed with the sanitized reason, keeps Execute disabled and allows a retry', async () => {
     let n = 0;
@@ -587,6 +594,67 @@ describe('Save Plan: helpers', () => {
   });
 });
 
+describe('DOM observations in the plan', () => {
+  const dom = {
+    step: 1, uiState: 'evidence section visible', kind: 'observed', role: 'button', name: 'View additional evidence', text: null,
+    parent: 'generic "Supporting Evidence (1)"', children: [], relationship: 'The heading and this button are siblings in the header row; the evidence card is in a different container',
+    locatorHint: 'button "View additional evidence"', attributes: [],
+  };
+  const ctxOf = async (adoIds = new Map<string, number>([['TC-001', 205068]])) => {
+    const s = await setup();
+    const ws = new WorkspaceService(s.config).require(STORY, RUN_A).cases.filter((c) => ['TC-001', 'TC-002'].includes(c.localCaseId));
+    return { storyId: STORY, runId: RUN_A, executionId: EXEC, environment: 'devtest', project: 'Project', cases: ws, adoIds, story: { execution_story: storyFile().execution_story } };
+  };
+
+  it('accepts a plan without observations (default empty) and requires them in the schema sent to the planner', () => {
+    const out = PlaywrightPlanOutput.parse(planOf(['TC-001']));
+    assert.deepEqual(out.cases[0].domObservations, []);
+    const schema = JSON.stringify(playwrightPlanJsonSchema());
+    assert.match(schema, /domObservations/);
+    assert.match(schema, /"assumption"/);
+  });
+
+  it('refuses unknown fields, an unknown kind and oversize lists', () => {
+    const bad = (mutate: (d: Record<string, any>) => void) => PlaywrightPlanOutput.safeParse(planOf(['TC-001'], (c) => { const d = { ...dom, attributes: [] } as Record<string, any>; mutate(d); c.domObservations = [d]; })).success;
+    assert.equal(bad(() => undefined), true);
+    assert.equal(bad((d) => { d.selector = 'div > span'; }), false, 'no free selector field');
+    assert.equal(bad((d) => { d.kind = 'guess'; }), false);
+    assert.equal(bad((d) => { d.attributes = Array.from({ length: 7 }, () => ({ name: 'a', value: 'b' })); }), false);
+    assert.equal(PlaywrightPlanOutput.safeParse(planOf(['TC-001'], (c) => { c.domObservations = Array.from({ length: 31 }, () => dom); })).success, false);
+  });
+
+  it('renders a ### DOM Observations section in each Planned scenario, tied to the case, ADO ID, step and state, and keeps the parser contract', async () => {
+    const ctx = await ctxOf();
+    const out = PlaywrightPlanOutput.parse(planOf(['TC-001', 'TC-002'], (c) => { if (c.localCaseId === 'TC-001') c.domObservations = [dom, { ...dom, step: null, kind: 'assumption', role: 'article', name: null, parent: null, relationship: null, locatorHint: null, uiState: 'start', attributes: [{ name: 'data-testid', value: 'evidence-card' }] }]; }));
+    const md = renderExecutionPlan(out, ctx);
+    assert.equal((md.match(/^### DOM Observations$/gm) ?? []).length, 2, 'one section per planned scenario');
+    const first = md.slice(md.indexOf('### DOM Observations'), md.indexOf('## Scenario 2'));
+    assert.match(first, /\[TC-001 \| ADO 205068 \| step 1 \| state: evidence section visible\] Observed: button "View additional evidence"/);
+    assert.match(first, /- Parent: generic "Supporting Evidence \(1\)"/);
+    assert.match(first, /- Relationship: The heading and this button are siblings/);
+    assert.match(first, /- Attributes: none visible in the snapshot/);
+    assert.match(first, /\[TC-001 \| ADO 205068 \| start \| state: start\] Assumption \(not observed\): article/);
+    assert.match(first, /- Attributes: data-testid="evidence-card"/);
+    const second = md.slice(md.indexOf('### DOM Observations', md.indexOf('## Scenario 2')));
+    assert.match(second, /- None recorded\. Not enough DOM information was observed for this scenario; locators must not be inferred from this plan\./);
+    // the Generator's reader sees the same cases and expected-result IDs as without the section
+    const parsed = parsePlanCases(md);
+    assert.deepEqual(parsed.map((p) => p.caseId), ['TC-001', 'TC-002']);
+    assert.equal(parsed[0].adoId, 205068);
+    const plain = parsePlanCases(renderExecutionPlan(PlaywrightPlanOutput.parse(planOf(['TC-001', 'TC-002'])), ctx));
+    assert.deepEqual(parsed.map((p) => p.expectedIds), plain.map((p) => p.expectedIds));
+    assert.equal(renderExecutionPlan(out, ctx), md, 'deterministic');
+  });
+
+  it('prints no observation section for a skipped case', async () => {
+    const ctx = await ctxOf();
+    const out = PlaywrightPlanOutput.parse(planOf(['TC-002']));
+    const md = renderExecutionPlan(out, { ...ctx, skipped: new Map([['TC-001', 'required test data unavailable']]) });
+    const sc1 = md.slice(md.indexOf('## Scenario 1'), md.indexOf('## Scenario 2'));
+    assert.ok(!sc1.includes('### DOM Observations'));
+  });
+});
+
 describe('Save Plan: integration with the shared guarded discovery', () => {
   it('runs the real discovery with a fake browser and fake Claude, and puts the execution story, but no value, in the prompt', async () => {
     const config = baseConfig();
@@ -652,7 +720,7 @@ describe('Save Plan: integration with the shared guarded discovery', () => {
     assert.deepEqual(policy.suppliedTokens, [], 'a supplied token is never a navigation target');
     assert.ok(!policyText.includes(VALUE));
     assert.deepEqual(life, { locked: 1, unlocked: 1, started: 1, stopped: 1, closed: 1 });
-    assert.deepEqual(listing(dir), ['execution_plan.json', 'plan.md', 'playwright-state.json']);
+    assert.deepEqual(listing(dir), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json']);
     assert.ok(!readFileSync(path.join(dir, 'plan.md'), 'utf8').includes(VALUE));
     assert.ok(logs.every((l) => !l.includes(VALUE)));
   });
@@ -681,6 +749,56 @@ describe('Save Plan: interactive exploration input', () => {
     assert.deepEqual(s.seen.inputs[0].exploration!.supplied, []);
     assert.match(s.seen.blocks[0], /"name":"Existing VCC ID"[^}]*"token":null/);
     assert.doesNotMatch(s.seen.blocks[0], /<supplied:Login password>/);
+  });
+});
+
+describe('Save Plan: Gherkin feature files for the planner', () => {
+  const features = FeatureSet.parse([{
+    file: 'widgets', name: 'Widgets', description: null,
+    scenarios: ['TC-001', 'TC-002'].map((id) => ({ case_id: id, title: `Widget case ${id}`, status: 'covered', reason: null, given: ['the widget is available'], when: ['the user opens the widget'], then: [{ text: 'readable text is shown', expected_result_ids: [] }] })),
+  }]);
+  const blockOf = (s: Setup): { featureFiles?: Array<{ path: string; kind: string; sha256: string; content: string }> } => JSON.parse(s.seen.blocks[0]);
+
+  it('gives the planner the same rendered feature text as the downloads, and the test-data mapping with tokens, never values', async () => {
+    const s = await setup({ story: storyFile({ features }) });
+    assert.equal((await save(s)).status, 'succeeded');
+    const files = blockOf(s).featureFiles!;
+    assert.deepEqual(files.map((f) => f.path), ['features/widgets.feature', 'features/test-data/widgets.json']);
+    const facts = featureCaseFacts(new WorkspaceService(s.config).require(STORY, RUN_A).cases.filter((c) => ['TC-001', 'TC-002'].includes(c.localCaseId)));
+    assert.equal(files[0].content, renderFeatureFile(features[0], facts, new Map([['TC-001', 12345]])), 'identical to the rendering of the downloads');
+    assert.match(files[0].content, /Feature: Widgets/);
+    assert.ok(files.every((f) => /^[0-9a-f]{64}$/.test(f.sha256)));
+    const data = JSON.parse(files[1].content);
+    assert.deepEqual(data.scenarios[0].data.map((d: { name: string; status: string; value: string | null }) => [d.name, d.status, d.value]), [['Existing VCC ID', 'supplied', '<supplied:Existing VCC ID>']]);
+    assert.ok(s.seen.blocks.every((b) => !b.includes(VALUE)), 'no value reaches the session');
+    assert.ok(s.logs.some((l) => /1 Gherkin feature file\(s\) given to the planner/.test(l)));
+  });
+
+  it('leaves the planner input unchanged for a story without features', async () => {
+    const s = await setup();
+    assert.equal((await save(s)).status, 'succeeded');
+    assert.equal('featureFiles' in blockOf(s), false);
+    assert.ok(!s.logs.some((l) => /Gherkin/.test(l)));
+  });
+
+  it('adds the FEATURE_FILES block to the prompt only when features exist, and says they are behaviour, not browser actions', () => {
+    const base = { context: {}, approvedCases: [], testData: [], project: {}, applicationKnowledge: [] };
+    const skill = path.resolve('.claude/skills/gatekeeper-playwright-plan/SKILL.md');
+    const plain = playwrightPlanPrompt(skill, STORY, base);
+    const withFeatures = playwrightPlanPrompt(skill, STORY, { ...base, featureFiles: [{ path: 'features/a.feature', content: 'Feature: A' }] });
+    assert.ok(!/## Gherkin feature files of the execution story/.test(plain));
+    assert.match(withFeatures, /## Gherkin feature files of the execution story[^\n]*WHAT must be tested as business behaviour and expected outcomes, not browser actions/);
+    assert.match(withFeatures, /FEATURE_FILES/);
+    assert.match(withFeatures, /Feature: A/);
+  });
+
+  it('tells the planner, in its skill, to read Gherkin as behaviour, keep the expected results and keep the DOM observations', () => {
+    const skill = readFileSync(path.resolve('.claude/skills/gatekeeper-playwright-plan/SKILL.md'), 'utf8');
+    assert.match(skill, /## When `FEATURE_FILES` is present/);
+    assert.match(skill, /not prescribed browser actions/);
+    assert.match(skill, /# expected-result: TC-001\.S2/);
+    assert.match(skill, /Keep recording `domObservations`/);
+    assert.match(skill, /the approved case wins/);
   });
 });
 

@@ -17,6 +17,8 @@ import { loadConfig } from '../config';
 import { TEST_TARGET_ENV } from './fixtures/target';
 import { validDesign, validReview } from './fixtures/design';
 import { outcome } from './fixtures/fakeClaude';
+import { featureCaseFacts, validateFeatures } from '../execute/gherkin';
+import { expectedResultId } from '../execute/playwrightPlan';
 import { ACTOR, newRepo, RUN_A, STORY, writeRun } from './fixtures/publishFakes';
 
 const SECRET = 'S3cret-Passw0rd-xyz';
@@ -131,6 +133,106 @@ describe('Create Execution Story: generation and the single artifact', () => {
     assert.ok(r.issues.some((i) => /TC-002/.test(i)));
     assert.deepEqual(storyDirs(t.dir), []);
     assert.equal(existsSync(t.dir), false, 'no execute folder is created by a refused story');
+  });
+
+  describe('Gherkin features', () => {
+    const featuresFor = (t: Awaited<ReturnType<typeof setup>>, over: (f: Array<Record<string, any>>) => void = () => undefined) => {
+      const facts = featureCaseFacts(t.workspaces.read(STORY, RUN_A)!.cases.filter((c) => ['TC-001', 'TC-002'].includes(c.localCaseId)));
+      const scenario = (c: { localCaseId: string; title: string; expectedResultIds: string[] }) => ({
+        case_id: c.localCaseId, title: c.title, status: 'covered', reason: null, given: ['the application is open'], when: ['the user opens the widget page'],
+        then: c.expectedResultIds.map((id) => ({ text: `the widget shows readable text (${id})`, expected_result_ids: [id] })),
+      });
+      const f: Array<Record<string, any>> = [{ file: 'widgets', name: 'Widgets', description: null, scenarios: facts.map(scenario) }];
+      over(f);
+      return f;
+    };
+
+    it('saves the features beside the unchanged instructions, and the Stage 1 rendering works on what was saved', async () => {
+      let t!: Awaited<ReturnType<typeof setup>>;
+      t = await setup({ run: async () => outcome(story(t, { features: featuresFor(t) })) });
+      const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+      assert.equal(r.status, 'succeeded', JSON.stringify(r));
+      const file = JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'));
+      assert.deepEqual(Object.keys(file).sort(), [...FIVE, 'features'].sort());
+      assert.equal(file.execution_story.instructions.length, 2, 'the instructions are kept');
+      assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)), [PLAN_FILE], 'no feature file is stored');
+      const view = t.service.read(STORY, RUN_A, r.executionId!);
+      assert.equal(view.features?.[0].scenarios.length, 2);
+      const facts = featureCaseFacts(t.workspaces.read(STORY, RUN_A)!.cases.filter((c) => ['TC-001', 'TC-002'].includes(c.localCaseId)));
+      assert.deepEqual(validateFeatures(view.features!, facts), []);
+    });
+
+    it('keeps the features in the draft while data is missing and saves them with the story', async () => {
+      let t!: Awaited<ReturnType<typeof setup>>;
+      t = await setup({ run: async () => outcome(story(t, { features: featuresFor(t), test_data: [{ name: 'Visit ID', description: 'A synthetic visit', test_case_ids: ['TC-001'], kind: 'identifier' }] })) });
+      const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+      assert.equal(r.state, 'needs-data');
+      assert.equal(t.service.read(STORY, RUN_A, r.executionId!).features?.length, 1);
+      t.service.supplyData({ storyId: STORY, runId: RUN_A, executionId: r.executionId!, values: [{ name: 'Visit ID', value: 'MRN: SEED-1 Visit ID: 975179093' }] });
+      const file = JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'));
+      assert.equal(file.features[0].file, 'widgets');
+    });
+
+    it('refuses features that omit, repeat or invent an expected-result ID or leave a case out, and saves nothing', async () => {
+      const bad: Array<[string, (f: Array<Record<string, any>>) => void, RegExp]> = [
+        ['an omitted expected result', (f) => { f[0].scenarios[0].then = []; }, /TC-001\.S2 is not covered|no Then step/],
+        ['a repeated expected result', (f) => { f[0].scenarios[0].then.push({ text: 'again', expected_result_ids: ['TC-001.S2'] }); }, /appears 2 times/],
+        ['an invented expected result', (f) => { f[0].scenarios[0].then[0].expected_result_ids.push('TC-001.S9'); }, /TC-001\.S9 is not an expected result/],
+        ['another case\'s expected result', (f) => { f[0].scenarios[0].then[0].expected_result_ids.push('TC-002.S2'); }, /TC-002\.S2 is not an expected result/],
+        ['a missing case', (f) => { f[0].scenarios.pop(); }, /TC-002 is not in any feature/],
+        ['a case in two scenarios', (f) => { f[0].scenarios.push({ ...f[0].scenarios[0] }); }, /TC-001 is in 2 scenarios/],
+      ];
+      for (const [name, change, expected] of bad) {
+        let t!: Awaited<ReturnType<typeof setup>>;
+        t = await setup({ run: async () => outcome(story(t, { features: featuresFor(t, change) })) });
+        const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+        assert.equal(r.status, 'failed', name);
+        assert.equal(r.failure?.kind, 'invalid-features', name);
+        assert.ok(r.issues.some((i) => expected.test(i)), `${name}: ${r.issues.join(' | ')}`);
+        assert.deepEqual(storyDirs(t.dir), [], name);
+        assert.equal(existsSync(t.dir), false, `${name}: nothing is written`);
+      }
+    });
+
+    it('accepts an unresolved case with its reason, and refuses credential-like wording', async () => {
+      let t!: Awaited<ReturnType<typeof setup>>;
+      t = await setup({ run: async () => outcome(story(t, { features: featuresFor(t, (f) => { Object.assign(f[0].scenarios[1], { status: 'unresolved', reason: 'The behaviour is not described in the approved case.', given: [], when: [], then: [] }); }) })) });
+      assert.equal((await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() })).status, 'succeeded');
+      let u!: Awaited<ReturnType<typeof setup>>;
+      u = await setup({ run: async () => outcome(story(u, { features: featuresFor(u, (f) => { f[0].scenarios[0].when = [`signs in with password=${SECRET}`]; }) })) });
+      const r = await u.service.generate({ storyId: STORY, runId: RUN_A, progress: u.progress() });
+      assert.equal(r.failure?.kind, 'invalid-features');
+      assert.ok(!JSON.stringify(r).includes(SECRET), 'the credential is never repeated');
+    });
+
+    it('still saves a story without features, as before, and says so', async () => {
+      let t!: Awaited<ReturnType<typeof setup>>;
+      t = await setup({ run: async () => outcome(story(t)) });
+      const logs: string[] = [];
+      const r = await t.service.generate({ storyId: STORY, runId: RUN_A, progress: { ...t.progress(), log: (m: string) => { logs.push(m); } } });
+      assert.equal(r.status, 'succeeded');
+      assert.deepEqual(Object.keys(JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'))).sort(), FIVE);
+      assert.ok(logs.some((l) => /returned no Gherkin feature files/.test(l)));
+    });
+
+    it('asks the session for features: the schema and the skill carry the rules, and instructions are still required', async () => {
+      let t!: Awaited<ReturnType<typeof setup>>;
+      t = await setup({ run: async () => outcome(story(t)) });
+      await t.service.generate({ storyId: STORY, runId: RUN_A, progress: t.progress() });
+      const req = t.requests[0];
+      assert.match(JSON.stringify(req.jsonSchema), /"features"/);
+      assert.deepEqual((req.jsonSchema as { required: string[] }).required.includes('instructions'), true);
+      assert.match(req.prompt, /`features`: the same approved cases as Gherkin/);
+      assert.match(req.prompt, /Exactly one scenario per approved case/);
+      assert.match(req.prompt, /\.S<step number>/);
+      assert.equal(req.toolProfile, 'none');
+    });
+
+    it('derives expected-result IDs exactly as the plan does', () => {
+      const steps = [{ expectedResult: '' }, { expectedResult: 'a' }, { expectedResult: '  ' }, { expectedResult: 'b' }];
+      const facts = featureCaseFacts([{ localCaseId: 'TC-007', case: { title: 't', steps } }]);
+      assert.deepEqual(facts[0].expectedResultIds, [expectedResultId('TC-007', 2), expectedResultId('TC-007', 4)]);
+    });
   });
 
   it('refuses a story that names a case that is not approved, wrong IDs and gaps in the numbering', async () => {

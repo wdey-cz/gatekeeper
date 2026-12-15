@@ -12,6 +12,11 @@ export interface RunProcessOptions {
   maxStdoutBytes?: number;
   /** Aborting terminates the process tree; the result reports aborted = "cancelled by the user". */
   signal?: AbortSignal;
+  /**
+   * Multi-turn input: when given, `stdin` is written but not closed, and this is called once with a writer. The caller must call `end()` when
+   * it has no more input (the process then finishes); the timeout and the abort signal still end the process.
+   */
+  onStart?: (stdin: { write: (text: string) => void; end: () => void }) => void;
 }
 
 export interface RunProcessResult {
@@ -113,7 +118,10 @@ export function runProcess(options: RunProcessOptions): Promise<RunProcessResult
       if (child.pid === undefined) finish(null, null);
     });
     child.stdin.on('error', () => { /* child exited before reading stdin */ });
-    child.stdin.end(options.stdin);
+    if (options.onStart) {
+      child.stdin.write(options.stdin);
+      options.onStart({ write: (text) => { try { child.stdin.write(text); } catch { /* the child already exited */ } }, end: () => { try { child.stdin.end(); } catch { /* already closed */ } } });
+    } else child.stdin.end(options.stdin);
     child.on('close', (code, signal) => finish(code, signal));
   });
 }

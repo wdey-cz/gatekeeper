@@ -62,6 +62,20 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url:
 }
 
 export const get = <T,>(url: string) => request<T>('GET', url);
+/** A read whose answer is text, not JSON (a rendered Gherkin file). Same headers and same-origin cookie as every other read. */
+export async function getText(url: string): Promise<string> {
+  const headers: Record<string, string> = { Accept: 'text/plain' };
+  if (activeProjectId) headers['x-gatekeeper-project'] = activeProjectId;
+  if (activeAdoProject) headers['x-gatekeeper-ado-project'] = activeAdoProject;
+  const res = await fetch(url, { method: 'GET', headers, credentials: 'same-origin' });
+  const text = await res.text();
+  if (!res.ok) {
+    let d: { error?: string; code?: string } = {};
+    try { d = JSON.parse(text) as typeof d; } catch { d = {}; }
+    throw new ApiError(res.status, d.error ?? `Request failed (${res.status}).`, d.code ?? null);
+  }
+  return text;
+}
 /** A read for one story that is not necessarily the open one: it names that story's project (or none) instead of the open story's. */
 export const getFor = <T,>(url: string, adoProject: string | null) => request<T>('GET', url, undefined, { adoProject });
 export const post = <T,>(url: string, body: unknown = {}) => request<T>('POST', url, body);
@@ -131,6 +145,20 @@ export interface ExecutionRow { executionId: string; createdAt: string | null; e
 // ---------------------------------------------------------------- Execute: Create Execution Story
 export interface ExecutionStoryList { storyId: number; runId: string; approvedCases: number; stories: Array<{ executionId: string; status: 'complete' | 'needs-data' | 'invalid' }> }
 export interface StoryDataItem { name: string; description: string; test_case_ids: string[]; kind: 'identifier' | 'credential'; status: 'supplied' | 'missing' | 'withheld'; value: string | null }
+export interface StoryFeature {
+  file: string; name: string; description: string | null;
+  scenarios: Array<{ case_id: string; title: string; status: 'covered' | 'unresolved'; reason: string | null; then: Array<{ text: string; expected_result_ids: string[] }> }>;
+}
+/** The backend's per-feature test-data mapping (a download). A supplied value is shown only as supplied; this page never displays one. */
+export interface FeatureTestData {
+  feature: { file: string; name: string };
+  scenarios: Array<{ scenario: string; testCaseId: string; adoTestCaseId: number | null; expectedResultIds: string[]; scenarioStatus: 'covered' | 'unresolved'; ready: boolean; unavailable: string[]; data: Array<{ name: string; kind: 'identifier' | 'credential'; status: 'supplied' | 'missing' | 'withheld' }> }>;
+}
+export const featureUrls = (storiesUrl: string, executionId: string, file: string) => ({
+  feature: `${storiesUrl}/${executionId}/features/${file}.feature`,
+  data: `${storiesUrl}/${executionId}/features/test-data/${file}.json`,
+  zip: `${storiesUrl}/${executionId}/features.zip`,
+});
 export interface ExecutionStoryView {
   executionId: string; status: 'complete' | 'needs-data'; createdAt: string | null;
   tokens_used: { input_tokens: number | null; output_tokens: number | null; thinking_tokens: number | null; cache_creation_input_tokens: number | null; cache_read_input_tokens: number | null } | null;
@@ -138,6 +166,8 @@ export interface ExecutionStoryView {
   execution_story: { environment: string; title: string; summary: string; instructions: Array<{ order: number; instruction: string; expected_result: string; test_case_ids: string[]; requirement_ids: string[]; data_refs: string[] }> };
   test_cases_covered: Array<{ test_case_id: string; title: string; requirement_ids: string[]; instruction_orders: number[] }>;
   test_data_required: StoryDataItem[];
+  /** Gherkin features of the story (structure only; the text and the data mapping are rendered by the backend on request). Absent for older stories. */
+  features?: StoryFeature[];
   clarifications?: { context: { items: Array<{ gapId: string }> } | null; status: StoryClarificationStatus };
   /** Whether the project knowledge files are still the ones the story was made with. */
   knowledge?: { stale: boolean; changed: string[]; reason: string | null };
@@ -155,11 +185,15 @@ export interface PlaywrightPlanView {
   /** The backend's confirmation that generation and execution are available. Execute is enabled only from this. */
   executeReady: boolean; executeNote: string | null;
   lastError: { stage: string; message: string; at: string } | null; problems: string[];
+  /** The person's own instructions the current plan was made with, exactly as typed (or null). */
+  instructions: string | null;
+  /** Read back from the saved plan by the backend; absent or null when no plan text is shown. */
+  planCounts?: { cases: number; planned: number; skipped: number } | null;
 }
 export const playwrightPlanUrl = (storiesUrl: string, executionId: string) => `${storiesUrl}/${executionId}/playwright`;
 export const getPlaywrightPlan = (storiesUrl: string, executionId: string) => get<PlaywrightPlanView>(playwrightPlanUrl(storiesUrl, executionId));
 export const savePlaywrightPlanText = (storiesUrl: string, executionId: string, markdown: string, expectedRevision: number) => put<{ revision: number }>(`${playwrightPlanUrl(storiesUrl, executionId)}/plan`, { markdown, expectedRevision });
-export const startPlaywrightPlan = (storiesUrl: string, executionId: string) => post<Job>(`${playwrightPlanUrl(storiesUrl, executionId)}/plan`, {});
+export const startPlaywrightPlan = (storiesUrl: string, executionId: string, instructions = '') => post<Job>(`${playwrightPlanUrl(storiesUrl, executionId)}/plan`, { instructions });
 
 /** Execute (V2): the backend's case outcomes of the stored results and the state of the report. Nothing here is derived in the browser. */
 export interface PlaywrightCaseOutcome { caseId: string; adoTestCaseId: string; title: string; outcome: 'Passed' | 'Failed' | 'Blocked' | 'Not Verified'; reasons: string[]; expectedResults: { passed: number; failed: number; notVerified: number } }

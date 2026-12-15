@@ -19,6 +19,11 @@ const openExecute = async (page: Page) => {
   await expect(page.getByRole('heading', { name: /^Execute/ })).toBeVisible();
 };
 
+const openResults = async (page: Page) => {
+  await page.getByRole('navigation', { name: 'Workflow' }).getByRole('button', { name: 'Results', exact: true }).click();
+  await expect(page.getByTestId('pw-results')).toBeVisible();
+};
+
 const instructions = [
   { order: 1, instruction: 'Open the registry for <Visit ID>', expected_result: 'The registry list is shown', test_case_ids: ['TC-001'], requirement_ids: ['REQ-001'], data_refs: ['Visit ID'] },
   { order: 2, instruction: 'Sort the registry by date', expected_result: 'The rows are in date order', test_case_ids: ['TC-001'], requirement_ids: ['REQ-002'], data_refs: [] },
@@ -39,10 +44,11 @@ test('the initial Execute screen has only the run information, the approved coun
   await signIn(page);
   await openExecute(page);
   const main = page.getByRole('main');
-  await expect(main).toContainText('Story #1001');
+  await expect(main).toContainText('#1001');
   await expect(main).toContainText(RUN_A);
   await expect(main).toContainText('Create execution story of approved test cases');
-  await expect(page.getByTestId('approved-count')).toHaveText('2 approved test cases');
+  await expect(page.getByTestId('approved-count')).toHaveText('2');
+  await expect(main).toContainText('Approved test cases');
   await expect(page.getByRole('button', { name: 'Choose another story' })).toBeVisible();
   await expect(page.getByTestId('create-story')).toHaveText('Create Execution Story');
   await expect(page.getByTestId('create-story')).toBeEnabled();
@@ -108,11 +114,13 @@ test('create shows real progress, then the story with its test case IDs, collect
   await expect(view).toBeVisible();
   await expect(view.getByRole('heading', { name: 'Registry checks' })).toBeVisible();
   await expect(view).toContainText('Not saved yet');
-  await expect(view).toContainText('covers 2 approved test cases');
+  await expect(page.getByTestId('story-tile-cases')).toContainText('2Approved test cases');
   await expect(view).toContainText('created in 1 min 3 s');
   await expect(view).toContainText('input 1,200, output 800');
   // the story is collapsed by default, with a compact summary: derived chapters = runs of consecutive instructions with the same test cases
-  await expect(page.getByTestId('story-summary')).toHaveText('2 approved test cases · 2 chapters · 3 browser instructions');
+  await expect(page.getByTestId('story-tile-chapters')).toContainText('2Chapters');
+  await expect(page.getByTestId('story-tile-instructions')).toContainText('3Browser instructions');
+  await expect(page.getByTestId('story-body').locator('summary').first()).toContainText('2 chapters · 3 browser instructions');
   await expect(page.getByTestId('story-body')).not.toHaveAttribute('open', '');
   await expect(page.getByTestId('story-instruction-1')).toBeHidden();
   // opening the story shows the chapters, still collapsed, each with its title, instruction count and test case count
@@ -182,7 +190,7 @@ test('with no approved case the button is disabled and Review is offered', async
   await page.route(new RegExp(`${BASE}$`), (r) => r.fulfill({ json: { storyId: 1001, runId: RUN_A, approvedCases: 0, stories: [] } }));
   await signIn(page);
   await openExecute(page);
-  await expect(page.getByTestId('approved-count')).toHaveText('0 approved test cases');
+  await expect(page.getByTestId('approved-count')).toHaveText('0');
   await expect(page.getByTestId('create-story')).toBeDisabled();
   await expect(page.getByRole('main')).toContainText('There are no approved test cases in this run');
   await page.getByRole('button', { name: 'Go to Review' }).click();
@@ -195,7 +203,7 @@ const PLAN_TEXT = '# Playwright test plan: story 1001\n\n## Scenario 1: TC-001 C
 const pwView = (over: Record<string, unknown> = {}) => ({
   status: 'story-ready', revision: 0, planSaved: false, planSha256: null, planSavedAt: null, planMarkdown: null, testsGenerated: false, stale: false, busy: null,
   recovery: { state: 'none', reason: null }, canSavePlan: true, planVerified: false, executeReady: false,
-  executeNote: 'Save the plan first.', lastError: null, problems: [], ...over,
+  executeNote: 'Save the plan first.', lastError: null, problems: [], instructions: null, planCounts: null, ...over,
 });
 const planJob = (state: string, messages: string[] = [], error: string | null = null) => ({
   jobId: 'J-plan', kind: 'execution-playwright-plan', storyId: 1001, runId: RUN_A, state, stage: 'Playwright plan 4/6: Exploring the application', createdAt: '2026-12-14T10:00:00.000Z', elapsedMs: 4000, error,
@@ -243,7 +251,7 @@ test('a saved story shows Save Plan and one Execute that the backend keeps disab
   expect(executeCalls, 'the old execute and log routes are never requested').toBe(0);
 });
 
-test('Save Plan sends nothing, shows the real planner console, ends in a saved and verified plan, and Execute stays disabled while the backend says it is not ready', async ({ page }) => {
+test('Save Plan sends only the (empty) instructions, shows the real planner console, ends in a saved and verified plan, and Execute stays disabled while the backend says it is not ready', async ({ page }) => {
   let phase: 'ready' | 'planning' | 'saved' = 'ready';
   let polls = 0;
   const bodies: unknown[] = [];
@@ -268,7 +276,7 @@ test('Save Plan sends nothing, shows the real planner console, ends in a saved a
   await expect(page.getByTestId('playwright-execute')).toBeDisabled();
   await page.getByTestId('plan-view').locator('summary').click();
   await expect(page.getByTestId('plan-view')).toContainText('Expected [TC-001.S2]: The registry list is shown');
-  expect(bodies).toEqual([{}]);
+  expect(bodies).toEqual([{ instructions: '' }]);
 });
 
 test('a failed planning job shows its cause, keeps Execute disabled and lets the person retry', async ({ page }) => {
@@ -318,7 +326,7 @@ test('damaged plan files are reported and Execute stays disabled', async ({ page
 
 // ---------------------------------------------------------------------------------------------------------------- Execute (generate, run, report)
 
-const readyView = () => pwView({ status: 'plan-saved', planSaved: true, planVerified: true, canSavePlan: true, planSha256: 'a'.repeat(64), planMarkdown: PLAN_TEXT, executeReady: true, executeNote: null });
+const readyView = () => pwView({ status: 'plan-saved', planSaved: true, planVerified: true, canSavePlan: true, planSha256: 'a'.repeat(64), planMarkdown: PLAN_TEXT, planCounts: { cases: 2, planned: 1, skipped: 1 }, executeReady: true, executeNote: null });
 
 test('Execute is enabled only when the backend says it is ready, asks for a typed name and sends only that name; the console, case outcomes and report links come from the backend', async ({ page }) => {
   let phase: 'ready' | 'running' | 'done' = 'ready';
@@ -335,6 +343,10 @@ test('Execute is enabled only when the backend says it is ready, asks for a type
   const exec = page.getByTestId('playwright-execute');
   await expect(exec).toBeEnabled();
   await expect(page.getByRole('main').getByRole('button', { name: 'Execute', exact: true })).toHaveCount(1);
+  const counts = page.getByTestId('plan-counts');
+  await expect(counts).toContainText('2Cases in story');
+  await expect(counts).toContainText('1Planned');
+  await expect(counts).toContainText('1Skipped or unresolved');
   await exec.click();
   await expect(page.getByTestId('execute-confirm-box')).toBeVisible();
   await expect(page.getByTestId('execute-confirm')).toBeDisabled();
@@ -346,6 +358,10 @@ test('Execute is enabled only when the backend says it is ready, asks for a type
   await expect(page.getByTestId('execute-status')).toContainText('The execution finished', { timeout: 20000 });
   await expect(page.getByTestId('execute-console')).toContainText('[Execute] Finished');
   await expect(page.getByTestId('execute-console')).toContainText('tool call: browser_snapshot');
+  // the results are not shown on Execute any more: a button leads to the Results tab
+  await expect(page.getByTestId('pw-results')).toHaveCount(0);
+  await page.getByTestId('view-results').click();
+  await expect(page.getByTestId('pw-results')).toBeVisible();
   await expect(page.getByTestId('case-outcome-TC-001')).toContainText('Passed');
   await expect(page.getByTestId('case-outcome-TC-002')).toContainText('Failed');
   await expect(page.getByTestId('case-outcome-TC-002')).toContainText('Expected result TC-002.S1 failed.');
@@ -391,6 +407,8 @@ test('when the report failed the results stay and Generate report makes it again
   });
   await signIn(page);
   await openExecute(page);
+  await expect(page.getByTestId('pw-results')).toHaveCount(0);
+  await openResults(page);
   await expect(page.getByTestId('case-outcome-TC-001')).toContainText('Passed');
   await expect(page.getByTestId('report-note')).toContainText('No report has been generated yet');
   await expect(page.getByTestId('report-html')).toHaveCount(0);
@@ -407,6 +425,7 @@ test('a cancelled execution says the results are partial and still offers the re
   });
   await signIn(page);
   await openExecute(page);
+  await openResults(page);
   await expect(page.getByTestId('results-cancelled')).toContainText('partial');
   await expect(page.getByTestId('report-html')).toBeVisible();
 });
@@ -425,6 +444,7 @@ test('a failed execution shows its cause and keeps the report warning when only 
   await page.getByTestId('execute-confirm').click();
   await expect(page.getByTestId('execute-report-warning')).toContainText('the synthetic renderer failed');
   await expect(page.getByTestId('execute-report-warning')).toContainText('no test is run again');
+  await page.getByTestId('view-results').click();
   await expect(page.getByTestId('generate-report')).toBeVisible();
   await expect(page.getByTestId('case-outcome-TC-002')).toContainText('Failed');
 });
@@ -440,6 +460,7 @@ test('Save Plan stays available for a valid plan, results of an earlier plan off
   await openExecute(page);
   await expect(page.getByTestId('save-plan')).toBeEnabled();
   await expect(page.getByTestId('playwright-execute')).toBeEnabled();
+  await openResults(page);
   await expect(page.getByTestId('results-problem')).toContainText('earlier plan');
   await expect(page.getByTestId('case-outcome-TC-001')).toContainText('Passed');
   await expect(page.getByTestId('report-earlier')).toContainText('earlier plan');
@@ -483,4 +504,186 @@ test('plan.md can be edited: the warning is shown, only the text and the revisio
   await expect(page.getByTestId('plan-editor')).toHaveCount(0);
   await expect(page.getByTestId('plan-view')).toContainText('A note.');
   expect(puts).toEqual([{ markdown: '# Plan\n\nExpected [TC-001.S2]: The registry list is shown\n\nA note.\n', expectedRevision: 4 }, { markdown: '# Plan\n\nExpected [TC-001.S2]: The registry list is shown\n\nA note.\n', expectedRevision: 4 }]);
+});
+
+const FEATURE_TEXT = '@TC-001 @TC-002\nFeature: Registry\n\n  @TC-001\n  Scenario: Open the registry\n    # test case: TC-001; ADO test case ID: 205068\n    Given the registry is available\n    When the user opens the registry\n    # expected-result: TC-001.S2\n    Then the registry list is shown\n';
+const featureStory = () => ({
+  ...story(true),
+  features: [
+    {
+      file: 'registry', name: 'Registry', description: 'Registry checks.',
+      scenarios: [{ case_id: 'TC-001', title: 'Open the registry', status: 'covered', reason: null, given: ['the registry is available'], when: ['the user opens the registry'], then: [{ text: 'the registry list is shown', expected_result_ids: ['TC-001.S2'] }] }],
+    },
+    {
+      file: 'observability', name: 'Observability', description: 'Logging of updates.',
+      scenarios: [{ case_id: 'TC-002', title: 'Log updates', status: 'unresolved', reason: 'The logging tool is not reachable.', given: [], when: [], then: [] }],
+    },
+  ],
+});
+const featureData = (file: string) => (file === 'registry'
+  ? { schemaVersion: 'gatekeeper-feature-test-data/1.0', feature: { file: 'registry.feature', name: 'Registry' },
+    scenarios: [{ scenario: 'Open the registry', testCaseId: 'TC-001', adoTestCaseId: 205068, expectedResultIds: ['TC-001.S2'], scenarioStatus: 'covered', ready: true, unavailable: [], data: [{ name: 'Visit ID', kind: 'identifier', status: 'supplied', value: 'MRN: SEED-1 Visit ID: 975179093' }] }] }
+  : { schemaVersion: 'gatekeeper-feature-test-data/1.0', feature: { file: 'observability.feature', name: 'Observability' },
+    scenarios: [{ scenario: 'Log updates', testCaseId: 'TC-002', adoTestCaseId: null, expectedResultIds: ['TC-002.S1'], scenarioStatus: 'unresolved', ready: false, unavailable: ['Login password'], data: [{ name: 'Login password', kind: 'credential', status: 'withheld', value: null }] }] });
+
+async function mockFeatures(page: Page, requested: string[]) {
+  await mockSavedStory(page, () => pwView(), async (p) => {
+    await p.route(new RegExp(`${BASE}/${ID}$`), (r) => r.fulfill({ json: featureStory() }));
+    await p.route(new RegExp(`${BASE}/${ID}/features/(registry|observability)\\.feature$`), (r) => { requested.push(`${r.request().method()} feature ${/features\/(\w+)\.feature/.exec(r.request().url())![1]}`); return r.fulfill({ contentType: 'text/plain', body: FEATURE_TEXT }); });
+    await p.route(new RegExp(`${BASE}/${ID}/features/test-data/(registry|observability)\\.json$`), (r) => { const file = /test-data\/(\w+)\.json/.exec(r.request().url())![1]; requested.push(`${r.request().method()} data ${file}`); return r.fulfill({ json: featureData(file) }); });
+  });
+}
+
+test('feature files are one compact row each with counts and coverage, collapsed by default, and nothing is fetched until a row is opened', async ({ page }) => {
+  const requested: string[] = [];
+  await mockFeatures(page, requested);
+  await signIn(page);
+  await openExecute(page);
+  const box = page.getByTestId('feature-files');
+  await expect(box).toContainText('Feature files (Gherkin)');
+  await expect(box).toContainText('2 features · 2 scenarios, one per approved test case');
+  await expect(box).toContainText('Read-only');
+  const table = page.getByTestId('feature-table');
+  await expect(table.getByRole('columnheader')).toHaveText(['', 'Feature', 'File', 'Scenarios', 'Test cases', 'Coverage']);
+  const reg = page.getByTestId('feature-row-registry');
+  await expect(reg).toContainText('Registry');
+  await expect(reg).toContainText('registry.feature');
+  await expect(reg.getByRole('cell').nth(3)).toHaveText('1');
+  await expect(reg.getByRole('cell').nth(4)).toHaveText('1');
+  await expect(reg).toContainText('1 covered');
+  await expect(reg).not.toContainText('unresolved');
+  const obs = page.getByTestId('feature-row-observability');
+  await expect(obs).toContainText('1 unresolved');
+  await expect(obs).not.toContainText('covered');
+  // collapsed: no detail, accessible state, nothing fetched
+  await expect(page.getByTestId('feature-toggle-registry')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByTestId('feature-registry')).toHaveCount(0);
+  await expect(page.getByTestId('feature-observability')).toHaveCount(0);
+  expect(requested).toEqual([]);
+  // the ZIP link stays at the top, on the existing route
+  await expect(page.getByTestId('feature-zip')).toHaveAttribute('href', `${BASE}/${ID}/features.zip`);
+});
+
+test('a feature row expands and collapses on its own, shows its scenarios with ADO IDs fetched on expand, the Gherkin and the data mapping, and downloads from the existing routes', async ({ page }) => {
+  const requested: string[] = [];
+  await mockFeatures(page, requested);
+  await signIn(page);
+  await openExecute(page);
+  const toggle = page.getByTestId('feature-toggle-registry');
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const detail = page.getByTestId('feature-registry');
+  await expect(detail).toBeVisible();
+  await expect(detail).toContainText('Registry checks.');
+  // the ADO ID comes from the mapping, fetched once on expand; the other feature is untouched
+  const scenario = detail.getByTestId('feature-scenario-TC-001');
+  await expect(scenario).toContainText('TC-001 · ADO 205068 · Open the registry');
+  await expect(scenario).toContainText('covered');
+  await expect(scenario).toContainText('expected results TC-001.S2');
+  expect(requested).toEqual(['GET data registry']);
+  await expect(page.getByTestId('feature-observability')).toHaveCount(0);
+  await expect(page.getByTestId('feature-toggle-observability')).toHaveAttribute('aria-expanded', 'false');
+  // downloads point at the existing read-only routes
+  await expect(page.getByTestId('feature-download-registry')).toHaveAttribute('href', `${BASE}/${ID}/features/registry.feature`);
+  await expect(page.getByTestId('feature-data-download-registry')).toHaveAttribute('href', `${BASE}/${ID}/features/test-data/registry.json`);
+  // the existing collapsible sections: Gherkin is fetched when opened, the mapping reuses the data already loaded
+  await detail.locator('summary', { hasText: 'Gherkin' }).click();
+  await expect(detail.locator('pre')).toContainText('Feature: Registry');
+  await expect(detail.locator('pre')).toContainText('# expected-result: TC-001.S2');
+  await detail.locator('summary', { hasText: 'Test data mapping' }).click();
+  await expect(detail.locator('table')).toContainText('Visit ID');
+  await expect(detail.locator('table')).toContainText('supplied');
+  expect(requested.sort()).toEqual(['GET data registry', 'GET feature registry']);
+  // collapsing hides it again; reopening does not fetch the mapping a second time
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(detail).toHaveCount(0);
+  await toggle.click();
+  await expect(page.getByTestId('feature-scenario-TC-001')).toContainText('ADO 205068');
+  expect(requested.filter((r) => r === 'GET data registry')).toHaveLength(1);
+});
+
+test('Expand all and Collapse all open and close every feature; an unresolved scenario shows its reason and no ADO ID', async ({ page }) => {
+  const requested: string[] = [];
+  await mockFeatures(page, requested);
+  await signIn(page);
+  await openExecute(page);
+  await page.getByTestId('feature-expand-all').click();
+  for (const file of ['registry', 'observability']) {
+    await expect(page.getByTestId(`feature-toggle-${file}`)).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByTestId(`feature-${file}`)).toBeVisible();
+  }
+  const unresolved = page.getByTestId('feature-scenario-TC-002');
+  await expect(unresolved).toContainText('TC-002 · ADO not published · Log updates');
+  await expect(unresolved).toContainText('unresolved');
+  await expect(unresolved).toContainText('The logging tool is not reachable.');
+  await expect(unresolved).not.toContainText('expected results');
+  expect(requested.sort()).toEqual(['GET data observability', 'GET data registry']);
+  await page.getByTestId('feature-collapse-all').click();
+  for (const file of ['registry', 'observability']) {
+    await expect(page.getByTestId(`feature-toggle-${file}`)).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByTestId(`feature-${file}`)).toHaveCount(0);
+  }
+});
+
+test('the feature section is read-only and never shows a supplied value; a failed mapping fetch is shown on the row', async ({ page }) => {
+  const requested: string[] = [];
+  await mockFeatures(page, requested);
+  await signIn(page);
+  await openExecute(page);
+  await page.getByTestId('feature-expand-all').click();
+  const box = page.getByTestId('feature-files');
+  for (const d of await box.locator('summary', { hasText: 'Test data mapping' }).all()) await d.click();
+  await expect(box).toContainText('Login password (credential)');
+  await expect(box).toContainText('withheld');
+  await expect(box).not.toContainText('975179093');
+  await expect(box).not.toContainText('MRN: SEED-1');
+  await expect(box.locator('textarea, input, [contenteditable]')).toHaveCount(0);
+  await expect(box.getByRole('button', { name: /save|edit|delete/i })).toHaveCount(0);
+});
+
+test('when the mapping cannot be loaded the row says the ADO IDs are not available and keeps working', async ({ page }) => {
+  await mockSavedStory(page, () => pwView(), async (p) => {
+    await p.route(new RegExp(`${BASE}/${ID}$`), (r) => r.fulfill({ json: featureStory() }));
+    await p.route(new RegExp(`${BASE}/${ID}/features/test-data/registry\\.json$`), (r) => r.fulfill({ status: 404, json: { error: 'No such feature test-data file.' } }));
+  });
+  await signIn(page);
+  await openExecute(page);
+  await page.getByTestId('feature-toggle-registry').click();
+  const detail = page.getByTestId('feature-registry');
+  await expect(detail).toContainText('The ADO test case IDs could not be loaded');
+  await expect(detail.getByTestId('feature-scenario-TC-001')).toContainText('ADO not available');
+  await expect(page.getByTestId('feature-download-registry')).toBeVisible();
+});
+
+test('a story without Gherkin features says so and offers no download', async ({ page }) => {
+  await mockSavedStory(page, () => pwView());
+  await signIn(page);
+  await openExecute(page);
+  await expect(page.getByTestId('feature-files-none')).toContainText('no Gherkin feature files');
+  await expect(page.getByTestId('feature-files')).toHaveCount(0);
+  await expect(page.getByTestId('feature-zip')).toHaveCount(0);
+});
+
+test('the section "Tell in your words how to run the test" sends the typed text exactly as written with Save Plan, and shows the plan\'s own text again', async ({ page }) => {
+  const TEXT = 'Go to the queue, search visit ID 975179093, open "Supporting evidence" by double clicking one.\nThen click Adjust highlight and change the highlight.';
+  const bodies: unknown[] = [];
+  let saved = false;
+  await mockSavedStory(page, () => (saved ? pwView({ status: 'plan-saved', instructions: TEXT }) : pwView()), async (p) => {
+    await p.route(new RegExp(`${BASE}/${ID}/playwright/plan$`), (r) => { bodies.push(r.request().postDataJSON()); saved = true; return r.fulfill({ status: 202, json: planJob('completed', ['[Planner] Plan saved successfully']) }); });
+    await p.route('**/api/jobs/J-plan', (r) => r.fulfill({ json: planJob('completed', ['[Planner] Plan saved successfully']) }));
+  });
+  await signIn(page);
+  await openExecute(page);
+  const box = page.getByTestId('explicit-instructions');
+  await expect(page.getByTestId('explicit-instructions-section')).toContainText('Tell in your words how to run the test');
+  await expect(box).toHaveValue('');
+  expect(await box.getAttribute('maxlength'), 'there is no length limit').toBeNull();
+  await box.fill(TEXT);
+  await page.getByTestId('save-plan').click();
+  await expect.poll(() => bodies.length).toBe(1);
+  expect(bodies[0]).toEqual({ instructions: TEXT });
+  await page.reload();
+  await openExecute(page);
+  await expect(page.getByTestId('explicit-instructions')).toHaveValue(TEXT);
 });

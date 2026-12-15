@@ -9,6 +9,10 @@ import { ExecutionStoryService, type ExecutionPlanFile } from '../execute/execut
 import { ExecutionPlaywrightGenerateService, dblclickIssues, matchClose, parsePlanCases, splitArgs, testTitle, validateExecutionGeneration, type ExecutionValidationContext } from '../execute/playwrightGenerate';
 import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
 import { PlaywrightExecutionStore } from '../execute/playwrightExecutionStore';
+import { dataEnvName } from '../execute/generate';
+import { scanSpec } from '../execute/playwrightResults';
+import { FeatureSet, featureCaseFacts, featureFilesBlock, renderFeatureFile } from '../execute/gherkin';
+import { playwrightGeneratePrompt } from '../execute/prompt';
 import { PlaywrightGenerationOutput } from '../execute/schema';
 import { safeMessage, type DiscoveryInput, type PlanProgress } from '../execute/service';
 import { loadRun } from '../publish/runs';
@@ -64,7 +68,7 @@ interface Setup {
   withRun: (run: (r: never) => Promise<never>) => ExecutionPlaywrightGenerateService;
 }
 
-async function setup(o: { skipTc002?: boolean } = {}): Promise<Setup> {
+async function setup(o: { skipTc002?: boolean; features?: FeatureSet } = {}): Promise<Setup> {
   const repo = newRepo();
   const config = { ...repo.config, execution: real.execution };
   const design = validDesign() as Record<string, any>;
@@ -86,7 +90,7 @@ async function setup(o: { skipTc002?: boolean } = {}): Promise<Setup> {
   const dir = path.join(config.artifactRoot, String(STORY), RUN_A, 'execute', EXEC);
   mkdirSync(dir, { recursive: true });
   const setStory = (f: ExecutionPlanFile): void => writeFileSync(path.join(dir, 'execution_plan.json'), `${JSON.stringify(f, null, 2)}\n`);
-  setStory(storyFile());
+  setStory(o.features ? { ...storyFile(), features: o.features } : storyFile());
   const logs: string[] = [];
   const progress = (signal?: AbortSignal): PlanProgress => ({ ...(signal ? { signal } : {}), stage: () => undefined, log: (m) => logs.push(m) });
   const planner = { discover: async (_: DiscoveryInput) => { const p = planOf(['TC-001', 'TC-002']); if (o.skipTc002) (p.cases[1] as { dataNeeds: string[] }).dataNeeds = ['Unavailable thing']; return { ok: true, structured: p } as never; } };
@@ -155,7 +159,13 @@ describe('Generate: the happy path', () => {
     assert.equal(r.status, 'succeeded', JSON.stringify(r));
     assert.equal(sc.requests.length, 1);
     assert.equal(sc.requests[0].toolProfile, 'none');
-    assert.deepEqual(listing(s.dir), ['execution_plan.json', 'plan.md', 'playwright-state.json', 'tests']);
+    assert.deepEqual(listing(s.dir), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json', 'tests']);
+    const debugLog = readFileSync(path.join(s.dir, 'debug', 'generator.log'), 'utf8');
+    for (const line of debugLog.trim().split('\n')) { const e = JSON.parse(line); assert.ok(typeof e.t === 'string' && typeof e.event === 'string'); }
+    for (const m of ["\"event\":\"prompt\"","model-output","Validating the generated tests"]) assert.ok(debugLog.includes(m), `debug log lacks ${m}`);
+    assert.ok(!debugLog.includes(VALUE), 'a supplied value is never written to a debug log');
+    assert.ok(listing(path.join(s.dir, 'debug')).includes('generator.log'));
+
     assert.deepEqual(listing(path.join(s.dir, 'tests')), ['widgets.spec.ts']);
     assert.equal(readFileSync(path.join(s.dir, 'plan.md'), 'utf8'), before);
     const st = s.store.readState(IDS)!;
@@ -170,12 +180,164 @@ describe('Generate: the happy path', () => {
     assert.ok(sc.requests[0].prompt.includes('gatekeeper-gk') && sc.requests[0].prompt.includes('TC-001.S'));
   });
 
+  describe('Gherkin feature files for the generator', () => {
+    const features = FeatureSet.parse([{
+      file: 'widgets', name: 'Widgets', description: null,
+      scenarios: ['TC-001', 'TC-002'].map((id) => ({ case_id: id, title: `Widget case ${id}`, status: 'covered', reason: null, given: ['the widget is available'], when: ['the user opens the widget'], then: [{ text: 'readable text is shown', expected_result_ids: [] }] })),
+    }]);
+
+    it('gives the generator the same rendered feature text as the planner, with the data mapped to environment variables and no value', async () => {
+      const s = await setup({ features });
+      const sc = scripted(reply(s, both(s)));
+      const r = await generate(s, s.withRun(sc.run as never));
+      assert.equal(r.status, 'succeeded', JSON.stringify(r));
+      const prompt = sc.requests[0].prompt;
+      assert.match(prompt, /## Gherkin feature files of the execution story and their test-data mapping[^\n]*WHAT must be tested; the approved plan states HOW/);
+      const block = /<<<SM1_FEATURE_FILES_BEGIN>>>([\s\S]*?)<<<SM1_FEATURE_FILES_END>>>/.exec(prompt);
+      assert.ok(block, 'the FEATURE_FILES block is in the prompt');
+      const files = JSON.parse(block![1]) as Array<{ path: string; kind: string; sha256: string; content: string }>;
+      const facts = featureCaseFacts(new WorkspaceService(s.config).require(STORY, RUN_A).cases.filter((c) => ['TC-001', 'TC-002'].includes(c.localCaseId)));
+      assert.equal(files[0].content, renderFeatureFile(features[0], facts, new Map([['TC-001', 12345]])), 'the ADO IDs are the plan\'s own');
+      const data = JSON.parse(files[1].content);
+      assert.deepEqual(data.scenarios[0].data.map((d: { name: string; value: string | null }) => [d.name, d.value]), [['Existing VCC ID', `process.env.${dataEnvName('Existing VCC ID')}`]]);
+      assert.ok(!prompt.includes(VALUE) && !allText(s).includes(VALUE));
+      assert.ok(s.logs.some((l) => /1 Gherkin feature file\(s\) given to the generator/.test(l)));
+    });
+
+    it('renders byte-identical feature files for the planner and the generator; only the stand-in for a data value differs', () => {
+      const data = storyFile().test_data_required;
+      const ctx = { features, storyId: STORY, runId: RUN_A, executionId: EXEC, cases: featureCaseFacts([{ localCaseId: 'TC-001', case: { title: 't', steps: [{ expectedResult: 'a' }] } }, { localCaseId: 'TC-002', case: { title: 't', steps: [{ expectedResult: 'b' }] } }]), adoIds: new Map([['TC-001', 12345]]), data };
+      const planner = featureFilesBlock(ctx, (d) => `<supplied:${d.name}>`)!;
+      const generator = featureFilesBlock(ctx, (d) => `process.env.${d.name}`)!;
+      assert.deepEqual(planner.filter((f) => f.kind === 'feature'), generator.filter((f) => f.kind === 'feature'));
+      assert.notEqual(planner[1].content, generator[1].content);
+      assert.ok(!planner[1].content.includes(VALUE) && !generator[1].content.includes(VALUE));
+    });
+
+    it('leaves the generator prompt unchanged for a story without features', async () => {
+      const s = await setup();
+      const sc = scripted(reply(s, both(s)));
+      assert.equal((await generate(s, s.withRun(sc.run as never))).status, 'succeeded');
+      assert.ok(!/FEATURE_FILES|Gherkin feature files/.test(sc.requests[0].prompt.replace(/^[\s\S]*?## Context/, '## Context')), 'only the skill text may mention it');
+      assert.ok(!s.logs.some((l) => /Gherkin/.test(l)));
+      const blocks = { context: {}, plan: '', approvedCases: [], testData: [], automationInventory: {}, conventions: {}, project: {} };
+      const skill = path.resolve('.claude/skills/gatekeeper-playwright-generate/SKILL.md');
+      assert.ok(!playwrightGeneratePrompt(skill, STORY, blocks).includes('## Gherkin feature files of the execution story'));
+      assert.match(playwrightGeneratePrompt(skill, STORY, { ...blocks, featureFiles: [] }), /## Gherkin feature files of the execution story/);
+    });
+
+    it('tells the generator, in its skill, what each source is for and to keep the ADO and expected-result traceability', () => {
+      const skill = readFileSync(path.resolve('.claude/skills/gatekeeper-playwright-generate/SKILL.md'), 'utf8');
+      assert.match(skill, /## When `FEATURE_FILES` is present/);
+      assert.match(skill, /\*\*Gherkin says WHAT to test\.\*\*/);
+      assert.match(skill, /\*\*The test-data mapping says WHICH data\.\*\*/);
+      assert.match(skill, /\*\*`APPROVED_PLAN` says HOW\.\*\*/);
+      assert.match(skill, /every one of them still needs its own `gk\.verify` with exactly that ID/);
+      assert.match(skill, /ADO test case ID in every test title/);
+      assert.match(skill, /do not invent a locator/);
+    });
+  });
+
   it('keeps the local case ID and the ADO ID in each test title', async () => {
     const s = await setup();
     await generate(s, s.withRun(scripted(reply(s, both(s))).run as never));
     const text = readFileSync(path.join(s.dir, 'tests', 'widgets.spec.ts'), 'utf8');
     assert.ok(text.includes('TC-001 | ADO 12345 | widget'));
     assert.ok(text.includes('TC-002 | ADO not published | widget'));
+  });
+});
+
+describe('Generate: with the standalone Generator agent', () => {
+  const now = () => new Date('2026-12-13T10:00:00.000Z');
+  const agentResult = (s: Setup, over: Record<string, unknown> = {}) => {
+    const files = both(s);
+    return { ok: true, failure: null, files, tests: files.flatMap((f) => scanSpec(f.content).map((t) => ({ file: f.path, name: t.title, caseIds: [t.caseId], dataNames: [] as string[] }))), omissions: [], agentSha256: 'a'.repeat(64), model: 'sonnet', costUsd: 0.1, turns: 3, durationMs: 1000, toolCalls: 7, guard: { allowed: 7, denied: 1, denials: ['browser_type: typing may not submit'] }, batches: { total: 1, completed: 1, failed: null }, ...over };
+  };
+  const withAgent = (s: Setup, run: (req: any) => Promise<any>) => {
+    const seen: { reqs: any[]; hooks: number[]; claude: number } = { reqs: [], hooks: [], claude: 0 };
+    const signedIn = { withSignedInProfile: async (input: any, use: any) => { input.hooks.step(2); input.hooks.step(3); input.hooks.step(4); return use({ bcfg: { repoRoot: process.cwd() }, startUrl: 'https://devtest.example.com/orion/queue' }); } };
+    const gen = new ExecutionPlaywrightGenerateService(s.config, s.stories, { now, executable: 'unused', run: (async () => { seen.claude++; throw new Error('the tool-less session must not run'); }) as never, generatorAgent: { run: async (req: any) => { seen.reqs.push(req); return run(req); } } as never, signedIn: signedIn as never });
+    return { gen, seen };
+  };
+
+  it('stores the agent\'s files after the same validation, never starts the tool-less session, and gives the agent names and variables only', async () => {
+    const s = await setup();
+    const { gen, seen } = withAgent(s, async (req) => {
+      req.trace?.({ kind: 'tool-call', seq: 1, name: 'mcp__playwright-test__browser_type', input: { text: VALUE }, resultText: `snapshot ${VALUE}`, isError: false });
+      req.trace?.({ kind: 'guard', at: 't', tool: 'mcp__playwright-test__browser_type', decision: 'deny', reason: 'typing may not submit' });
+      return agentResult(s);
+    });
+    const r = await generate(s, gen);
+    assert.equal(r.status, 'succeeded', JSON.stringify(r));
+    assert.equal(seen.claude, 0, 'no fallback to the tool-less session');
+    assert.deepEqual(listing(path.join(s.dir, 'tests')), ['widgets.spec.ts']);
+    assert.deepEqual(s.store.readState(IDS)!.tests!.files[0].caseIds, ['TC-001', 'TC-002']);
+    const req = seen.reqs[0];
+    assert.deepEqual(req.caseIds, ['TC-001', 'TC-002']);
+    assert.ok(String(req.textInputs['plan.md']).includes('## Scenario 1: TC-001'));
+    assert.deepEqual(req.suppliedValues, [VALUE], 'the guard receives the value only to hash it');
+    assert.ok(!JSON.stringify({ ...req, suppliedValues: undefined, trace: undefined }).includes(VALUE), 'no other input carries a value');
+    assert.ok(JSON.stringify(req.inputs['conventions.json']).includes('gatekeeper-gk'));
+    assert.ok(s.logs.some((l) => /Generator agent finished \(1 of 1 batch\(es\); 7 tool call\(s\); guard allowed 7, refused 1\)/.test(l)));
+    // the debug logs: the backend log, and the agent's own trace in one file (tool calls and guard), without the value
+    const mc = readFileSync(path.join(s.dir, 'debug', 'generator_mc_debug.log'), 'utf8');
+    assert.deepEqual(mc.trim().split('\n').map((l) => JSON.parse(l).event), ['tool-call', 'guard']);
+    assert.ok(!mc.includes(VALUE) && !readFileSync(path.join(s.dir, 'debug', 'generator.log'), 'utf8').includes(VALUE) && !allText(s).includes(VALUE));
+  });
+
+  it('gives the agent the person\'s instructions from the plan\'s state exactly as typed, and none when the plan had none', async () => {
+    const TEXT = 'Search visit ID 975179093, open "Supporting evidence" by double clicking one.\n' + 'more words '.repeat(500);
+    const withText = await setup();
+    const file = path.join(withText.dir, 'playwright-state.json');
+    const state = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    writeFileSync(file, JSON.stringify({ ...state, instructions: { text: TEXT, savedAt: '2026-12-13T09:00:00.000Z' } }, null, 2));
+    const a = withAgent(withText, async () => agentResult(withText));
+    assert.equal((await generate(withText, a.gen)).status, 'succeeded');
+    assert.equal(a.seen.reqs[0].inputs['instructions.json'].text, TEXT);
+    assert.ok(a.seen.reqs[0].suppliedValues.includes('975179093') && a.seen.reqs[0].suppliedValues.includes('Supporting evidence'));
+    const without = await setup();
+    const b = withAgent(without, async () => agentResult(without));
+    assert.equal((await generate(without, b.gen)).status, 'succeeded');
+    assert.ok(!('instructions.json' in b.seen.reqs[0].inputs));
+  });
+
+  it('refuses the agent\'s files when validation fails and stores nothing, with no fallback', async () => {
+    const s = await setup();
+    const bad = [{ path: 'widgets.spec.ts', content: spec(s.plan, ['TC-001', 'TC-002']).replace("await page.goto(process.env.GK_URL_ORION ?? '');", "await page.goto('https://example.com/');") }];
+    const { gen, seen } = withAgent(s, async () => agentResult(s, { files: bad, tests: bad.flatMap((f) => scanSpec(f.content).map((t) => ({ file: f.path, name: t.title, caseIds: [t.caseId], dataNames: [] }))) }));
+    const r = await generate(s, gen);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.failure!.kind, 'invalid-output');
+    assert.equal(existsSync(path.join(s.dir, 'tests')), false);
+    assert.equal(seen.claude, 0);
+  });
+
+  it('fails Generate when the agent fails, naming its reason, and never falls back', async () => {
+    const s = await setup();
+    const { gen, seen } = withAgent(s, async () => agentResult(s, { ok: false, failure: { kind: 'batch-failed', message: 'Batch 1 of 1 failed: no test and no omission reason for TC-002' } }));
+    const r = await generate(s, gen);
+    assert.equal(r.status, 'failed');
+    assert.equal(r.failure!.kind, 'agent');
+    assert.match(r.failure!.message, /batch-failed: Batch 1 of 1 failed/);
+    assert.equal(seen.claude, 0);
+    assert.equal(s.store.readState(IDS)!.status, 'generation-failed');
+  });
+
+  it('records the agent\'s omission reasons for cases it wrote no test for', async () => {
+    const s = await setup();
+    const files = [{ path: 'widgets.spec.ts', content: spec(s.plan, ['TC-001']) }];
+    const { gen } = withAgent(s, async () => agentResult(s, { files, tests: files.flatMap((f) => scanSpec(f.content).map((t) => ({ file: f.path, name: t.title, caseIds: [t.caseId], dataNames: [] }))), omissions: [{ caseId: 'TC-002', reason: 'the result control was not observed' }] }));
+    const r = await generate(s, gen);
+    assert.equal(r.status, 'succeeded', JSON.stringify(r));
+    assert.deepEqual(r.unmappedCases.map((c) => [c.localCaseId, c.detail]), [['TC-002', 'the result control was not observed']]);
+  });
+
+  it('uses the tool-less session when no agent is configured (the default is unchanged)', async () => {
+    const s = await setup();
+    const sc = scripted(reply(s, both(s)));
+    const r = await generate(s, s.withRun(sc.run as never));
+    assert.equal(r.status, 'succeeded');
+    assert.equal(sc.requests.length, 1);
   });
 });
 
@@ -282,14 +444,11 @@ describe('Generate: text selection through the gk contract', () => {
     assert.ok(r.value);
   });
 
-  it('refuses every alternative way to select text, with no fallback', async () => {
+  it('refuses the scripting ways to select or change text, with no fallback', async () => {
     const s = await setup();
     const alternatives: Array<[string, string]> = [
-      ['page.mouse', "    await page.mouse.move(1, 2);\n"],
-      ['keyboard', "    await page.keyboard.press('Shift+End');\n"],
       ['evaluate', "    await page.evaluate(() => window.getSelection());\n"],
       ['locator.selectText', "    await page.locator('p').selectText();\n"],
-      ['triple click', "    await page.locator('p').click({ clickCount: 3 });\n"],
       ['dispatchEvent', "    await page.locator('p').dispatchEvent('mouseup');\n"],
       ['setSelectionRange', "    const x = 'setSelectionRange';\n"],
     ];
@@ -331,7 +490,46 @@ describe('Generate: text selection through the gk contract', () => {
       const r = check(s, highlight(s, code));
       assert.equal(r.value, null, code);
     }
-    assert.ok(check(s, highlight(s, "    await page.getByRole('button', { name: 'x' }).click({ clickCount: 2 });\n")).value === null, 'clickCount stays refused');
+  });
+
+  it('allows ordinary keyboard, mouse, form, dialog and tab actions, which are not scripting', async () => {
+    const s = await setup();
+    const ok = [
+      "    await page.getByRole('textbox', { name: 'Search' }).press('Enter');\n",
+      "    await page.keyboard.press('Enter');\n",
+      "    await page.keyboard.type('x');\n",
+      "    await page.mouse.move(10, 20);\n    await page.mouse.down();\n    await page.mouse.move(200, 20);\n    await page.mouse.up();\n",
+      "    await page.getByRole('button', { name: 'x' }).click({ clickCount: 2 });\n",
+      "    page.once('dialog', (dialog) => dialog.accept());\n    await page.getByRole('button', { name: 'Remove' }).click();\n",
+      "    await page.getByRole('combobox', { name: 'Status' }).selectOption('Open');\n",
+      "    await page.getByLabel('Name').fill('x');\n    await page.getByRole('button', { name: 'Save' }).click();\n",
+      "    const [popup] = await Promise.all([page.waitForEvent('popup'), page.getByRole('link', { name: 'Help' }).click()]);\n",
+      "    await page.getByRole('row').first().dragTo(page.getByRole('row').last());\n",
+      "    await page.getByLabel('Attachment').setInputFiles({ name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('synthetic') });\n",
+    ];
+    for (const code of ok) {
+      const r = check(s, highlight(s, code + selectOk));
+      assert.deepEqual(r.issues, [], code);
+      assert.ok(r.value, code);
+    }
+  });
+
+  it('still refuses scripting, other addresses, other environment variables and dynamic loading', async () => {
+    const s = await setup();
+    const bad: Array<[string, string]> = [
+      ['a URL', "    await page.goto('https://example.org/x');\n"],
+      ['evaluate', "    await page.evaluate(() => document.title);\n"],
+      ['an init script', "    await page.addInitScript(() => undefined);\n"],
+      ['process access', "    const e = process.env;\n"],
+      ['an unlisted variable', "    const e = process.env.HOME;\n"],
+      ['dynamic loading', "    const m = require('fs');\n"],
+      ['a fixed wait', "    await page.waitForTimeout(500);\n"],
+      ['a disabled test', "    test.skip(true, 'x');\n"],
+    ];
+    for (const [label, code] of bad) {
+      const r = check(s, highlight(s, code + selectOk));
+      assert.equal(r.value, null, `${label} must stay refused`);
+    }
   });
 
   it('shows a long file name in a refusal, shortened, so the message cleaner does not hide it', async () => {

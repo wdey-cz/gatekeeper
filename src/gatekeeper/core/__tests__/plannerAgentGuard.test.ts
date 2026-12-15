@@ -45,11 +45,13 @@ describe('plannerAgentGuard (subprocess)', () => {
       assert.equal(f.call(`${P}browser_navigate`, { url }).permissionDecision, 'deny', url);
     }
     assert.ok(allow(f.call(`${P}browser_tabs`, { action: 'list' })));
-    assert.equal(f.call(`${P}browser_tabs`, { action: 'new' }).permissionDecision, 'deny');
-    assert.equal(f.call(`${P}browser_tabs`, { action: 'close' }).permissionDecision, 'deny');
+    for (const action of ['new', 'select', 'close']) assert.ok(allow(f.call(`${P}browser_tabs`, { action })), action);
+    assert.equal(f.call(`${P}browser_tabs`, { action: 'something-else' }).permissionDecision, 'deny');
+    // a new tab is still bound to the approved hosts: its address goes through browser_navigate
+    assert.equal(f.call(`${P}browser_navigate`, { url: 'https://evil.example.org/' }).permissionDecision, 'deny');
   });
 
-  it('allows typing only supplied test data, never into a credential field and never with submit', () => {
+  it('allows typing only supplied or approved values, never into a credential field, and submitting is allowed', () => {
     const f = fixture();
     assert.ok(allow(f.call(`${P}browser_type`, { element: 'Search by patient ID', ref: 'e1', text: VALUE })));
     assert.ok(allow(f.call(`${P}browser_type`, { element: 'Search by patient ID', ref: 'e1', text: `  ${VALUE}  ` })), 'surrounding whitespace is ignored');
@@ -57,30 +59,43 @@ describe('plannerAgentGuard (subprocess)', () => {
     assert.equal(f.call(`${P}browser_type`, { element: 'Search', ref: 'e1', text: `${VALUE}x` }).permissionDecision, 'deny');
     assert.equal(f.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: VALUE }).permissionDecision, 'deny');
     assert.equal(f.call(`${P}browser_type`, { element: 'API key', ref: 'e2', text: VALUE }).permissionDecision, 'deny');
-    assert.equal(f.call(`${P}browser_type`, { element: 'Search', ref: 'e1', text: VALUE, submit: true }).permissionDecision, 'deny');
-    assert.equal(f.call(`${P}browser_type`, { element: 'Delete confirmation', ref: 'e1', text: VALUE }).permissionDecision, 'deny');
+    assert.ok(allow(f.call(`${P}browser_type`, { element: 'Search', ref: 'e1', text: VALUE, submit: true })), 'a supplied value may be submitted');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Search', ref: 'e1', text: 'an invented value', submit: true }).permissionDecision, 'deny', 'submitting does not make an unsupplied value allowed');
+    assert.equal(f.call(`${P}browser_type`, { element: 'Password', ref: 'e2', text: VALUE, submit: true }).permissionDecision, 'deny');
   });
 
-  it('refuses controls that look destructive, bulk, configuration or payment related, and allows ordinary ones including Save', () => {
+  it('uses the approved scenario, not the control name, to decide: only controls that remove data need the approved cases to call for them', () => {
     const f = fixture();
-    for (const element of ['Delete record', 'Remove patient', 'Bulk update', 'Archive', 'Settings', 'Administration', 'Pay now', 'Discard changes', 'Edit roles']) {
-      assert.equal(f.call(`${P}browser_click`, { element, ref: 'e1' }).permissionDecision, 'deny', element);
-    }
-    for (const element of ['Patient list tab', 'Save', 'Add annotation', 'Search']) assert.ok(allow(f.call(`${P}browser_click`, { element, ref: 'e1' })), element);
+    for (const element of ['Settings', 'Administration', 'Pay now', 'Bulk update', 'Edit roles', 'Permissions', 'Configure', 'Patient list tab', 'Save', 'Search']) assert.ok(allow(f.call(`${P}browser_click`, { element, ref: 'e1' })), element);
+    for (const element of ['Delete record', 'Remove patient', 'Archive', 'Discard changes']) assert.equal(f.call(`${P}browser_click`, { element, ref: 'e1' }).permissionDecision, 'deny', `${element} without scope`);
+    assert.equal(f.call(`${P}browser_select_option`, { element: 'Delete reason', ref: 'e1', values: ['x'] }).permissionDecision, 'deny');
+    const scoped = fixture({ scopeText: 'tc-009 delete the annotation, then check it is gone' });
+    assert.ok(allow(scoped.call(`${P}browser_click`, { element: 'Delete annotation', ref: 'e1' })), 'the approved case calls for deleting');
+    assert.equal(scoped.call(`${P}browser_click`, { element: 'Archive record', ref: 'e1' }).permissionDecision, 'deny', 'archiving is not what the case calls for');
+    assert.ok(allow(scoped.call(`${P}browser_select_option`, { element: 'Delete reason', ref: 'e1', values: ['x'] })));
+    assert.match(f.call(`${P}browser_click`, { element: 'Delete record', ref: 'e1' }).permissionDecisionReason, /approved cases do not call for it/);
   });
 
-  it('allows only navigation keys and bounded waits', () => {
+  it('allows any key including Enter, unbounded waits, dialogs and form filling with the same typing rules', () => {
     const f = fixture();
-    assert.ok(allow(f.call(`${P}browser_press_key`, { key: 'ArrowDown' })));
-    assert.equal(f.call(`${P}browser_press_key`, { key: 'Enter' }).permissionDecision, 'deny');
-    assert.equal(f.call(`${P}browser_press_key`, { key: 'Control+A' }).permissionDecision, 'deny');
+    for (const key of ['ArrowDown', 'Enter', 'Control+A', 'Escape']) assert.ok(allow(f.call(`${P}browser_press_key`, { key })), key);
+    assert.equal(f.call(`${P}browser_press_key`, {}).permissionDecision, 'deny');
     assert.ok(allow(f.call(`${P}browser_wait_for`, { time: 5 })));
-    assert.equal(f.call(`${P}browser_wait_for`, { time: 300 }).permissionDecision, 'deny');
+    assert.ok(allow(f.call(`${P}browser_wait_for`, { time: 300 })));
+    assert.ok(allow(f.call(`${P}browser_handle_dialog`, { accept: true })));
+    assert.ok(allow(f.call(`${P}browser_handle_dialog`, { accept: true, promptText: VALUE })));
+    assert.equal(f.call(`${P}browser_handle_dialog`, { accept: true, promptText: 'invented' }).permissionDecision, 'deny');
+    const form = (fields: unknown) => f.call(`${P}browser_fill_form`, { fields });
+    assert.ok(allow(form([{ name: 'Patient ID', type: 'textbox', ref: 'e1', value: VALUE }, { name: 'Active', type: 'checkbox', ref: 'e2', value: 'true' }, { name: 'Status', type: 'combobox', ref: 'e3', value: 'Open' }])));
+    assert.equal(form([{ name: 'Patient ID', type: 'textbox', ref: 'e1', value: 'invented' }]).permissionDecision, 'deny');
+    assert.equal(form([{ name: 'Password', type: 'textbox', ref: 'e1', value: VALUE }]).permissionDecision, 'deny');
+    assert.equal(form([]).permissionDecision, 'deny');
+    assert.equal(form('not a list').permissionDecision, 'deny');
   });
 
   it('withholds screenshots, console, network, scripting, uploads and every unknown tool', () => {
     const f = fixture();
-    for (const t of ['browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_evaluate', 'browser_run_code', 'browser_file_upload', 'browser_drag', 'browser_fill_form', 'browser_close']) {
+    for (const t of ['browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_evaluate', 'browser_run_code', 'browser_file_upload', 'browser_drag', 'browser_close', 'browser_resize', 'browser_install']) {
       assert.equal(f.call(`${P}${t}`, {}).permissionDecision, 'deny', t);
     }
     for (const t of ['Bash', 'WebFetch', 'Task', 'mcp__playwright__browser_navigate', 'mcp__claude_ai_Azure_DevOps_Standard__wit_work_item', `${P}something_new`]) assert.equal(f.call(t, {}).permissionDecision, 'deny', t);

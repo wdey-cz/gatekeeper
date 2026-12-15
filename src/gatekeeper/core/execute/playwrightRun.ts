@@ -22,6 +22,7 @@ import { parsePlanCases, type PlanCase } from './playwrightGenerate';
 import { AUTH_UNAVAILABLE_REASON, buildResults, containsValue, readReport, scanSpec, type PlaywrightResults, type ReportTest, type ScannedTest } from './playwrightResults';
 import { expectedResultId, redactValues, type StoryIds } from './playwrightPlan';
 import { scrubber } from './run';
+import { DebugLog } from './debugLog';
 import { configSource } from './shim';
 import { safeMessage, type PlanProgress } from './service';
 import { ExecuteError } from './store';
@@ -184,7 +185,8 @@ export class ExecutionPlaywrightRunService {
     const project = this.config.project;
 
     let secretValues: string[] = [];
-    const say = (m: string, level: 'info' | 'warn' | 'error' = 'info'): void => progress.log(redactValues(`[Executor] ${m}`, secretValues.map((value) => ({ name: 'data', value }))), level);
+    const dbg = new DebugLog(this.store.dir(ids), 'runner', (t) => redactValues(t, secretValues.map((value) => ({ name: 'data', value }))));
+    const say = (m: string, level: 'info' | 'warn' | 'error' = 'info'): void => { dbg.write('log', m, level); progress.log(redactValues(`[Executor] ${m}`, secretValues.map((value) => ({ name: 'data', value }))), level); };
     const startedAt = this.now();
     const began = await this.store.begin(ids, 'run', pre.revision);
     const token = began.token;
@@ -340,11 +342,13 @@ export class ExecutionPlaywrightRunService {
               urls: Object.fromEntries(Object.entries(bcfg.apps).map(([id, a]) => [urlEnvName(id), a.url])),
               control: { GK_PROFILE_DIR: bcfg.profileDir, GK_CDP_ENDPOINT: edgeSession.endpoint, GK_ALLOWED_HOSTS: JSON.stringify([...new Set([...bcfg.appHosts, ...bcfg.identityProviderHosts])]), GK_BLOCKED_TESTS: JSON.stringify([...blocked.keys()]), GK_REPORT_FILE: reportFile },
             });
+            dbg.write('runner-command', { test: t.key, args: ['playwright', 'test', '--config', 'playwright.config.ts', '--output', `out/t${i + 1}`, escapeRe(t.file), '-g', `${escapeRe(t.title)}$`], timeoutMs: (this.deps.testTimeoutMs ?? 120_000) + 90_000 });
             const result = await (this.deps.runner ?? runProcess)({
               command: process.execPath, args: [cli, 'test', '--config', 'playwright.config.ts', '--output', `out/t${i + 1}`, escapeRe(t.file), '-g', `${escapeRe(t.title)}$`], cwd: workspaceDir, env, stdin: '',
               timeoutMs: (this.deps.testTimeoutMs ?? 120_000) + 90_000, maxStdoutBytes: 20 * 1024 * 1024, ...(progress.signal ? { signal: progress.signal } : {}),
             });
             agg.exitCode = agg.exitCode === 0 ? (result.exitCode ?? null) : agg.exitCode; agg.timedOut = agg.timedOut || result.timedOut; agg.durationMs += Math.max(0, Math.round(result.durationMs));
+            dbg.write('runner-result', { test: t.key, exitCode: result.exitCode ?? null, timedOut: result.timedOut, aborted: result.aborted ?? false, spawnError: result.spawnError ?? null, durationMs: Math.round(result.durationMs), stdoutTail: scrub(result.stdout).slice(-20_000), stderrTail: scrub(result.stderr).slice(-8_000) }, result.exitCode === 0 ? 'info' : 'warn');
             for (const line of scrub(`${result.stdout}\n${result.stderr}`).split(/\r?\n/).map((l) => safeMessage(l, 300)).filter(Boolean).slice(-20)) say(`runner: ${line}`);
             if (result.aborted || progress.signal?.aborted) throw new Cancelled();
             if (result.spawnError) { stopped = lastFailure = new Failure('runner', `The Playwright runner could not start: ${safeMessage(result.spawnError, 200)}`); break; }
@@ -385,6 +389,7 @@ export class ExecutionPlaywrightRunService {
     } catch (error) {
       if (error instanceof Cancelled || progress.signal?.aborted) cancelled = true;
       else failure = error instanceof Failure ? error : error instanceof ExecuteError ? new Failure(error.code, error.message) : new Failure('internal', safeMessage(error instanceof Error ? error.message : String(error), 300));
+      dbg.write('failure', cancelled ? { cancelled: true } : { kind: failure?.kind ?? null, message: failure?.message ?? null }, cancelled ? 'warn' : 'error');
       const scrub = scrubber(secretValues);
       if (cancelled) {
         // Cancellation stores what exists: whatever the runner reported is kept, everything else is not verified.

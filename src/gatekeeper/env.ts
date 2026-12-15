@@ -97,6 +97,8 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_UI_PORT', 'SM1_UI_PORT', 'workspace', ['workspace'], '5174', 'Local Workspace port (next ports tried when busy)'),
   a('GATEKEEPER_UI', 'SM1_UI', 'workspace', ['workspace'], 'v1', 'Workspace frontend served by the same server: v1 (default) or v2 (resource management)'),
   a('GATEKEEPER_PLANNER_AGENT', 'SM1_PLANNER_AGENT', 'workspace', ['workspace'], 'off', 'Playwright workflow Save Plan: on launches the standalone Planner agent (Playwright Test MCP, guarded by hooks, outside the ExecutionGateway); off (default) uses the gateway-fronted planner', { security: true }),
+  a('GATEKEEPER_GENERATOR_AGENT', 'SM1_GENERATOR_AGENT', 'workspace', ['workspace'], 'off', 'Playwright workflow Generate: on launches the standalone Generator agent (Playwright Test MCP, guarded by hooks, outside the ExecutionGateway; it writes the tests, it does not run them); off (default) uses the tool-less generator session', { security: true }),
+  a('GATEKEEPER_PLAYWRIGHT_VISION', 'SM1_PLAYWRIGHT_VISION', 'workspace', ['workspace'], 'off', 'Planner and Generator agents: on allows the bounded coordinate (vision) tools of Playwright Test MCP (mouse move, a short same-line drag, wheel; never click, down or up) and requires the repository patch; off (default) withholds them', { security: true }),
 ]);
 
 /**

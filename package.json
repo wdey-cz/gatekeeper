@@ -7,6 +7,7 @@
     "gatekeeper": "bin/gatekeeper.cjs"
   },
   "scripts": {
+    "postinstall": "patch-package",
     "test": "node src/utils/run-tests-and-report.js",
     "test:tags": "node src/utils/run-tests-and-report.js --tags",
     "test:headed": "cross-env HEADLESS=false node src/utils/run-tests-and-report.js",
@@ -52,7 +53,7 @@
   "devDependencies": {
     "@cucumber/cucumber": "^13.2.1",
     "@cucumber/pretty-formatter": "^4.0.1",
-    "@playwright/test": "^1.62.1",
+    "@playwright/test": "1.62.1",
     "@types/express": "^5.0.6",
     "@types/node": "^26.2.0",
     "@types/react": "^19.3.3",
@@ -60,6 +61,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "cross-env": "^10.1.0",
     "multiple-cucumber-html-reporter": "^3.10.0",
+    "patch-package": "8.0.1",
     "ts-node": "^10.9.2",
     "tsx": "^4.23.12",
     "typescript": "^7.0.2",

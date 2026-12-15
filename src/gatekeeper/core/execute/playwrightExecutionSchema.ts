@@ -88,6 +88,12 @@ export const PlaywrightState = z.object({
   /** The last run's results: the SHA-256 of playwright-results.json and when the run ended. Everything else is in that file. */
   results: z.object({ sha256: SHA, endedAt: ISO }).strict().nullable().default(null),
   busy: Busy.nullable(),
+  /**
+   * The person's own words on how to run the test ("Explicit instructions"), exactly as typed, with no length limit and no content check (owner
+   * decision). Saved with the plan request and handed to the Planner and Generator agents as untrusted guidance: it cannot widen a guard, a host,
+   * a tool or a scope. Absent in earlier states.
+   */
+  instructions: z.object({ text: z.string().min(1), savedAt: ISO }).strict().nullable().default(null),
   lastError: z.object({ stage: z.string().min(1).max(60), message: z.string().max(300), at: ISO }).strict().nullable(),
 }).strict();
 export type PlaywrightState = z.infer<typeof PlaywrightState>;

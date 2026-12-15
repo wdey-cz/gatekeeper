@@ -9,6 +9,9 @@ import { planClarifications, planKnowledge } from '../execute/service';
 import type { PlaywrightGenerateService } from '../execute/generate';
 import type { PlaywrightRunService } from '../execute/run';
 import { EXECUTION_ID, type ExecutionStoryService } from '../execute/executionStory';
+import { buildFeatureFiles, FEATURE_FILE, packageFeatureFiles, verifiedAdoIds, type FeatureCaseFacts } from '../execute/gherkin';
+import { expectedResultId } from '../execute/playwrightPlan';
+import { RegistryStore } from '../publish/registry';
 import type { ExecutionStoryRunService } from '../execute/executionStoryRun';
 import type { ExecutionPlaywrightExecuteService } from '../execute/playwrightExecute';
 import type { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
@@ -46,7 +49,7 @@ export interface ExecuteRouteDeps {
   startStoryRun: (input: { storyId: number; runId: string; executionId: string }) => unknown;
   /** V2 Save Plan: the Playwright planner for one saved execution story (plan.md and playwright-state.json beside its execution_plan.json). */
   execPlan: ExecutionPlaywrightPlanService;
-  startExecPlan: (input: { storyId: number; runId: string; executionId: string }) => unknown;
+  startExecPlan: (input: { storyId: number; runId: string; executionId: string; instructions?: string }) => unknown;
   /** V2 Execute: generate (reusing valid tests), run and report as one job; the report and the outcomes are read here. */
   execute: ExecutionPlaywrightExecuteService;
   startExecute: (input: { storyId: number; runId: string; executionId: string; typedName: string }) => unknown;
@@ -61,6 +64,8 @@ export interface ExecuteRouteDeps {
 const RunBody = z.object({ generationId: z.string().regex(/^G\d{3}$/), typedName: z.string().max(200), acknowledgeWrites: z.literal(true) }).strict();
 const GenerateBody = z.object({}).strict();
 const StoryBody = z.object({}).strict();
+// Save Plan: the only field is the person's own explicit instructions, kept exactly as typed (no length limit and no content check by owner decision).
+const SavePlanBody = z.object({ instructions: z.string().optional() }).strict();
 const EditedPlanBody = z.object({ markdown: z.string().min(1).max(400_000), expectedRevision: z.number().int().min(0) }).strict();
 const ExecuteBody = z.object({ typedName: z.string().max(200) }).strict();
 const StoryDataBody = z.object({ values: z.array(z.object({ name: z.string().min(1).max(80), value: z.string().max(600) }).strict()).min(1).max(60) }).strict();
@@ -94,6 +99,44 @@ export function registerExecuteRoutes(d: ExecuteRouteDeps): void {
   d.api.get(`${base}/execution-stories/:executionId`, (req, res) => {
     const t = target(req);
     res.json(d.stories.read(t.storyId, t.runId, storyId(req)));
+  });
+  // Gherkin feature files of a saved story: rendered from execution_plan.json on every request (nothing is stored, nothing is written), so a
+  // downloaded copy can never change the story. Read-only; no route accepts a path, a name that is not a known feature, or any content.
+  const featurePackage = (req: { params: Record<string, unknown> }) => {
+    const t = target(req);
+    const executionId = storyId(req);
+    const view = d.stories.read(t.storyId, t.runId, executionId);
+    if (!view.features || view.features.length === 0) throw new ExecuteError('not-found', 'This execution story has no feature files.');
+    const approved = d.stories.approvedCases(t.storyId, t.runId);
+    const cases: FeatureCaseFacts[] = approved.map((c) => ({
+      localCaseId: c.localCaseId, title: c.case.title,
+      expectedResultIds: c.case.steps.flatMap((st, i) => (st.expectedResult.trim() ? [expectedResultId(c.localCaseId, i + 1)] : [])),
+    }));
+    let adoIds = new Map<string, number>();
+    try { adoIds = verifiedAdoIds(new RegistryStore(d.config.artifactRoot, undefined, d.config.project).read(t.storyId).entries, t.runId, cases.map((c) => c.localCaseId)); } catch { /* shown as not published */ }
+    const files = buildFeatureFiles(view.features, { storyId: t.storyId, runId: t.runId, executionId, cases, adoIds, data: view.test_data_required });
+    return { t, executionId, files };
+  };
+  const sendFile = (res: import('express').Response, type: string, name: string, body: string | Buffer): void => {
+    res.set({ 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Content-Disposition': `attachment; filename="${name}"` }).send(body);
+  };
+  d.api.get(`${base}/execution-stories/:executionId/features.zip`, (req, res) => {
+    const p = featurePackage(req);
+    sendFile(res, 'application/zip', `gatekeeper-${p.t.storyId}-${p.executionId}-features.zip`, packageFeatureFiles(p.files));
+  });
+  d.api.get(`${base}/execution-stories/:executionId/features/test-data/:file`, (req, res) => {
+    const name = /^(.+)\.json$/.exec(String(req.params.file))?.[1] ?? '';
+    if (!FEATURE_FILE.safeParse(name).success) throw new ExecuteError('invalid-input', 'Invalid feature test-data file name.');
+    const f = featurePackage(req).files.find((x) => x.path === `features/test-data/${name}.json`);
+    if (!f) throw new ExecuteError('not-found', 'No such feature test-data file.');
+    sendFile(res, 'application/json; charset=utf-8', `${name}.json`, f.content);
+  });
+  d.api.get(`${base}/execution-stories/:executionId/features/:file`, (req, res) => {
+    const name = /^(.+)\.feature$/.exec(String(req.params.file))?.[1] ?? '';
+    if (!FEATURE_FILE.safeParse(name).success) throw new ExecuteError('invalid-input', 'Invalid feature file name.');
+    const f = featurePackage(req).files.find((x) => x.path === `features/${name}.feature`);
+    if (!f) throw new ExecuteError('not-found', 'No such feature file.');
+    sendFile(res, 'text/plain; charset=utf-8', `${name}.feature`, f.content);
   });
   d.api.post(`${base}/execution-stories/:executionId/execute`, (req, res) => {
     const t = target(req);
@@ -132,10 +175,10 @@ export function registerExecuteRoutes(d: ExecuteRouteDeps): void {
   // recovered first; a running one is never touched. There is no second confirmation here: the one typed name belongs to Execute.
   d.api.post(`${base}/execution-stories/:executionId/playwright/plan`, async (req, res) => {
     const t = target(req);
-    StoryBody.parse(req.body ?? {});
+    const body = SavePlanBody.parse(req.body ?? {});
     const ids = { ...t, executionId: storyId(req) };
     await d.execPlan.prepare(ids);
-    res.status(202).json(d.startExecPlan(ids));
+    res.status(202).json(d.startExecPlan({ ...ids, ...(body.instructions !== undefined ? { instructions: body.instructions } : {}) }));
   });
   // Saves a plan.md that a person edited (plan.md is the authority). Validated against the approved cases and written through the store; it starts
   // no job. Refused while a Save Plan or Execute job runs. The generated tests of the earlier text are cleared and made again by the next Execute.

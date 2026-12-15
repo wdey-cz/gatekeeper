@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { get, runUrl, type Attempt, type CaseOutcome, type ExecEvidence, type ExecList, type ExecResults } from '../api';
+import { generatePlaywrightReport, get, getPlaywrightResults, runUrl, type Attempt, type CaseOutcome, type ExecEvidence, type ExecList, type ExecResults, type ExecutionStoryList, type PlaywrightResultsView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
+import { PlaywrightResultsCard } from './PlaywrightResults';
 
 /**
- * Failures (GateKeeper V2): a read-only view of the Failed and Blocked cases of one execution attempt, built only from the
+ * Results (GateKeeper V2): a read-only view of the Failed and Blocked cases of one execution attempt, built only from the
  * stored execution results through the existing results and evidence routes. It analyses nothing, creates no defect,
  * starts no session and writes nothing.
  */
@@ -46,7 +47,7 @@ function CaseFailure({ c, evidence, evidenceUrl }: { c: CaseOutcome; evidence: E
   );
 }
 
-export function Failures() {
+export function Results() {
   const a = useApp();
   const { resolved, runId } = a;
   const [list, setList] = useState<ExecList | null>(null);
@@ -55,6 +56,25 @@ export function Failures() {
   const [attemptId, setAttemptId] = useState('');
   const [err, setErr] = useState<string | null>(null);
   const base = resolved && runId ? `${runUrl(resolved.storyId, runId)}/executions` : null;
+  // The Playwright execution of the saved execution story: its stored results and report (read only; Generate report only makes the report again).
+  const storiesBase = resolved && runId ? `${runUrl(resolved.storyId, runId)}/execute/execution-stories` : null;
+  const [pwList, setPwList] = useState<ExecutionStoryList | null>(null);
+  const [pwId, setPwId] = useState('');
+  const [pwRes, setPwRes] = useState<PlaywrightResultsView | null>(null);
+  const [reporting, setReporting] = useState(false);
+  const [reportErr, setReportErr] = useState<string | null>(null);
+  useEffect(() => {
+    setPwList(null); setPwId('');
+    if (storiesBase) get<ExecutionStoryList>(storiesBase).then((l) => { setPwList(l); const ok = l.stories.filter((x) => x.status === 'complete'); setPwId(ok.at(-1)?.executionId ?? ''); }).catch(() => setPwList(null));
+  }, [storiesBase, a.tick]);
+  const loadPw = async () => { if (storiesBase && pwId) { try { setPwRes(await getPlaywrightResults(storiesBase, pwId)); } catch (e) { setErr(errorText(e)); } } };
+  useEffect(() => { setPwRes(null); setReportErr(null); void loadPw(); }, [storiesBase, pwId, a.tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  const generateReport = async () => {
+    if (!storiesBase || !pwId) return;
+    setReporting(true); setReportErr(null);
+    try { await generatePlaywrightReport(storiesBase, pwId); } catch (e) { setReportErr(errorText(e)); } finally { setReporting(false); void loadPw(); }
+  };
+  const showPw = !!pwRes && (pwRes.available || !!pwRes.problem);
 
   useEffect(() => {
     setList(null); setErr(null);
@@ -65,7 +85,7 @@ export function Failures() {
     if (base && execId) get<ExecResults>(`${base}/${execId}/results`).then((r) => { setRes(r); setAttemptId((cur) => (cur && r.results.attempts.some((x) => x.attemptId === cur) ? cur : r.results.attempts.at(-1)?.attemptId ?? '')); }).catch((e) => setErr(errorText(e)));
   }, [base, execId, a.tick]);
 
-  const head = <div className="page-head"><h1>Failures</h1><p className="lede">Failed and blocked test cases of an execution, with the recorded errors and evidence. Read only: nothing is analysed or created here.</p></div>;
+  const head = <div className="page-head"><h1>Results</h1><p className="lede">Failed and blocked test cases of an execution, with the recorded errors and evidence. Read only: nothing is analysed or created here.</p></div>;
   const attempts = res?.results.attempts ?? [];
   const attempt: Attempt | null = attempts.find((x) => x.attemptId === attemptId) ?? null;
   const failing = attempt ? attempt.cases.filter((c) => FAILING.has(c.outcome)) : [];
@@ -74,8 +94,12 @@ export function Failures() {
     <div className="page">
       {head}
       {err && <Notice kind="bad">{err}</Notice>}
-      {(!resolved || !runId) && <div className="card empty" data-testid="failures-empty"><p>No execution results available yet.</p><p className="muted small">Results of an execution appear here once one has been recorded for the selected run.</p></div>}
-      {base && list && (list.executions.length === 0 || (res && attempts.length === 0)) && <div className="card empty" data-testid="failures-empty"><p>No execution results available yet.</p></div>}
+      {pwList && pwList.stories.filter((x) => x.status === 'complete').length > 1 && (
+        <div className="card toolbar"><label className="inline">Execution story<select aria-label="Execution story" value={pwId} onChange={(e) => setPwId(e.target.value)}>{pwList.stories.filter((x) => x.status === 'complete').map((x) => <option key={x.executionId} value={x.executionId}>{x.executionId}</option>)}</select></label></div>
+      )}
+      {showPw && resolved && storiesBase && <PlaywrightResultsCard storyId={resolved.storyId} base={storiesBase} executionId={pwId} res={pwRes!} generating={reporting} onGenerate={() => void generateReport()} reportErr={reportErr} />}
+      {!showPw && (!resolved || !runId) && <div className="card empty" data-testid="results-empty"><p>No execution results available yet.</p><p className="muted small">Results of an execution appear here once one has been recorded for the selected run.</p></div>}
+      {!showPw && base && list && (list.executions.length === 0 || (res && attempts.length === 0)) && <div className="card empty" data-testid="results-empty"><p>No execution results available yet.</p></div>}
       {base && list && list.executions.length > 0 && attempts.length > 0 && (
         <>
           <div className="card toolbar">
@@ -83,7 +107,7 @@ export function Failures() {
             <label className="inline">Attempt<select aria-label="Attempt" value={attemptId} onChange={(e) => setAttemptId(e.target.value)}>{attempts.map((t) => <option key={t.attemptId} value={t.attemptId}>{t.attemptId} · {t.status}</option>)}</select></label>
             {attempt && <span className="muted small">{Object.entries(attempt.counts).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}`).join(', ')}</span>}
           </div>
-          {attempt && failing.length === 0 && <div className="card empty" data-testid="failures-none"><p>No failures in this execution.</p></div>}
+          {attempt && failing.length === 0 && <div className="card empty" data-testid="results-none"><p>No failures in this execution.</p></div>}
           {failing.map((c) => <CaseFailure key={c.localCaseId} c={c} evidence={(res?.evidence ?? []).filter((e) => e.attemptId === attempt!.attemptId)} evidenceUrl={(id) => `${base}/${execId}/evidence/${encodeURIComponent(id)}`} />)}
         </>
       )}

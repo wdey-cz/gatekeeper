@@ -55,11 +55,27 @@ export interface ClaudeRunRequest {
    * for progress reporting only; it never changes tools, permissions, guards or the environment.
    */
   session?: SessionDescriptor;
+  /**
+   * Multi-turn session (planner agent batches): one process, several user turns. `prompt` is the first turn; after each turn's result event
+   * `next` decides the following one. Input is `--input-format stream-json`, there is no `--json-schema` (so no structured output is required),
+   * and every turn's result must be a success. One session, one process, one MCP server and browser across all turns.
+   */
+  conversation?: ClaudeConversation;
   /** Cancels the session (process tree terminated; failure kind "cancelled"). */
   signal?: AbortSignal;
   /** Progress for local UIs: session start, each tool call name, and the result. Never includes tool content. */
   onProgress?: (event: ClaudeProgress) => void;
 }
+
+/** What to do after a turn finished: send the next user message, end the session, or abort it with a reason (a failed turn). */
+export type ConversationStep = { message: string } | { done: true } | { abort: string };
+export interface ClaudeConversation {
+  /** Called after each turn's result event with that result and the 0-based turn index. Must be synchronous and must not throw. */
+  next: (result: ResultInfo, turn: number) => ConversationStep;
+}
+
+/** One stream-json input line (a user turn), newline terminated. */
+export const userTurn = (text: string): string => `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })}\n`;
 
 export interface ClaudeProgress {
   kind: 'started' | 'init' | 'tool' | 'finished';
@@ -187,6 +203,7 @@ export function buildClaudeArgs(request: ClaudeRunRequest): string[] {
   }
   return [
     '-p',
+    ...(request.conversation ? ['--input-format', 'stream-json'] : []),
     '--output-format', 'stream-json',
     '--verbose',
     '--setting-sources', 'project',
@@ -196,7 +213,7 @@ export function buildClaudeArgs(request: ClaudeRunRequest): string[] {
     '--permission-prompts', 'none',
     '--no-session-persistence',
     '--max-budget-usd', String(request.maxBudgetUsd),
-    '--json-schema', JSON.stringify(request.jsonSchema),
+    ...(request.conversation ? [] : ['--json-schema', JSON.stringify(request.jsonSchema)]),
     '--append-system-prompt', request.appendSystemPrompt,
   ];
 }
@@ -222,7 +239,7 @@ export function buildClaudeEnv(request: Pick<ClaudeRunRequest, 'baseEnv' | 'maxM
   return buildChildEnv(profile, request.baseEnv ?? process.env, set, handoff ?? {});
 }
 
-function classify(proc: RunProcessResult, collector: StreamCollector): RuntimeFailure | null {
+function classify(proc: RunProcessResult, collector: StreamCollector, requireStructured = true): RuntimeFailure | null {
   if (proc.spawnError) return { kind: 'spawn-error', message: proc.spawnError };
   if (proc.timedOut) return { kind: 'timeout', message: `Claude CLI did not finish within the time limit (${proc.durationMs} ms); process tree terminated.` };
   if (proc.aborted === CANCELLED) return { kind: 'cancelled', message: 'The Claude session was cancelled by the user; the process tree was terminated.' };
@@ -250,7 +267,7 @@ function classify(proc: RunProcessResult, collector: StreamCollector): RuntimeFa
     return { kind: 'agent-error', message: `Agent run failed: ${result.subtype ?? 'unknown'}${status}. ${result.resultText ?? ''}`.trim() };
   }
   if (proc.exitCode !== 0) return { kind: 'cli-exit', message: `Claude CLI exited with code ${proc.exitCode}.` };
-  if (result.structuredOutput === null || result.structuredOutput === undefined) {
+  if (requireStructured && (result.structuredOutput === null || result.structuredOutput === undefined)) {
     return { kind: 'missing-structured-output', message: 'The agent finished without structured output.' };
   }
   return null;
@@ -267,20 +284,26 @@ export async function runClaude(request: ClaudeRunRequest): Promise<ClaudeRunOut
     requireAdoConnector: profile === 'ado-read' || profile === 'ado-publish',
     requireServer: profile === 'browser' ? BROWSER_SERVER_NAME : profile === 'planner-agent' ? PLANNER_SERVER_NAME : undefined,
     forbidToolPrefixes: profile === 'browser' || profile === 'planner-agent' ? ['mcp__claude_ai_'] : undefined,
+    ...(profile === 'planner-agent' && request.plannerAgent ? { withheldTools: request.plannerAgent.disallowedTools } : {}),
     forbidAnyTools: profile === 'none',
     permittedWriteTools: publishTools,
     claudeConfigDir: request.claudeConfigDir,
   });
   const args = buildClaudeArgs(request);
   request.onProgress?.({ kind: 'started', detail: `Claude session (${profile}, model ${request.model})` });
+  const conversation = request.conversation;
+  let turnInput: { write: (text: string) => void; end: () => void } | null = null;
+  let seenResult = collector.result;
+  let turn = 0;
   const proc = await runProcess({
     command: request.executable,
     args: [...(request.executablePrefixArgs ?? []), ...args],
     cwd: request.cwd,
     env: buildClaudeEnv(request),
-    stdin: request.prompt,
+    stdin: conversation ? userTurn(request.prompt) : request.prompt,
     timeoutMs: request.timeoutMs,
     signal: request.signal,
+    ...(conversation ? { onStart: (io: { write: (text: string) => void; end: () => void }) => { turnInput = io; } } : {}),
     onStdoutLine: (line) => {
       const calls = collector.toolCalls.length;
       const hadInit = collector.init !== null;
@@ -289,11 +312,19 @@ export async function runClaude(request: ClaudeRunRequest): Promise<ClaudeRunOut
         if (!hadInit && collector.init) request.onProgress({ kind: 'init', detail: `model ${collector.init.model ?? 'unknown'}` });
         for (const c of collector.toolCalls.slice(calls)) request.onProgress({ kind: 'tool', detail: c.name });
       }
-      return reason;
+      if (reason) return reason;
+      if (conversation && turnInput && collector.result !== seenResult && collector.result) {
+        // A turn finished: the caller decides the next one. A turn that is not a success ends the whole session.
+        seenResult = collector.result;
+        const step = conversation.next(collector.result, turn++);
+        if ('abort' in step) return step.abort;
+        if ('done' in step) turnInput.end(); else turnInput.write(userTurn(step.message));
+      }
+      return undefined;
     },
   });
   request.onProgress?.({ kind: 'finished', detail: `exit ${proc.exitCode ?? 'none'} after ${Math.round(proc.durationMs / 1000)} s` });
-  const failure = classify(proc, collector);
+  const failure = classify(proc, collector, !conversation);
   return {
     ok: failure === null,
     failure,

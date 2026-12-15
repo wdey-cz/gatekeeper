@@ -7,14 +7,15 @@ import { suppliedToken } from '../execution/supplied';
 import { RegistryStore } from '../publish/registry';
 import type { WorkingCase } from '../publish/workspace';
 import { applicationKnowledge, promptProjectContext } from '../../projects/context';
-import { storyStaleReason, type DataRequired, type ExecutionStoryService, type StoryView } from './executionStory';
-import { executionKnowledge } from './projectKnowledge';
+import type { DataRequired, ExecutionStoryService, StoryView } from './executionStory';
+import { featureCaseFacts, featureFilesBlock } from './gherkin';
 import { plainIdName, plainIdentifier, sharedValueGroups } from './executionStoryRun';
-import type { PlannerAgentRunner } from './plannerAgent';
+import { instructionValues, type PlannerAgentRunner } from './plannerAgent';
 import { PlaywrightExecutionStore, processAlive } from './playwrightExecutionStore';
 import { PlaywrightPlanOutput } from './schema';
 import { Cancelled, PLAN_STEPS, StepFailure, safeMessage, stepStage, validateOutput, type PlanProgress, type PlaywrightPlanService } from './service';
 import { ExecuteError } from './store';
+import { DebugLog } from './debugLog';
 import { parsePlanCases } from './playwrightGenerate';
 
 /**
@@ -77,6 +78,10 @@ export interface ExecutionPlanView {
   executeNote: string | null;
   lastError: { stage: string; message: string; at: string } | null;
   problems: string[];
+  /** The explicit instructions the current plan was made with (the person's own words), or null. */
+  instructions: string | null;
+  /** Cases in the saved plan and how many it plans or skips (read back from plan.md by the plan parser), or null when no plan text is shown. */
+  planCounts: { cases: number; planned: number; skipped: number } | null;
 }
 
 export interface SavePlanResult {
@@ -212,6 +217,19 @@ export function renderExecutionPlan(o: PlaywrightPlanOutput, c: RenderContext): 
     });
     L.push('', '### Test data (names only)', ''); if (pc.dataNeeds.length) list(pc.dataNeeds); else L.push('- None.'); L.push('');
     L.push('### Observed in the application (planner)', ''); if (pc.observations.length) list(pc.observations); else L.push('- Nothing specific recorded.'); L.push('');
+    L.push('### DOM Observations', '');
+    if (pc.domObservations.length === 0) L.push('- None recorded. Not enough DOM information was observed for this scenario; locators must not be inferred from this plan.');
+    for (const d of pc.domObservations) {
+      const attrs = d.attributes.map((a) => `${oneLine(a.name)}="${oneLine(a.value)}"`).join(', ');
+      L.push(`- [${wc.localCaseId} | ADO ${ado === undefined ? 'not published' : ado} | ${d.step === null ? 'start' : `step ${d.step}`} | state: ${oneLine(d.uiState)}] ${d.kind === 'observed' ? 'Observed' : 'Assumption (not observed)'}: ${oneLine(d.role)}${d.name ? ` "${oneLine(d.name)}"` : ''}`);
+      if (d.text) L.push(`  - Text: ${oneLine(d.text)}`);
+      if (d.parent) L.push(`  - Parent: ${oneLine(d.parent)}`);
+      if (d.children.length) L.push(`  - Children: ${d.children.map(oneLine).join('; ')}`);
+      if (d.relationship) L.push(`  - Relationship: ${oneLine(d.relationship)}`);
+      L.push(`  - Attributes: ${attrs || 'none visible in the snapshot'}`);
+      if (d.locatorHint) L.push(`  - Locator hint: ${oneLine(d.locatorHint)}`);
+    }
+    L.push('');
     if (pc.risks.length) { L.push('### Risks (planner)', ''); list(pc.risks); L.push(''); }
     if (pc.limitations.length) { L.push('### Limitations (planner)', ''); list(pc.limitations); L.push(''); }
   });
@@ -231,17 +249,21 @@ export interface AgentOutcome { outcome: AgentOutcomeName; reason: string }
  * and the original sections printed verbatim (the same text and expected-result IDs the generator and the run read back). The agent fills in
  * the outcome and the planned automation steps; the backend still checks everything it returns.
  */
-export function renderPlanSkeleton(c: Pick<RenderContext, 'storyId' | 'runId' | 'executionId' | 'environment' | 'project' | 'cases' | 'adoIds'>): string {
-  const L: string[] = [
+export function renderPlanSkeleton(c: Pick<RenderContext, 'storyId' | 'runId' | 'executionId' | 'environment' | 'project' | 'cases' | 'adoIds'>, part: { first?: boolean; last?: boolean; startIndex?: number } = {}): string {
+  const first = part.first ?? true;
+  const last = part.last ?? true;
+  const start = part.startIndex ?? 0;
+  const L: string[] = first ? [
     `# Playwright test plan: story ${c.storyId}`, '',
     `- Project: ${oneLine(c.project)}`, `- Execution story: ${c.executionId}`, `- Generation run: ${c.runId}`, `- Environment: ${c.environment}`, '',
     '## Overview', '', '<2-3 sentences: what the plan covers and what you observed>', '',
-  ];
+  ] : [];
   c.cases.forEach((wc, idx) => {
+    const num = start + idx;
     const k = wc.case;
     const ado = c.adoIds.get(wc.localCaseId);
     L.push(
-      `## Scenario ${idx + 1}: ${wc.localCaseId} ${oneLine(k.title)}`, '',
+      `## Scenario ${num + 1}: ${wc.localCaseId} ${oneLine(k.title)}`, '',
       '- Scenario number: <group>.<n>', `- Local test case ID: ${wc.localCaseId}`, `- ADO test case ID: ${ado === undefined ? 'not published' : ado}`,
       '- Outcome: <Planned | Skipped | Unresolved>', '- Outcome reason: <required unless Planned: the reason, or the missing information>', '',
       '### Objective (original)', '', k.objective.replace(/\r\n?/g, '\n'), '', '### Preconditions (original)', '',
@@ -254,9 +276,12 @@ export function renderPlanSkeleton(c: Pick<RenderContext, 'storyId' | 'runId' | 
     });
     L.push('', '### Planned automation steps (planner)', '', '<numbered steps you observed in the application; none for a Skipped or Unresolved case>', '');
   });
-  L.push('## Not covered (and why)', '', '## Open questions', '');
+  if (last) L.push('## Not covered (and why)', '', '## Open questions', '');
   return L.join('\n');
 }
+
+/** Approved cases are planned in batches of this many (owner decision): one agent session, one turn per batch. */
+export const PLANNER_BATCH_SIZE = 3;
 
 const AGENT_OUTCOME = /^- Outcome:\s*(Planned|Skipped|Unresolved)\b/i;
 const AGENT_REASON = /^- Outcome reason:\s*(.*)$/i;
@@ -388,7 +413,8 @@ export class ExecutionPlaywrightPlanService {
       canSavePlan: (v.canSavePlan || (recovery.state === 'will-recover' && v.problems.length === 0)) && !this.jobActive(ids),
       planVerified: v.canExecute,
       ...this.executeReadiness(ids, v, recovery.state),
-      lastError: v.state?.lastError ?? null, problems: v.problems,
+      lastError: v.state?.lastError ?? null, problems: v.problems, instructions: v.state?.instructions?.text ?? null,
+      planCounts: (() => { if (planMarkdown === null) return null; try { const c = parsePlanCases(planMarkdown); const skipped = c.filter((x) => x.skipped !== undefined).length; return { cases: c.length, planned: c.length - skipped, skipped }; } catch { return null; } })(),
     };
   }
 
@@ -399,8 +425,7 @@ export class ExecutionPlaywrightPlanService {
   async prepare(ids: StoryIds): Promise<void> {
     const story = this.stories.read(ids.storyId, ids.runId, ids.executionId); // verifies the run and the saved story
     if (story.status !== 'complete') throw new ExecuteError('invalid-state', 'The execution story is not saved yet. Enter the missing test data first.');
-    const staleStory = storyStaleReason(story);
-    if (staleStory) throw new ExecuteError('invalid-state', staleStory);
+    if (story.clarifications?.status.stale) throw new ExecuteError('invalid-state', story.clarifications.status.reason ?? 'Review answers changed after the execution story was made; create it again.');
     if (this.stories.approvedCases(ids.storyId, ids.runId).length === 0) throw new ExecuteError('invalid-state', 'There are no approved test cases in this run.');
     const active = this.activeJob(ids);
     if (active) throw new ExecuteError('invalid-state', activeJobMessage(active));
@@ -459,12 +484,14 @@ export class ExecutionPlaywrightPlanService {
   }
 
   /** The Save Plan job body. Never throws for an operational failure: it records the failure in the state and returns it. */
-  async savePlan(input: StoryIds & { actor: string; progress: PlanProgress }): Promise<SavePlanResult> {
+  async savePlan(input: StoryIds & { actor: string; progress: PlanProgress; instructions?: string }): Promise<SavePlanResult> {
     const { progress } = input;
     const ids: StoryIds = { storyId: input.storyId, runId: input.runId, executionId: input.executionId };
     let values: Array<{ name: string; value: string }> = [];
-    const say = (m: string, level: 'info' | 'warn' | 'error' = 'info'): void => progress.log(redactValues(`[Planner] ${m}`, values), level);
-    const stage = (n: string): void => progress.stage(n);
+    const dbg = new DebugLog(this.store.dir(ids), 'planner', (t) => redactValues(t, values));
+    const say = (m: string, level: 'info' | 'warn' | 'error' = 'info'): void => { dbg.write('log', m, level); progress.log(redactValues(`[Planner] ${m}`, values), level); };
+    const mcTrace = new DebugLog(this.store.dir(ids), 'planner_mc_debug', (t) => redactValues(t, values));
+    const stage = (n: string): void => { dbg.write('stage', n); progress.stage(n); };
     let token: string | null = null;
     let lastStage = 'Preparing inputs';
     let sessionDir: string | null = null;
@@ -472,7 +499,7 @@ export class ExecutionPlaywrightPlanService {
     try {
       say('Preparing execution inputs');
       stage('Playwright plan: preparing inputs');
-      const began = await this.store.begin(ids, 'plan', this.store.read(ids).revision);
+      const began = await this.store.begin(ids, 'plan', this.store.read(ids).revision, { instructions: input.instructions ?? null });
       token = began.token;
       abortCheck();
 
@@ -480,8 +507,7 @@ export class ExecutionPlaywrightPlanService {
       say('Reading execution story');
       const story = this.stories.read(ids.storyId, ids.runId, ids.executionId);
       if (story.status !== 'complete') throw new StepFailure('story', 'The execution story is not saved yet.');
-      const staleStory = storyStaleReason(story);
-      if (staleStory) throw new StepFailure('stale', staleStory);
+      if (story.clarifications?.status.stale) throw new StepFailure('stale', story.clarifications.status.reason ?? 'Review answers changed after the execution story was made; create it again.');
       values = story.test_data_required.filter((d) => d.status === 'supplied' && d.value).map((d) => ({ name: d.name, value: d.value as string }));
       const environment = story.execution_story.environment;
       if (environment !== this.stories.environment()) throw new StepFailure('environment', 'The execution story names an environment that cannot be planned against.');
@@ -525,6 +551,9 @@ export class ExecutionPlaywrightPlanService {
         const k = c.case;
         return { localCaseId: c.localCaseId, title: k.title, objective: k.objective, product: k.product, functionalArea: k.functionalArea, priority: k.priority, category: k.category, preconditions: k.preconditions, steps: k.steps, requirementIds: k.requirementIds, scenarioIds: k.scenarioIds, executionFeasibility: k.executionFeasibility, feasibilityNotes: k.feasibilityNotes, blockers: k.blockers };
       });
+      // The Gherkin features, rendered exactly as in the downloads; a supplied identifier appears only as its gateway token (never a value).
+      const featureFiles = featureFilesBlock({ features: story.features, ...ids, cases: featureCaseFacts(cases), adoIds, data: story.test_data_required }, (d) => suppliedToken(d.name));
+      if (featureFiles) say(`${featureFiles.filter((f) => f.kind === 'feature').length} Gherkin feature file(s) given to the planner`);
       const executionStory = {
         title: story.execution_story.title, summary: story.execution_story.summary,
         instructions: story.execution_story.instructions.map((i) => ({ order: i.order, instruction: i.instruction, expected_result: i.expected_result, test_case_ids: i.test_case_ids, requirement_ids: i.requirement_ids, data_refs: i.data_refs })),
@@ -543,7 +572,20 @@ export class ExecutionPlaywrightPlanService {
           ...(d.kind === 'identifier' && d.status === 'supplied' && d.value ? { value: d.value } : {}),
         }));
         const attemptDir = path.join(this.config.artifactRoot, '..', '.planner-agent', token);
-        const skeleton = renderPlanSkeleton({ storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, cases, adoIds });
+        // Batches of PLANNER_BATCH_SIZE in approved order. A batch carries only its own cases and only the test data mapped to them.
+        const batches = [] as Array<{ caseIds: string[]; inputs: Record<string, unknown>; skeleton: string }>;
+        for (let at = 0; at < cases.length; at += PLANNER_BATCH_SIZE) {
+          const group = cases.slice(at, at + PLANNER_BATCH_SIZE);
+          const groupIds = group.map((c) => c.localCaseId);
+          batches.push({
+            caseIds: groupIds,
+            inputs: {
+              'approved-cases.json': approvedCases.filter((c) => groupIds.includes(c.localCaseId)),
+              'test-data.json': agentData.map((d) => ({ ...d, neededByCases: d.neededByCases.filter((id) => groupIds.includes(id)) })).filter((d) => d.neededByCases.length > 0),
+            },
+            skeleton: renderPlanSkeleton({ storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, cases: group, adoIds }, { first: at === 0, last: at + PLANNER_BATCH_SIZE >= cases.length, startIndex: at }),
+          });
+        }
         const result = await this.planner.withSignedInProfile({
           environment, cases, attemptKey: token, progress: agentProgress,
           hooks: { step: (n) => { abortCheck(); lastStage = agentMessages[n] ?? PLAN_STEPS[n - 1] ?? lastStage; say(lastStage); stage(stepStage(n, PLAN_STEPS[n - 1] ?? '')); } },
@@ -551,13 +593,16 @@ export class ExecutionPlaywrightPlanService {
           bcfg, startUrl, attemptDir, storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, caseIds: approved,
           inputs: {
             'story.json': { storyId: ids.storyId, generationRunId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, applications: project.applications.map((a) => a.id), applicationKnowledge: applicationKnowledge(project) },
-            'approved-cases.json': approvedCases, 'execution-story.json': executionStory, 'test-data.json': agentData,
+            'execution-story.json': executionStory,
+            // The person's own words, exactly as typed. Guidance only: it cannot widen a guard, a host, a tool or a scope.
+            ...(input.instructions?.trim() ? { 'instructions.json': { text: input.instructions } } : {}),
           },
-          skeleton, suppliedValues: individual.map((v) => v.value), ...(progress.signal ? { signal: progress.signal } : {}),
+          batches, suppliedValues: [...individual.map((v) => v.value), ...(input.instructions?.trim() ? instructionValues(input.instructions) : [])], ...(progress.signal ? { signal: progress.signal } : {}),
           onProgress: (e) => { if (e.kind !== 'tool') say(`Planner agent: ${e.detail}`); },
+          trace: (e) => { if (e.kind === 'tool-call') mcTrace.write('tool-call', { seq: e.seq, name: e.name, input: e.input, result: e.resultText, isError: e.isError }, e.isError ? 'warn' : 'info'); else mcTrace.write('guard', { at: e.at, tool: e.tool, decision: e.decision, reason: e.reason }, e.decision === 'allow' ? 'info' : 'warn'); },
         }));
         abortCheck();
-        say(`Planner agent finished (${result.toolCalls} tool call(s); guard allowed ${result.guard.allowed}, refused ${result.guard.denied})`);
+        say(`Planner agent finished (${result.batches.completed} of ${result.batches.total} batch(es); ${result.toolCalls} tool call(s); guard allowed ${result.guard.allowed}, refused ${result.guard.denied})`);
         for (const d of result.guard.denials) say(`Refused by the guard: ${safeMessage(d, 200)}`, 'warn');
         if (!result.ok) throw new StepFailure('agent', `The planner agent failed: ${safeMessage(`${result.failure?.kind ?? 'error'}: ${result.failure?.message ?? ''}`)}`);
 
@@ -589,17 +634,19 @@ export class ExecutionPlaywrightPlanService {
         hooks: {
           step: (n) => { abortCheck(); lastStage = messages[n] ?? PLAN_STEPS[n - 1] ?? lastStage; say(lastStage); stage(stepStage(n, PLAN_STEPS[n - 1] ?? '')); },
         },
-        blocks: (applications) => deepRedact({
+        blocks: (applications) => { const b = deepRedact({
           context: { storyId: ids.storyId, generationRunId: ids.runId, executionId: ids.executionId, environment, browser: project.browserChannel, exploration: 'interactive', applications },
-          approvedCases, testData, project: promptProjectContext(project, 'planning'), applicationKnowledge: applicationKnowledge(project), executionStory, clarifications: story.clarifications?.context ?? null, projectKnowledge: executionKnowledge(project),
-        }, values),
+          approvedCases, testData, project: promptProjectContext(project, 'planning'), applicationKnowledge: applicationKnowledge(project), executionStory, ...(featureFiles ? { featureFiles } : {}), clarifications: story.clarifications?.context ?? null,
+        }, values); dbg.write('prompt-blocks', b); return b; },
       });
+      dbg.write('planner-output', session.structured);
 
       lastStage = 'Validating the plan';
       say('Validating the plan');
       stage('Playwright plan: validating the plan');
       abortCheck();
       const parsed = PlaywrightPlanOutput.safeParse(session.structured);
+      if (!parsed.success) dbg.write('schema-issues', parsed.error.issues.slice(0, 50).map((i) => `${i.path.join('.') || 'output'}: ${i.message}`), 'error');
       if (!parsed.success) throw new StepFailure('invalid-output', 'The planner output does not match the plan schema, so no plan was saved.', parsed.error.issues.slice(0, 20).map((i) => safeMessage(`${i.path.join('.') || 'output'}: ${i.message}`, 160)));
       // A case whose test data is unavailable is skipped, never the whole plan; nothing is guessed. Its planner output is dropped and not validated.
       const skipped = unavailableData(parsed.data, cases, story.test_data_required);
@@ -611,6 +658,7 @@ export class ExecutionPlaywrightPlanService {
         ...validateOutput(output, { storyId: ids.storyId, runId: ids.runId, environment, caseIds: toPlan.map((c) => c.localCaseId), stepCounts: new Map(cases.map((x) => [x.localCaseId, x.case.steps.length])), applications: project.applications.map((a) => a.id) }),
         ...validateStoryPlan(output, toPlan),
       ];
+      if (issues.length) dbg.write('validation-issues', issues, 'error');
       if (issues.length) throw new StepFailure('invalid-output', 'The planner output was refused, so no plan was saved.', issues.slice(0, 20));
       const markdown = redactValues(renderExecutionPlan(output, { storyId: ids.storyId, runId: ids.runId, executionId: ids.executionId, environment, project: project.displayName, cases, adoIds, story, skipped }), values);
 
@@ -629,6 +677,7 @@ export class ExecutionPlaywrightPlanService {
         : error instanceof ExecuteError ? { kind: error.code, message: error.message }
         : { kind: 'internal', message: error instanceof Error ? error.message : String(error) };
       const message = safeMessage(redactValues(failure.message, values));
+      dbg.write('failure', { kind: failure.kind, message: failure.message, stage: lastStage }, cancelled ? 'warn' : 'error');
       say(cancelled ? 'Planning cancelled' : `Planning failed: ${message}`, cancelled ? 'warn' : 'error');
       if (token) { try { await this.store.fail(ids, token, 'plan', lastStage, message); } catch { /* the state already moved on; nothing else to record */ } }
       return { status: cancelled ? 'cancelled' : 'failed', failure: { kind: failure.kind, message } };

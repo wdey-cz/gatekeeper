@@ -73,6 +73,33 @@ export const PlannedStep = z.object({
   locatorHint: text(300).nullable(),
 }).strict();
 
+/**
+ * One targeted DOM observation of a scenario (from an accessibility snapshot taken through the gateway). It records what the snapshot showed
+ * (roles, accessible names, text, nesting, attributes that appeared in it) and never a selector, script or value. `kind` keeps observed facts
+ * apart from assumptions. Attributes such as data-testid are only recorded when they appeared in a snapshot; the gateway's snapshots show none.
+ */
+export const DomObservation = z.object({
+  /** The planned step (its `order`) this was observed for; null for the starting state. */
+  step: z.number().int().min(1).max(60).nullable(),
+  /** The UI state it was observed in (for example "evidence modal open"). */
+  uiState: text(200),
+  kind: z.enum(['observed', 'assumption']),
+  role: text(40),
+  name: text(200).nullable(),
+  text: text(200).nullable(),
+  /** The containing element as role plus accessible name, or null when none was seen. */
+  parent: text(200).nullable(),
+  /** Direct children that matter, each as role plus accessible name. */
+  children: z.array(text(120)).max(10),
+  /** How elements relate (for example "heading and button are siblings inside the same section"); only what the snapshot showed. */
+  relationship: text(300).nullable(),
+  /** Role plus accessible name, or an attribute-based hint only if the attribute appeared in a snapshot. Never a script. */
+  locatorHint: text(300).nullable(),
+  /** Attributes that appeared in the snapshot (for example data-testid). Empty when none were visible. */
+  attributes: z.array(z.object({ name: text(40), value: text(120) }).strict()).max(6),
+}).strict();
+export type DomObservation = z.infer<typeof DomObservation>;
+
 export const PlannedCase = z.object({
   localCaseId: z.string().regex(/^TC-\d{3}$/),
   application: text(40),
@@ -83,6 +110,8 @@ export const PlannedCase = z.object({
   dataNeeds: z.array(text(120)).max(20),
   /** What the read-only exploration actually saw. */
   observations: z.array(text(400)).max(20),
+  /** Targeted DOM observations (see DomObservation). Empty when none could be obtained; the limitation is then stated in `limitations`. */
+  domObservations: z.array(DomObservation).max(30).default([]),
   risks: z.array(text(300)).max(10),
   limitations: z.array(text(300)).max(10),
 }).strict();

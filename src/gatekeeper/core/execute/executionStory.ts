@@ -16,6 +16,7 @@ import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runt
 import type { TokenUsage } from '../runtime/stream';
 import { applicationKnowledge, environmentChoices, promptProjectContext, SECRET_IN_TEXT } from '../../projects/context';
 import { textProblems } from '../resources/checks';
+import { FeatureSet, featureCaseFacts, validateFeatures } from './gherkin';
 import { EXECUTE_DIR } from './schema';
 import type { PlanProgress } from './service';
 import { ExecuteError } from './store';
@@ -93,6 +94,8 @@ export const StoryOutput = z.object({
   summary: line(1500),
   instructions: z.array(OutputInstruction).min(1).max(500),
   test_data: z.array(OutputData).max(60),
+  /** Gherkin features, one scenario per approved case. Optional in the type so older outputs still parse; the generation prompt asks for them and `validateFeatures` checks them. */
+  features: FeatureSet.optional(),
 }).strict();
 export type StoryOutput = z.infer<typeof StoryOutput>;
 
@@ -148,6 +151,8 @@ export const ExecutionPlanFile = z.object({
     instruction_orders: z.array(z.number().int().min(1)).min(1),
   }).strict()).min(1),
   test_data_required: z.array(DataRequired),
+  /** Gherkin features (structure only; the `.feature` text is rendered from it). Absent in stories made before they existed, which keep working unchanged. */
+  features: FeatureSet.optional(),
 }).strict();
 export type ExecutionPlanFile = z.infer<typeof ExecutionPlanFile>;
 
@@ -266,6 +271,7 @@ export interface StoryView {
   execution_story: ExecutionPlanFile['execution_story'];
   test_cases_covered: ExecutionPlanFile['test_cases_covered'];
   test_data_required: DataRequired[];
+  features?: ExecutionPlanFile['features'];
   /**
    * The Review clarifications the story was made with (`context`: frozen in story_context.json; null when none applied) and whether they
    * still match Review. A stale story is not planned or executed; it is created again.
@@ -517,12 +523,19 @@ export class ExecutionStoryService {
       const checked = validateStory(out, storyId, runId, facts);
       if (checked.issues.length) throw new Failure('incomplete-coverage', 'The execution story was refused by validation; nothing was saved.', checked.issues);
 
+      // The Gherkin features (when the session returned them) are checked against the approved cases and expected results before anything is saved.
+      if (out.features) {
+        const featureIssues = validateFeatures(out.features, featureCaseFacts(approved));
+        if (featureIssues.length) throw new Failure('invalid-features', 'The feature files were refused by validation; nothing was saved.', featureIssues);
+      } else progress.log('The session returned no Gherkin feature files; the story is saved without them.', 'warn');
+
       const file: ExecutionPlanFile = {
         tokens_used: tokensOf(outcome.result?.usage),
         time_taken: timeTaken,
         execution_story: { environment, title: out.title, summary: out.summary, instructions: out.instructions.map((i) => ({ order: i.order, instruction: i.instruction, expected_result: i.expected_result, test_case_ids: [...new Set(i.test_case_ids)], requirement_ids: [...new Set(i.requirement_ids)], data_refs: [...new Set(i.data_refs)] })) },
         test_cases_covered: checked.covered,
         test_data_required: out.test_data.map((d) => ({ name: d.name, description: d.description, test_case_ids: [...new Set(d.test_case_ids)], kind: d.kind, status: d.kind === 'credential' ? 'withheld' as const : 'missing' as const, value: null })),
+        ...(out.features ? { features: out.features } : {}),
       };
       const stamp = this.now().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
       const executionId = `ES${stamp}-${randomBytes(3).toString('hex')}`;

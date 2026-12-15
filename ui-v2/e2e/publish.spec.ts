@@ -38,9 +38,9 @@ async function openPublish(page: Page) {
 }
 const radio = (page: Page, name: string) => page.getByTestId('publish-project').getByRole('radio', { name, exact: true });
 
-test('the workflow order is Generate, Review, Publish, Execute, Failures', async ({ page }) => {
+test('the workflow order is Generate, Review, Publish, Execute, Results', async ({ page }) => {
   await signIn(page);
-  await expect(page.getByRole('navigation', { name: 'Workflow' }).getByRole('button')).toHaveText(['Generate', 'Review', 'Publish', 'Execute', 'Failures']);
+  await expect(page.getByRole('navigation', { name: 'Workflow' }).getByRole('button')).toHaveText(['Generate', 'Review', 'Publish', 'Execute', 'Results']);
 });
 
 test('Publish offers the configured projects, defaults to the story\'s source project and shows it as source information', async ({ page }) => {

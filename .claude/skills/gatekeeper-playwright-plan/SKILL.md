@@ -46,11 +46,22 @@ One entry per approved case, in the order given:
 4. `steps`: ordered, one user-level interaction each. Give the observable `expected` result (or null for setup steps), the approved case step it implements (`sourceStep`, 1-based, or null) and a `locatorHint` in the form role plus accessible name when you saw the element (never a script, never a value).
 5. `dataNeeds`: the names of the `TEST_DATA` items the scenario needs, and any further data you found necessary (by name only). Name a need exactly as a `TEST_DATA` item is named. If a scenario needs data that is not in `TEST_DATA`, or whose value was not supplied, list that need by name and do not invent, assume or substitute a value: the backend then skips that one case and plans the others.
 6. `observations`: what you actually saw that matters for automating the scenario (for example, a list loads after a delay, a dialog appears).
-7. `risks` and `limitations`: what could make the automation flaky, what changes data and so needs approval later, and what you could not observe.
+7. `domObservations`: targeted DOM facts the Generator needs for reliable locators. After each meaningful UI transition (a page, dialog, modal or panel opening, a list changing), take a snapshot of the elements the scenario's steps use (a targeted snapshot with `target`, never the whole page when a smaller one will do) and record, per element: the planned `step` and the `uiState`, its `role`, accessible `name` and short `text`, its `parent` and relevant `children` (each as role plus accessible name), the `relationship` between sections, headings, buttons, cards and other interactive elements (for example which elements are siblings inside the same section), and a `locatorHint` (role plus accessible name). Record `attributes` (such as `data-testid`) only if they appear in the snapshot; the snapshots usually show none, so leave `attributes` empty and say in `limitations` that attributes were not available. Use `kind` `observed` for what a snapshot showed and `assumption` for anything inferred; never invent a selector, a relationship or an attribute, and never put a script or a value in an observation. If you could not obtain enough DOM information for a scenario, leave `domObservations` empty and say so in `limitations`.
+8. `risks` and `limitations`: what could make the automation flaky, what changes data and so needs approval later, and what you could not observe.
 
 ## Output
 
-Call the StructuredOutput tool once with `schemaVersion` `"1.0"`, `storyId`, `generationRunId`, `environment` (exactly as in `CONTEXT`), a short `summary`, one `cases` entry per approved case, and `explorationNotes`.
+Call the StructuredOutput tool once with `schemaVersion` `"1.0"`, `storyId`, `generationRunId`, `environment` (exactly as in `CONTEXT`), a short `summary`, one `cases` entry per approved case, and `explorationNotes`. Each case also carries `domObservations` (an empty list when none could be obtained).
+
+## When `FEATURE_FILES` is present
+
+Gatekeeper gives you the Gherkin feature files of the execution story: one scenario per approved case, tagged with its case ID and ADO test case ID, plus a test-data mapping per feature. Use them like this:
+
+- Read Given, When and Then as **business behaviour and expected outcomes**: what must be true and observable. They are not prescribed browser actions, and they say nothing about navigation, controls or selectors. Explore the application yourself to discover the navigation, the controls, the preconditions and the dependencies, and plan the steps you actually observed.
+- A `# expected-result: TC-001.S2` comment before a `Then` line names the approved expected results that line states. Cover every one of them in your planned steps, with the original approved case step as `sourceStep`, exactly as before. A scenario tagged `@unresolved` has no steps: plan what you can observe for that case and state in `limitations` what the feature file says is missing.
+- The test-data mapping shows which supplied items belong to which scenario and case. Use an item only for its own cases, only through its token as given in `TEST_DATA`, and never invent a value. An item with no value is unavailable: record it, do not guess.
+- Where a feature file and the approved case differ, the approved case wins; say so in `limitations`.
+- Keep recording `domObservations` for every scenario, as described above. The output structure does not change.
 
 ## When `EXECUTION_STORY` is present
 

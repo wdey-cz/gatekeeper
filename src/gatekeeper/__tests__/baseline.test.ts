@@ -131,13 +131,17 @@ describe('R.3 §15 browser profile compatibility (paths only; no Edge, no real p
 describe('standalone Planner agent policy baseline', () => {
   it('pins the exposed and withheld tools, the budget and the guard decisions', () => {
     assert.deepEqual(PLANNER_BUILTIN_TOOLS, ['Glob', 'Grep', 'Read', 'Write', 'Edit']);
-    assert.deepEqual(PLANNER_MCP_TOOLS.map((t) => t.replace('mcp__playwright-test__', '')), ['planner_setup_page', 'browser_navigate', 'browser_navigate_back', 'browser_snapshot', 'browser_wait_for', 'browser_press_key', 'browser_hover', 'browser_tabs', 'browser_click', 'browser_type', 'browser_select_option']);
+    assert.deepEqual(PLANNER_MCP_TOOLS.map((t) => t.replace('mcp__playwright-test__', '')), ['planner_setup_page', 'browser_navigate', 'browser_navigate_back', 'browser_snapshot', 'browser_wait_for', 'browser_press_key', 'browser_hover', 'browser_tabs', 'browser_click', 'browser_type', 'browser_select_option', 'browser_handle_dialog', 'browser_fill_form']);
     for (const t of ['browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_evaluate', 'browser_file_upload']) assert.ok(PLANNER_WITHHELD_TOOLS.includes('mcp__playwright-test__' + t), t);
     assert.equal(PLANNER_MAX_CALLS, 400);
     const policy = { expiresAt: new Date(Date.now() + 60_000).toISOString(), workspaceDir: '/w', planFile: '/w/specs/plan.md', allowedHosts: [devtest.appHosts.orion], maxCalls: PLANNER_MAX_CALLS, suppliedSha256: [] as string[] };
     assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_navigate', { url: url(devtest, 'orion') }, 0).decision, 'allow');
     assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_navigate', { url: 'https://example.org/' }, 0).decision, 'deny');
+    // a control that removes data needs the approved cases to call for it (owner decision 2026-12-15); other control names are not restrictions
     assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_click', { element: 'Delete' }, 0).decision, 'deny');
+    assert.equal(plannerDecide({ ...policy, scopeText: 'delete the annotation' }, 'mcp__playwright-test__browser_click', { element: 'Delete' }, 0).decision, 'allow');
+    assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_click', { element: 'Settings' }, 0).decision, 'allow');
+    assert.equal(plannerDecide(policy, 'mcp__playwright-test__browser_type', { element: 'Password', text: 'x' }, 0).decision, 'deny');
     assert.equal(plannerDecide(policy, 'Bash', {}, 0).decision, 'deny');
   });
 });

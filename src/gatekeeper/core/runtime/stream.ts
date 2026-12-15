@@ -74,7 +74,15 @@ export interface GuardOptions {
   requireServer?: string;
   /** Abort if any exposed tool starts with one of these prefixes (browser sessions: the ADO connector). */
   forbidToolPrefixes?: readonly string[];
+  /**
+   * Tools that are deliberately not exposed to the session (`--disallowedTools`). The CLI refuses a call to one ("No such tool available") and nothing runs,
+   * so a few attempts are recorded in `withheldAttempts` and the session carries on; a tool that is neither allowed nor listed here still aborts it.
+   */
+  withheldTools?: readonly string[];
 }
+
+/** How many attempts on a withheld tool one session may make before it is aborted (the model is looping on a tool it does not have). */
+export const MAX_WITHHELD_ATTEMPTS = 10;
 
 /** Thrown when stdout is not the documented stream-json format. */
 export class MalformedStreamError extends Error {}
@@ -106,6 +114,8 @@ export class StreamCollector {
   readonly toolCalls: ToolCall[] = [];
   readonly malformedLines: string[] = [];
   readonly guardViolations: string[] = [];
+  /** Names of withheld tools the model tried to call (refused by the CLI; recorded, not a violation). */
+  readonly withheldAttempts: string[] = [];
   private readonly byId = new Map<string, ToolCall>();
   private readonly messageIds = new Set<string>();
   private readonly allowed: Set<string>;
@@ -212,6 +222,10 @@ export class StreamCollector {
       const call: ToolCall = { toolUseId: String(b.id ?? ''), name, input: b.input, resultText: null, isError: false };
       this.toolCalls.push(call);
       this.byId.set(call.toolUseId, call);
+      if (name !== 'StructuredOutput' && !this.allowed.has(name) && (this.guard.withheldTools ?? []).includes(name) && this.withheldAttempts.length < MAX_WITHHELD_ATTEMPTS) {
+        this.withheldAttempts.push(name);
+        continue;
+      }
       if (name !== 'StructuredOutput' && !this.allowed.has(name)) {
         const reason = `agent attempted a tool outside the session allowlist: ${name}`;
         this.guardViolations.push(reason);

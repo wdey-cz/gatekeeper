@@ -3092,7 +3092,7 @@ describe('Execute: Create Execution Story routes', () => {
 
     const saved = await s.ok('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: 'MRN: SEED-881841619 Visit ID: 975179093' }] });
     assert.equal(saved.status, 'complete');
-    assert.deepEqual(readdirSync(path.join(dir, id)).sort(), ['execution_plan.json', 'story_context.json']);
+    assert.deepEqual(readdirSync(path.join(dir, id)), ['execution_plan.json']);
     const file = JSON.parse(readFileSync(path.join(dir, id, 'execution_plan.json'), 'utf8'));
     assert.deepEqual(Object.keys(file).sort(), ['execution_story', 'test_cases_covered', 'test_data_required', 'time_taken', 'tokens_used']);
     assert.equal(file.test_data_required[0].value, 'MRN: SEED-881841619 Visit ID: 975179093');
@@ -3102,6 +3102,58 @@ describe('Execute: Create Execution Story routes', () => {
     assert.equal((await s.raw('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: '1' }] })).status, 409);
     // the Review store was not written
     assert.ok(!existsSync(path.join(s.config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json')));
+  });
+
+  it('offers the Gherkin feature files of a saved story as read-only downloads, rendered from execution_plan.json', async () => {
+    const { s } = await ready();
+    const done = await s.waitJob((await s.ok('POST', base, {})).jobId);
+    const id = done.result.executionId as string;
+    await s.ok('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: 'MRN: SEED-881841619 Visit ID: 975179093' }] });
+    const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', id);
+    const file = path.join(dir, 'execution_plan.json');
+
+    // a story made before features existed has none to download
+    for (const p of ['features.zip', 'features/evidence-highlights.feature', 'features/test-data/evidence-highlights.json']) assert.equal((await s.raw('GET', `${base}/${id}/${p}`)).status, 404, p);
+
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    saved.features = [{
+      file: 'evidence-highlights', name: 'Evidence Highlights', description: null,
+      scenarios: [{ case_id: 'TC-001', title: 'Open the registry', status: 'covered', reason: null, given: ['the registry is available'], when: ['the user opens the registry for the visit'],
+        then: [{ text: 'the registry is shown', expected_result_ids: saved.test_cases_covered.length ? ['TC-001.S1'] : [] }] }],
+    }];
+    writeFileSync(file, JSON.stringify(saved, null, 2));
+    const before = readFileSync(file, 'utf8');
+
+    const feature = await s.raw('GET', `${base}/${id}/features/evidence-highlights.feature`);
+    if (feature.status !== 200) assert.fail(`feature ${feature.status} ${feature.text}`);
+    assert.match(String(feature.headers['content-disposition']), /^attachment; filename="evidence-highlights\.feature"$/);
+    assert.equal(feature.headers['x-content-type-options'], 'nosniff');
+    assert.match(feature.text, /^@TC-001\nFeature: Evidence Highlights\n/);
+    assert.match(feature.text, /Scenario: Open the registry\n {4}# test case: TC-001; ADO test case ID: not published\n {4}Given the registry is available\n {4}When the user opens the registry for the visit\n {4}# expected-result: TC-001\.S1\n {4}Then the registry is shown\n$/);
+
+    const data = await s.raw('GET', `${base}/${id}/features/test-data/evidence-highlights.json`);
+    assert.equal(data.status, 200);
+    assert.equal(data.json.scenarios[0].testCaseId, 'TC-001');
+    assert.deepEqual(data.json.scenarios[0].data.map((d: Json) => [d.name, d.status, d.value]), [['Visit ID', 'supplied', 'MRN: SEED-881841619 Visit ID: 975179093']]);
+    assert.equal(data.json.scenarios[0].ready, true);
+
+    const zip = await s.raw('GET', `${base}/${id}/features.zip`);
+    assert.equal(zip.status, 200);
+    assert.equal(zip.headers['content-type'], 'application/zip');
+    assert.match(String(zip.headers['content-disposition']), /^attachment; filename="gatekeeper-\d+-ES[0-9TZ]+-[0-9a-f]{6}-features\.zip"$/);
+    assert.ok(zip.text.startsWith('PK'));
+    assert.ok(zip.text.includes('features/evidence-highlights.feature') && zip.text.includes('features/test-data/evidence-highlights.json'));
+
+    // read-only: nothing was written, the canonical story is unchanged, and edits to a download cannot reach it
+    assert.equal(readFileSync(file, 'utf8'), before);
+    assert.deepEqual(readdirSync(dir), ['execution_plan.json']);
+
+    // strict names and the usual protections
+    for (const p of ['features/..%2Fexecution_plan.feature', 'features/Evidence.feature', 'features/evidence-highlights.txt', 'features/test-data/evidence-highlights.feature']) assert.ok((await s.raw('GET', `${base}/${id}/${p}`)).status >= 400, p);
+    assert.equal((await s.raw('GET', `${base}/${id}/features/unknown.feature`)).status, 404);
+    assert.equal((await s.raw('GET', `${base}/not-an-id/features.zip`)).status, 400);
+    assert.equal((await s.raw('GET', `${base}/${id}/features.zip`, undefined, { auth: false })).status, 401);
+    assert.equal((await s.raw('POST', `${base}/${id}/features.zip`, {})).status >= 400, true, 'no write method');
   });
 
   it('a story that misses an approved case fails the job and saves nothing', async () => {
@@ -3191,7 +3243,7 @@ describe('Execute: run the saved execution story routes', () => {
     assert.deepEqual(rest.lines, log.lines.slice(2));
     assert.equal((await s.raw('GET', `${base}/${id}/log?from=-1`)).status, 200, 'a bad offset is read as 0');
     const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', id);
-    assert.deepEqual(readdirSync(dir).sort(), ['execution-report.html', 'execution-report.pdf', 'execution-results.json', 'execution.log', 'execution_plan.json', 'story_context.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['execution-report.html', 'execution-report.pdf', 'execution-results.json', 'execution.log', 'execution_plan.json']);
     assert.deepEqual(log.reports, { html: true, pdf: true });
     const dl = `${base}/${id}/execution-report`;
     const html = await s.raw('GET', `${dl}.html`);
@@ -3302,6 +3354,20 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     assert.equal((await s.ok('GET', '/api/jobs')).filter((j: Json) => j.kind === 'execution-playwright-plan').length, 0, 'nothing was queued');
   });
 
+  it('accepts the person\'s explicit instructions with Save Plan, keeps them exactly as typed and shows them again; a wrong type is refused', async () => {
+    const { s, id, dir, url } = await setup();
+    const TEXT = 'Go to the queue, search visit ID 975179093, open "Supporting evidence" and check it.\n' + 'a long line '.repeat(3000);
+    assert.equal((await s.raw('POST', `${url}/plan`, { instructions: 42 })).status, 400);
+    assert.equal((await s.raw('POST', `${url}/plan`, { instructions: 'x', environment: 'qastage' })).status, 400);
+    const job = await s.ok('POST', `${url}/plan`, { instructions: TEXT });
+    const done = await s.waitJob(job.jobId);
+    assert.equal(done.state, 'completed', JSON.stringify(done));
+    assert.equal((await s.ok('GET', url)).instructions, TEXT);
+    const state = JSON.parse(readFileSync(path.join(dir, 'playwright-state.json'), 'utf8')) as { instructions: { text: string } };
+    assert.equal(state.instructions.text, TEXT);
+    assert.ok(id);
+  });
+
   it('shows the story-ready state, then saves the plan as an execution-playwright-plan job with only the approved artifacts', async () => {
     const { s, id, dir, url } = await setup();
     const before = await s.ok('GET', url);
@@ -3315,7 +3381,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     assert.deepEqual([after.status, after.planVerified, after.canSavePlan, after.stale, after.executeReady, after.problems], ['plan-saved', true, true, false, true, []], 'the backend now reports Execute ready: the fixture has a saved story, a verified plan and an automated sign-in');
     assert.match(after.planMarkdown, /Expected \[TC-001\.S2\]/);
     assert.doesNotMatch(after.planMarkdown, /MODEL WORDING/);
-    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'plan.md', 'playwright-state.json', 'story_context.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json']);
     assert.deepEqual(readdirSync(path.join(dir, '..')).filter((n) => !n.startsWith('ES')), [], 'no run-level planner artifacts');
     const text = JSON.stringify([after, done, readFileSync(path.join(dir, 'plan.md'), 'utf8'), readFileSync(path.join(dir, 'playwright-state.json'), 'utf8')]);
     for (const secret of [VALUE, 'Zq7!synthetic-pass-9', 'qa.automation@example.org']) assert.ok(!text.includes(secret), 'no supplied value or credential in the response, plan or state');
@@ -3325,7 +3391,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     // A valid plan can be replaced: Save Plan explores again and replaces plan.md; nothing else in the folder changes.
     const again = await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId);
     assert.equal(again.state, 'completed', JSON.stringify(again));
-    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'plan.md', 'playwright-state.json', 'story_context.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json']);
     const replaced = await s.ok('GET', url);
     assert.deepEqual([replaced.status, replaced.planVerified, replaced.problems], ['plan-saved', true, []]);
   });
@@ -3355,7 +3421,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     const v = await s.ok('GET', url);
     assert.deepEqual([v.status, v.canSavePlan, v.planVerified, v.executeReady, v.planMarkdown], ['plan-failed', true, false, false, null]);
     assert.match(v.lastError.message, /planner session failed/);
-    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'playwright-state.json', 'story_context.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'playwright-state.json']);
     mode.fail = false;
     assert.equal((await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId)).state, 'completed');
     assert.equal((await s.ok('GET', url)).status, 'plan-saved');
@@ -3459,7 +3525,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     assert.equal(done.state, 'completed', JSON.stringify(done));
     assert.deepEqual([done.result.status, done.result.phase, done.result.generation, done.result.run, done.result.report.state], ['completed', 'report', 'reused', 'completed', 'generated']);
     assert.equal(xmode.runs, 1);
-    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'plan.md', 'playwright-evidence', 'playwright-report.html', 'playwright-report.pdf', 'playwright-results.json', 'playwright-state.json', 'story_context.json', 'tests']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-evidence', 'playwright-report.html', 'playwright-report.pdf', 'playwright-results.json', 'playwright-state.json', 'tests']);
     assert.ok(done.logs.some((l: Json) => String(l.message).startsWith('[Execute] Step 1 of 3')));
     assert.ok(done.logs.some((l: Json) => String(l.message).startsWith('[Execute] Step 3 of 3')));
     assert.ok(!JSON.stringify(done).includes('Pat Typed'), 'the typed name is not in the job');

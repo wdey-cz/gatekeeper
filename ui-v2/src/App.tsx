@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Notice, PublishDialog } from './components';
 import { AppProvider, useApp, type Area } from './state';
 import { Execute } from './areas/Execute';
-import { Failures } from './areas/Failures';
+import { Results } from './areas/Results';
 import { PublishTab } from './areas/PublishTab';
 import { Generate } from './areas/Generate';
 import { Diagnostics, History, Resources, SettingsArea } from './areas/More';
@@ -12,7 +12,7 @@ import { Review } from './areas/Review';
 export { storyIdOf } from './state';
 
 const PRIMARY: Array<{ id: Area; label: string }> = [
-  { id: 'generate', label: 'Generate' }, { id: 'review', label: 'Review' }, { id: 'publish', label: 'Publish' }, { id: 'execute', label: 'Execute' }, { id: 'failures', label: 'Failures' },
+  { id: 'generate', label: 'Generate' }, { id: 'review', label: 'Review' }, { id: 'publish', label: 'Publish' }, { id: 'execute', label: 'Execute' }, { id: 'results', label: 'Results' },
 ];
 const SECONDARY: Array<{ id: Area; label: string }> = [{ id: 'resources', label: 'References' }, { id: 'history', label: 'History' }, { id: 'diagnostics', label: 'Diagnostics' }, { id: 'settings', label: 'Settings' }];
 
@@ -55,7 +55,7 @@ function Shell() {
         {settings && a.area === 'generate' && <Generate />}
         {settings && a.area === 'review' && <Review />}
         {settings && a.area === 'execute' && <Execute />}
-        {settings && a.area === 'failures' && <Failures />}
+        {settings && a.area === 'results' && <Results />}
         {settings && a.area === 'publish' && <PublishTab />}
         {settings && a.area === 'resources' && <Resources />}
         {settings && a.area === 'history' && <History />}
