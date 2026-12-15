@@ -3,7 +3,8 @@ import type { GatekeeperConfig } from '../config';
 import { resolveClaudeExecutable } from '../runtime/executable';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { applicationKnowledge, promptProjectContext } from '../../projects/context';
-import type { ExecutionStoryService } from './executionStory';
+import { storyStaleReason, type ExecutionStoryService } from './executionStory';
+import { executionKnowledge } from './projectKnowledge';
 import { featureCaseFacts, featureFilesBlock } from './gherkin';
 import { dataEnvName, FIXED_ENV_NAMES, urlEnvName, validateGeneration, type GenerationContext } from './generate';
 import { PlaywrightExecutionStore, type GeneratedTestFile } from './playwrightExecutionStore';
@@ -380,7 +381,7 @@ export class ExecutionPlaywrightGenerateService {
 
   constructor(
     private readonly config: GatekeeperConfig,
-    private readonly stories: Pick<ExecutionStoryService, 'read' | 'approvedCases' | 'environment'>,
+    private readonly stories: Pick<ExecutionStoryService, 'read' | 'approvedCases' | 'environment'> & Partial<Pick<ExecutionStoryService, 'referenceData'>>,
     private readonly deps: ExecutionGenerateDeps = {},
   ) {
     this.now = deps.now ?? (() => new Date());
@@ -431,7 +432,8 @@ export class ExecutionPlaywrightGenerateService {
       const planSha = this.store.readState(ids)?.plan?.sha256 ?? '';
       const story = this.stories.read(ids.storyId, ids.runId, ids.executionId);
       if (story.status !== 'complete') throw new Failure('story', 'The execution story is not saved.');
-      if (story.clarifications?.status.stale) throw new Failure('stale', story.clarifications.status.reason ?? 'Review answers changed after the execution story was made; create it again.');
+      const staleStory = storyStaleReason(story);
+      if (staleStory) throw new Failure('stale', staleStory);
       values = story.test_data_required.filter((d) => d.status === 'supplied' && d.value).map((d) => ({ name: d.name, value: d.value as string }));
       const environment = story.execution_story.environment;
       if (environment !== this.stories.environment()) throw new Failure('environment', 'The execution story names an environment that cannot be used.');
@@ -520,7 +522,7 @@ export class ExecutionPlaywrightGenerateService {
         };
       } else {
       say(`Generating tests for ${cases.length} approved case(s) (tool-less session)`);
-      const generatePrompt = playwrightGeneratePrompt(skillPath, ids.storyId, { context, plan: planText, ...(featureFiles ? { featureFiles } : {}), approvedCases, testData, automationInventory: { pageObjects: [], notes: ['No Page Objects are available in this workflow; use locators and the gk contract.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: story.clarifications?.context ?? null });
+      const generatePrompt = playwrightGeneratePrompt(skillPath, ids.storyId, { context, plan: planText, ...(featureFiles ? { featureFiles } : {}), approvedCases, testData, automationInventory: { pageObjects: [], notes: ['No Page Objects are available in this workflow; use locators and the gk contract.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: story.clarifications?.context ?? null, projectKnowledge: executionKnowledge(project), referenceData: this.stories.referenceData?.(ids.storyId, ids.runId, caseIds) ?? null });
       const generateSystem = playwrightGenerateSystemPrompt(ids.storyId, ids.runId, environment, caseIds, project.id, 1, planSha);
       dbg.write('prompt', { model: this.config.model, timeoutMs: this.config.timeoutMs, maxBudgetUsd: g.generateBudgetUsd, systemPrompt: generateSystem, prompt: generatePrompt });
       const outcome = await (this.deps.run ?? runClaude)({

@@ -14,6 +14,7 @@ import { playwrightGeneratePrompt, playwrightGenerateSystemPrompt } from './prom
 import { EXECUTE_SCHEMA_VERSION, PlaywrightGenerationOutput, playwrightGenerationJsonSchema, SPEC_PATH, type ExecuteState, type GenerationManifest } from './schema';
 import { planClarifications, planKnowledge, type PlanProgress } from './service';
 import { executionKnowledge } from './projectKnowledge';
+import { referenceDataFor } from './referenceData';
 import { ExecuteError, ExecuteStore } from './store';
 
 /**
@@ -295,7 +296,7 @@ export class PlaywrightGenerateService {
       const outcome = await (this.deps.run ?? runClaude)({
         executable: this.deps.executable ?? resolveClaudeExecutable(this.config.claudePath),
         cwd: this.config.repoRoot,
-        prompt: playwrightGeneratePrompt(skillPath, storyId, { context, plan: pre.planText, approvedCases, testData, automationInventory: { pageObjects, notes: ['Page Object hosts are not listed on purpose: addresses come from the environment variables.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: pre.clarifications, projectKnowledge: executionKnowledge(project) }),
+        prompt: playwrightGeneratePrompt(skillPath, storyId, { context, plan: pre.planText, approvedCases, testData, automationInventory: { pageObjects, notes: ['Page Object hosts are not listed on purpose: addresses come from the environment variables.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: pre.clarifications, projectKnowledge: executionKnowledge(project), referenceData: referenceDataFor(this.config, storyId, runId, pre.cases) }),
         appendSystemPrompt: playwrightGenerateSystemPrompt(storyId, runId, pre.state.environment ?? '', ids, project.id, approved.planRevision, approved.planSha256),
         jsonSchema: playwrightGenerationJsonSchema(),
         model: this.config.model,

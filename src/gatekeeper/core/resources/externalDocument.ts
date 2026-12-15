@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { hashOf } from '../publish/store';
 import { AdoApiError, type WikiModel, type WikiPageModel } from '../../../utils/ado/adoClient';
 import type { AdoTarget } from '../../../utils/ado/testManagementConfig';
-import { textProblems } from './checks';
+import { textProblems, withoutHashFields } from './checks';
 import { DOCUMENT_LIMITS, ExternalDocumentContent, type DocumentFormat, type DocumentSource, type SnapshotEntry } from './schema';
 import { DocumentReadError, markdownNotes, readDocument, SUPPORTED_EXTENSIONS } from './documents/readers';
 
@@ -36,7 +36,7 @@ export const DOCUMENT_ATTRIBUTION = 'Imported from an external document as suppl
 export type DocumentSourceKind = 'upload' | 'ado-wiki' | 'sharepoint' | 'onedrive';
 export interface DocumentSourceAvailability { source: DocumentSourceKind; label: string; available: boolean; reason: string | null }
 
-const FORMAT_LABEL: Record<DocumentFormat, string> = { txt: 'TXT', markdown: 'Markdown', pdf: 'PDF', docx: 'DOCX', xlsx: 'XLSX' };
+const FORMAT_LABEL: Record<DocumentFormat, string> = { txt: 'TXT', markdown: 'Markdown', pdf: 'PDF', docx: 'DOCX', xlsx: 'XLSX', json: 'JSON', zip: 'ZIP' };
 
 /** A display name from a client-supplied filename: the last path segment only, single line, bounded. Never a path. */
 export function safeDisplayName(raw: string): string {
@@ -74,10 +74,15 @@ const stableSource = (s: DocumentSource): Record<string, unknown> => {
 export const documentContentKey = (c: Pick<ExternalDocumentContent, 'document' | 'source' | 'text' | 'notes'>): string =>
   hashOf({ document: c.document, source: stableSource(c.source), text: c.text, notes: c.notes });
 
-/** The content checks over free text only (name, page path, document text). Labels only, never the value. */
+/**
+ * The content checks over free text only (name, page path, document text). Labels only, never the value. Owner decision
+ * (2026-12-14): e-mail addresses are allowed in document text (test data such as FHIR bundles carries them), and in uploaded
+ * JSON and ZIP documents hash values of hash-named fields are not treated as secrets (checks.ts).
+ */
 export function documentContentProblems(c: Pick<ExternalDocumentContent, 'document' | 'source' | 'text'>, storyId: number, allowTicketValues: boolean): string[] {
-  const fields = [c.document.name, c.text, ...(c.source.kind === 'ado-wiki' ? [c.source.wikiName, c.source.pagePath] : [c.source.fileName])];
-  return [...new Set(fields.flatMap((f) => textProblems(f, storyId, allowTicketValues)))];
+  const names = [c.document.name, ...(c.source.kind === 'ado-wiki' ? [c.source.wikiName, c.source.pagePath] : [c.source.fileName])];
+  const body = c.document.format === 'json' || c.document.format === 'zip' ? withoutHashFields(c.text) : c.text;
+  return [...new Set([...names.flatMap((f) => textProblems(f, storyId, allowTicketValues)), ...textProblems(body, storyId, allowTicketValues, { allowEmail: true })])];
 }
 
 /** A Wiki page must belong to the configured organization and project (an upload has no remote identity). */

@@ -105,8 +105,8 @@ function StoryPanel({ url, view, setView }: { url: string; view: ExecutionStoryV
         <div className="tile" data-testid="story-tile-features"><strong>{(view.features ?? []).length}</strong><span>Feature{(view.features ?? []).length === 1 ? '' : 's'} · {(view.features ?? []).reduce((n, f) => n + f.scenarios.length, 0)} scenario{(view.features ?? []).reduce((n, f) => n + f.scenarios.length, 0) === 1 ? '' : 's'}</span></div>
       </div>
       <div className="story-covers" data-testid="story-covered"><span className="muted small caps">Covers</span><div className="chips">{view.test_cases_covered.map((c) => <span key={c.test_case_id} className="chip mono" title={c.title}>{c.test_case_id}</span>)}</div></div>
-      {view.clarifications?.status.stale
-        ? <div data-testid="story-clarifications-stale"><Notice kind="warn">{view.clarifications.status.reason}</Notice></div>
+      {(view.knowledge?.stale || view.clarifications?.status.stale)
+        ? <div data-testid="story-clarifications-stale"><Notice kind="warn">{view.knowledge?.stale ? view.knowledge.reason : view.clarifications?.status.reason}</Notice></div>
         : view.clarifications && view.clarifications.status.items > 0
           && <p className="muted small" data-testid="story-clarifications">Made with {view.clarifications.status.items} Review answer{view.clarifications.status.items === 1 ? '' : 's'}: <span className="mono">{view.clarifications.status.gapIds.join(', ')}</span></p>}
 

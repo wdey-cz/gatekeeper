@@ -18,7 +18,7 @@ export class DocumentReadError extends Error {
 
 export interface DocumentReading { format: DocumentFormat; reader: string; text: string; notes: string[] }
 
-const EXTENSIONS: Record<string, DocumentFormat> = { '.txt': 'txt', '.md': 'markdown', '.markdown': 'markdown', '.pdf': 'pdf', '.docx': 'docx', '.xlsx': 'xlsx' };
+const EXTENSIONS: Record<string, DocumentFormat> = { '.txt': 'txt', '.md': 'markdown', '.markdown': 'markdown', '.pdf': 'pdf', '.docx': 'docx', '.xlsx': 'xlsx', '.json': 'json', '.zip': 'zip' };
 export const SUPPORTED_EXTENSIONS = Object.keys(EXTENSIONS);
 
 export function formatOfName(name: string): DocumentFormat | null {
@@ -49,12 +49,14 @@ export async function readDocument(bytes: Buffer, fileName: string, opts: { now?
   const isPdf = startsWith(bytes, PDF_SIG);
   const isZip = startsWith(bytes, ZIP_SIG);
   if (format === 'pdf' && !isPdf) throw new DocumentReadError('invalid', 'The file has a .pdf extension but is not a PDF document.');
-  if ((format === 'docx' || format === 'xlsx') && !isZip) throw new DocumentReadError('invalid', `The file has a .${format} extension but is not an Office Open XML document.`);
-  if ((format === 'txt' || format === 'markdown') && (isPdf || isZip)) throw new DocumentReadError('invalid', 'The file has a text extension but contains a binary document.');
+  if ((format === 'docx' || format === 'xlsx' || format === 'zip') && !isZip) throw new DocumentReadError('invalid', `The file has a .${format} extension but is not ${format === 'zip' ? 'a ZIP archive' : 'an Office Open XML document'}.`);
+  if ((format === 'txt' || format === 'markdown' || format === 'json') && (isPdf || isZip)) throw new DocumentReadError('invalid', 'The file has a text extension but contains a binary document.');
   if (format === 'txt' || format === 'markdown') return readText(bytes, format);
+  if (format === 'json') return readJson(bytes);
   if (format === 'pdf') return readPdf(bytes, clock);
   try {
     const zip = new ZipArchive(bytes);
+    if (format === 'zip') return readZip(zip, clock);
     return format === 'docx' ? readDocx(zip, clock) : readXlsx(zip, clock);
   } catch (error) {
     if (error instanceof ZipError) throw new DocumentReadError(error.code === 'limit' ? 'limit' : error.code === 'encrypted' ? 'encrypted' : 'invalid', error.message);
@@ -98,6 +100,81 @@ function readText(bytes: Buffer, format: 'txt' | 'markdown'): DocumentReading {
   const text = decodeText(bytes);
   if (!text.trim()) throw new DocumentReadError('unreadable', 'The document has no readable text.');
   return { format, reader: format === 'txt' ? 'text-1' : 'markdown-1', text, notes: format === 'markdown' ? markdownNotes(text) : [] };
+}
+
+// ---------------------------------------------------------------- JSON and ZIP
+
+/**
+ * Minified JSON: the whitespace between tokens is removed and nothing else changes (no value is parsed and written again, so
+ * numbers, key order and duplicate keys stay exactly as written). Refused when the text is not well-formed JSON.
+ */
+export function minifyJson(text: string, label = 'The file'): string {
+  try { JSON.parse(text); } catch { throw new DocumentReadError('invalid', `${label} is not valid JSON.`); }
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') { inString = true; out += ch; } else if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') out += ch;
+  }
+  return out;
+}
+
+const MINIFIED_NOTE = 'JSON is minified (whitespace between values removed); no value was changed.';
+
+function readJson(bytes: Buffer): DocumentReading {
+  const text = decodeText(bytes);
+  if (!text.trim()) throw new DocumentReadError('unreadable', 'The document has no readable text.');
+  return { format: 'json', reader: 'json-1', text: minifyJson(text), notes: [MINIFIED_NOTE] };
+}
+
+/** The heading line of each file read from a ZIP; `zipFiles` splits the text on it again. */
+export const ZIP_FILE_HEADING = '## File: ';
+const ZIP_TEXT = new Set(['.txt', '.md', '.markdown', '.csv']);
+
+/**
+ * A ZIP of JSON and text files: every .json file (minified) and .txt, .md and .csv file, in path order, each under its path.
+ * Other files, nested archives and folders are listed as skipped; nothing is extracted to disk and nothing is executed. The
+ * archive limits of the Office reader apply (entries, expanded size, compression ratio, integrity).
+ */
+function readZip(zip: ZipArchive, clock: Clock): DocumentReading {
+  const names = zip.names().filter((n) => !n.endsWith('/')).sort((a, b) => a.localeCompare(b));
+  if (names.length > DOCUMENT_LIMITS.maxZipFiles) throw new DocumentReadError('limit', `The archive has ${names.length} files; at most ${DOCUMENT_LIMITS.maxZipFiles} are read.`);
+  const parts: string[] = [];
+  const skipped: string[] = [];
+  let json = 0;
+  let plain = 0;
+  for (const name of names) {
+    clock.check();
+    const label = name.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 300);
+    const ext = path.extname(name).toLowerCase();
+    if (ext !== '.json' && !ZIP_TEXT.has(ext)) { skipped.push(label); continue; }
+    const body = decodeText(zip.read(name));
+    if (!body.trim()) { skipped.push(`${label} (empty)`); continue; }
+    if (ext === '.json') { parts.push(`${ZIP_FILE_HEADING}${label}\n${minifyJson(body, label)}`); json += 1; } else { parts.push(`${ZIP_FILE_HEADING}${label}\n${body.trim()}`); plain += 1; }
+  }
+  if (!parts.length) throw new DocumentReadError('unreadable', 'The archive has no JSON, TXT, Markdown or CSV files.');
+  const notes = [`${json + plain} file(s) read from the archive (${json} JSON, ${plain} text), each under its path.`];
+  if (json) notes.push(MINIFIED_NOTE);
+  if (skipped.length) notes.push(`Not read (only JSON, TXT, Markdown and CSV are): ${skipped.length > 20 ? `${skipped.slice(0, 20).join(', ')} and ${skipped.length - 20} more` : skipped.join(', ')}.`);
+  return { format: 'zip', reader: 'zip-1', text: parts.join('\n\n'), notes };
+}
+
+/** The files of a document read from a ZIP (path and text), from its text. Empty for any other text. */
+export function zipFiles(text: string): Array<{ path: string; text: string }> {
+  const out: Array<{ path: string; text: string }> = [];
+  const re = new RegExp(`^${ZIP_FILE_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(.+)$`, 'gm');
+  const marks = [...text.matchAll(re)];
+  marks.forEach((m, i) => {
+    const start = m.index! + m[0].length + 1;
+    const end = i + 1 < marks.length ? marks[i + 1].index! - 2 : text.length;
+    out.push({ path: m[1], text: text.slice(start, Math.max(start, end)) });
+  });
+  return out;
 }
 
 // ---------------------------------------------------------------- PDF (pdfjs-dist, text layer only)

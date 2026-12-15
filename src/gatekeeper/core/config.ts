@@ -83,6 +83,11 @@ export interface GenerationConfig {
    * source 3). Numeric identifiers are never refused for their length anywhere (owner decision 2026-12-12).
    */
   allowTicketValues: boolean;
+  /**
+   * GATEKEEPER_LARGE_CONTEXT (for a 1M-token model): reference documents reach analysis, design and review whole and the
+   * per-stage reference budget is larger (resources/schema.ts LARGE_CONTEXT_LIMITS). Absent or false: unchanged behaviour.
+   */
+  largeContext?: boolean;
 }
 
 export interface PublishConfig {
@@ -272,6 +277,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = proc
       maxFieldChars: intFromEnv(env, 'SM1_MAX_SOURCE_FIELD_CHARS', 20_000, 1_000, 200_000),
       maxPackChars: intFromEnv(env, 'SM1_MAX_SOURCE_PACK_CHARS', 400_000, 20_000, 2_000_000),
       allowTicketValues: boolFromEnv(env, 'SM1_ALLOW_TICKET_VALUES', false),
+      largeContext: boolFromEnv(env, 'SM1_LARGE_CONTEXT', false),
     },
     claudePath: env.SM1_CLAUDE_PATH?.trim() || undefined,
     model,

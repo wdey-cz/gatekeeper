@@ -6,6 +6,7 @@ test-results/
 .env.*
 !.env.example
 *.log
+sample_test_data_for_199909/
 # Browser (Playwright) artifacts and any older SM1 artifacts (requirements content; never commit)
 artifacts/
 .claude/settings.local.json

@@ -15,7 +15,7 @@ import { ExecutionPlanService } from '../execution/service';
 import { generateForStory } from '../pipeline';
 import { RegistryStore } from '../publish/registry';
 import { WorkspaceError, WorkspaceService } from '../publish/workspace';
-import { DocumentReadError, readDocument } from '../resources/documents/readers';
+import { DocumentReadError, readDocument, zipFiles } from '../resources/documents/readers';
 import { ZipArchive, ZipError } from '../resources/documents/zip';
 import {
   DOCUMENT_ATTRIBUTION, documentContentKey, documentSourceAvailability, DocumentSourceError, parseWikiReference, previewUpload, renderDocumentText,
@@ -237,6 +237,57 @@ describe('R.8B-B3 unsupported, malformed, encrypted and oversized documents are 
     assert.equal(long.previewSha256, null);
     assert.match(long.problems[0].message, /never truncated, split or summarized/);
     assert.ok(long.text!.endsWith('synthetic words '.repeat(2000)), 'the preview shows the whole text');
+  });
+});
+
+// ------------------------------------------------------------------ JSON and ZIP of JSON and text files
+
+describe('JSON and ZIP reference documents', () => {
+  it('minifies JSON without changing a value, and refuses JSON that is not well-formed', async () => {
+    const raw = '{\n  "n": 1.0,\n  "big": 12345678901234567890,\n  "e": 1e2,\n  "s": "keep  two  spaces\\n and \\"quotes\\"",\n  "dup": 1,\n  "dup": 2,\n  "list": [ 1, 2 ]\n}\n';
+    const r = await readDocument(Buffer.from(raw), 'bundle.json');
+    assert.equal(r.format, 'json');
+    assert.equal(r.text, '{"n":1.0,"big":12345678901234567890,"e":1e2,"s":"keep  two  spaces\\n and \\"quotes\\"","dup":1,"dup":2,"list":[1,2]}');
+    assert.match(r.notes.join(' '), /no value was changed/);
+    await assert.rejects(readDocument(Buffer.from('{"a": 1,}'), 'bad.json'), code('invalid', /not valid JSON/));
+    await assert.rejects(readDocument(zip([{ name: 'a.json', data: '{}' }]), 'packed.json'), code('invalid', /binary document/));
+  });
+
+  it('reads the JSON and text files of a ZIP under their paths, lists other files as not read, and refuses an archive with nothing to read', async () => {
+    const archive = zip([
+      { name: 'packages/', data: '' },
+      { name: 'packages/p-02/fhir-bundle.json', data: '{\n  "resourceType": "Bundle"\n}' },
+      { name: 'packages/p-01/create-request.json', data: '{ "visitId": "975100001" }' },
+      { name: 'notes.md', data: '# Notes\nSynthetic.' },
+      { name: 'ids.csv', data: 'visitId\n975100001\n' },
+      { name: 'image.png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+      { name: 'inner.zip', data: Buffer.from('PK') },
+    ]);
+    const r = await readDocument(archive, 'data.zip');
+    assert.equal(r.format, 'zip');
+    assert.deepEqual(zipFiles(r.text), [
+      { path: 'ids.csv', text: 'visitId\n975100001' },
+      { path: 'notes.md', text: '# Notes\nSynthetic.' },
+      { path: 'packages/p-01/create-request.json', text: '{"visitId":"975100001"}' },
+      { path: 'packages/p-02/fhir-bundle.json', text: '{"resourceType":"Bundle"}' },
+    ]);
+    assert.match(r.notes.join(' '), /4 file\(s\) read from the archive \(2 JSON, 2 text\)/);
+    assert.match(r.notes.join(' '), /Not read .*image\.png, inner\.zip/);
+    await assert.rejects(readDocument(zip([{ name: 'only.png', data: 'x' }]), 'none.zip'), code('unreadable', /no JSON, TXT, Markdown or CSV/));
+    await assert.rejects(readDocument(zip([{ name: 'a/b.json', data: '{"x":' }]), 'broken.zip'), code('invalid', /a\/b\.json is not valid JSON/));
+    await assert.rejects(readDocument(Buffer.from('not an archive'), 'fake.zip'), code('invalid', /not a ZIP archive/));
+    await assert.rejects(readDocument(zip([{ name: 'a.json', data: '{}', flags: 1 }]), 'locked.zip'), code('encrypted'));
+  });
+
+  it('allows e-mail addresses in document text and hashes in hash-named JSON fields; other secret-like values are still refused', async () => {
+    const env = docEnv();
+    const ok = await previewUpload('bundle.json', Buffer.from(JSON.stringify({ email: 'qa-user@example.com', merge: 'a'.repeat(39) + '1', commitSha: '0123456789abcdef'.repeat(4) })), { ...opts(env), allowLarge: true });
+    assert.equal(ok.storable, true, JSON.stringify(ok.problems));
+    const bad = await previewUpload('bundle.json', Buffer.from(JSON.stringify({ token: 'a'.repeat(39) + '1' })), { ...opts(env), allowLarge: true });
+    assert.equal(bad.storable, false);
+    assert.match(bad.problems[0].message, /long encoded secret-like string/);
+    const named = await previewUpload('qa-user@example.com.json', Buffer.from('{}'), { ...opts(env), allowLarge: true });
+    assert.equal(named.storable, false, 'the file name is still checked');
   });
 });
 

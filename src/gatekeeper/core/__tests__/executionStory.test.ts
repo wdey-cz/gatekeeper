@@ -155,7 +155,7 @@ describe('Create Execution Story: generation and the single artifact', () => {
       const file = JSON.parse(readFileSync(path.join(t.dir, r.executionId!, PLAN_FILE), 'utf8'));
       assert.deepEqual(Object.keys(file).sort(), [...FIVE, 'features'].sort());
       assert.equal(file.execution_story.instructions.length, 2, 'the instructions are kept');
-      assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)), [PLAN_FILE], 'no feature file is stored');
+      assert.deepEqual(readdirSync(path.join(t.dir, r.executionId!)).sort(), [PLAN_FILE, STORY_CONTEXT_FILE].sort(), 'no feature file is stored');
       const view = t.service.read(STORY, RUN_A, r.executionId!);
       assert.equal(view.features?.[0].scenarios.length, 2);
       const facts = featureCaseFacts(t.workspaces.read(STORY, RUN_A)!.cases.filter((c) => ['TC-001', 'TC-002'].includes(c.localCaseId)));

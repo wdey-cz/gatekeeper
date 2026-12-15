@@ -5,7 +5,7 @@ import { documentContentKey, documentContentProblems, documentIdentityProblem, d
 import { CHUNKER_VERSION, chunkText, type ChunkSpan } from '../documents/chunker';
 import { maxChunkCost, outlineChars } from '../documents/retrieve';
 import { RUN_ONLY_NUMERIC_IDS_ALLOWED, RunOnlyResourceStore } from '../runonly/store';
-import { canonicalStages, DOCUMENT_LIMITS, RESOURCE_LIMITS, type AdoSuiteContent, type ExternalDocumentContent, type ResourceStage, type SnapshotEntry, type SnapshotExclusion, type SnapshotScope } from '../schema';
+import { canonicalStages, DOCUMENT_LIMITS, LARGE_CONTEXT_LIMITS, RESOURCE_LIMITS, type AdoSuiteContent, type ExternalDocumentContent, type ResourceStage, type SnapshotEntry, type SnapshotExclusion, type SnapshotScope } from '../schema';
 import { ResourceError } from '../service';
 import type { LibraryResolution } from '../snapshot';
 import { previewLibraryDocument } from './documents';
@@ -130,7 +130,9 @@ export async function resolveReferenceResources(deps: ResolveDeps, storyId: numb
   const documentEntry = (c: Candidate, content: ExternalDocumentContent, allowIds = allow): void => {
     const problems = documentContentProblems(content, 0, allowIds);
     if (problems.length) { exclude(c.id, c.revision, `The document now fails the content checks (${problems.join(', ')}).`); return; }
-    if (renderDocumentText(content).length <= DOCUMENT_LIMITS.maxResourceChars) { entries.push(make(c, 'external-document', documentSnapshotSource(content), renderDocumentText(content))); return; }
+    // Large-context mode gives documents whole up to its limit; otherwise up to the per-resource limit.
+    const wholeChars = config.generation.largeContext ? LARGE_CONTEXT_LIMITS.wholeChars : DOCUMENT_LIMITS.maxResourceChars;
+    if (renderDocumentText(content).length <= wholeChars) { entries.push(make(c, 'external-document', documentSnapshotSource(content), renderDocumentText(content))); return; }
     // A large document is kept whole in the snapshot and mapped into consecutive hashed chunks; sessions get an outline and relevant chunks.
     if (content.text.length > DOCUMENT_LIMITS.maxChunkedChars) { exclude(c.id, c.revision, `The document has ${content.text.length} characters; at most ${DOCUMENT_LIMITS.maxChunkedChars} are supported, so it is not used.`); return; }
     let chunks: ChunkSpan[];
@@ -191,12 +193,13 @@ export async function resolveReferenceResources(deps: ResolveDeps, storyId: numb
     }
   }
 
+  const stageBudget = config.generation.largeContext ? LARGE_CONTEXT_LIMITS.stageChars : LIBRARY_RUN_LIMITS.maxStageChars;
   for (const s of stages) {
     const list = entries.filter((x) => x.stages.includes(s));
     // A chunked document counts what a session can receive: its outline, and (after analysis) at least its best chunk.
     const chars = list.reduce((n, x) => n + (x.chunked ? outlineChars(x) + (s === 'analysis' ? 0 : maxChunkCost(x)) : x.chars), 0);
-    if (list.length > LIBRARY_RUN_LIMITS.maxPerStage || chars > LIBRARY_RUN_LIMITS.maxStageChars) {
-      throw new ResourceError('limit', `The accepted reference resources for stage ${s} exceed the limits (${list.length} resources, ${chars} characters; at most ${LIBRARY_RUN_LIMITS.maxPerStage} and ${LIBRARY_RUN_LIMITS.maxStageChars}). Nothing was truncated, no run was created and no resource was changed; retire or reject entries and start again.`);
+    if (list.length > LIBRARY_RUN_LIMITS.maxPerStage || chars > stageBudget) {
+      throw new ResourceError('limit', `The accepted reference resources for stage ${s} exceed the limits (${list.length} resources, ${chars} characters; at most ${LIBRARY_RUN_LIMITS.maxPerStage} and ${stageBudget}${config.generation.largeContext ? '' : '; GATEKEEPER_LARGE_CONTEXT allows more with a 1M-token model'}). Nothing was truncated, no run was created and no resource was changed; retire or reject entries and start again.`);
     }
   }
   return { collectionRevision: collectionRevision !== null && collectionRevision > 0 ? collectionRevision : null, entries, excluded };

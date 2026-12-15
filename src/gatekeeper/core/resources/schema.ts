@@ -158,12 +158,24 @@ export const DOCUMENT_LIMITS = {
   maxNameChars: 200,
   /**
    * Library and run-only documents longer than maxResourceChars are accepted whole, up to this many characters of document
-   * text, and are given to sessions as chunks (outline plus relevant chunks). Never truncated: a longer document is refused.
+   * text, and are given to sessions as chunks (outline plus relevant chunks), or whole in large-context mode. Never truncated:
+   * a longer document is refused.
    */
-  maxChunkedChars: 300_000,
+  maxChunkedChars: 500_000,
+  /** ZIP uploads: files read from one archive (a .zip upload holds folders of JSON and text files). */
+  maxZipFiles: 1_000,
 } as const;
 
-export const DOCUMENT_FORMATS = ['txt', 'markdown', 'pdf', 'docx', 'xlsx'] as const;
+/**
+ * Large-context mode (GATEKEEPER_LARGE_CONTEXT=true, for a 1M-token model): analysis, design and review receive library and
+ * run-only documents whole up to `wholeChars` (rendered), and each stage may receive up to `stageChars` of reference text.
+ * Execution sessions receive the parts of the run's documents their approved cases refer to, up to `executionChars`.
+ * Without it, documents above maxResourceChars are chunked as before and the stage budget is maxStageChars.
+ */
+export const LARGE_CONTEXT_LIMITS = { wholeChars: 510_000, stageChars: 600_000, executionChars: 150_000 } as const;
+export const EXECUTION_REFERENCE_CHARS = 48_000;
+
+export const DOCUMENT_FORMATS = ['txt', 'markdown', 'pdf', 'docx', 'xlsx', 'json', 'zip'] as const;
 export type DocumentFormat = (typeof DOCUMENT_FORMATS)[number];
 
 /** A local upload: only a sanitized display name and the original file's hash are kept (never a path or the file). */

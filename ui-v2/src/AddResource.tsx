@@ -64,7 +64,7 @@ export function AddResource({ withStages, busy, onAdd }: { withStages: boolean; 
         <span className="muted small">Links are listed as text only. They are never opened or fetched.</span>
       </div>}
       {kind === 'document' && <div className="stack">
-        <label>File (TXT, Markdown, PDF, DOCX or XLSX)<input type="file" accept=".txt,.md,.pdf,.docx,.xlsx" onChange={(e) => { setFile(e.target.files?.[0] ?? null); setPreview(null); setError(null); }} /></label>
+        <label>File (TXT, Markdown, PDF, DOCX, XLSX, JSON or ZIP of JSON and text files)<input type="file" accept=".txt,.md,.pdf,.docx,.xlsx,.json,.zip" onChange={(e) => { setFile(e.target.files?.[0] ?? null); setPreview(null); setError(null); }} /></label>
         <div><button type="button" className="secondary" disabled={!file || working || busy} onClick={() => void doPreview()}>Preview (stores nothing)</button></div>
         {preview && (preview.p.storable
           ? <Notice>Read {preview.p.chars.toLocaleString()} characters. Check the preview, then add it. Only exactly this content can be saved.</Notice>

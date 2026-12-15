@@ -329,11 +329,11 @@ describe('run-only resources across runs (Stage 3 completion)', () => {
 
   it('a document keeps its original and is refused whole beyond the chunking limit, with a clear message and nothing stored', async () => {
     const e = setup();
-    const huge = `${'Synthetic paragraph about widgets. '.repeat(9500)}\n`; // about 332,500 characters, under the 1 MiB upload bound
+    const huge = `${'Synthetic paragraph about widgets. '.repeat(15_000)}\n`; // about 525,000 characters, under the 1 MiB upload bound
     const bytes = Buffer.from(huge);
     const p = await previewLibraryDocument('Huge.txt', bytes, { allowTicketValues: false });
     assert.equal(p.storable, false);
-    assert.match(p.problems.map((x) => x.message).join(' '), /at most 300000.*never truncated/);
+    assert.match(p.problems.map((x) => x.message).join(' '), /at most 500000.*never truncated/);
     await assert.rejects(e.runOnly.add(STORY, AUTHOR, { type: 'document', name: 'Huge.txt', bytes, expectedPreviewSha256: p.previewSha256 ?? 'a'.repeat(64) }));
     assert.deepEqual(e.runOnly.view(STORY, AUTHOR).resources, [], 'nothing was stored in part');
     await assert.rejects(e.runOnly.add(STORY, AUTHOR, { type: 'document', name: 'Big.txt', bytes: Buffer.alloc(1_048_577, 97), expectedPreviewSha256: 'a'.repeat(64) }), /at most 1048576 bytes/);
@@ -450,6 +450,21 @@ describe('large documents in a run (chunking and retrieval)', () => {
     const inherited = ctx.inherited!.resources[0];
     assert.equal(inherited.text, evidenceEntries(snap, 'generation')[0].text);
     assert.ok(inherited.chars < 48_000 && snap.resources[0].chars > 100_000);
+  });
+
+  it('in large-context mode the same document is given whole to every stage (no chunk map), within the larger stage budget', async () => {
+    const e = setup();
+    const id = await addBig(e);
+    const large = { ...e.deps, config: { ...e.config, generation: { ...e.config.generation, largeContext: true } } };
+    const res = await resolveReferenceResources(large, STORY, [...ALL], { library: false, runOnly: true });
+    const entry = res.entries[0];
+    assert.equal(entry.resourceId, id);
+    assert.equal(entry.chunked, undefined);
+    assert.ok(entry.text.endsWith(big()) && entry.chars > 100_000);
+    assert.match(entry.text, /The whole document is included; nothing was selected/);
+    const { s, r } = await designRun(e, res);
+    assert.equal(r.status, 'complete', r.statusReasons.join('; '));
+    for (const req of s.requests.slice(1)) assert.ok(String(req.prompt).includes(relevant), `${req.session?.stage} receives the whole document`);
   });
 
   it('refuses the run when outlines and the best chunks cannot fit, and leaves the resources alone', async () => {

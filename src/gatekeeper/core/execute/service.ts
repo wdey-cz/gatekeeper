@@ -18,6 +18,7 @@ import { textProblems } from '../resources/checks';
 import type { ReviewService } from '../review/service';
 import { bindingOf, clarificationStatus, projectClarifications, type ClarificationContext, type ClarificationStatus } from '../review/clarifications';
 import { executionKnowledge, knowledgeBinding, knowledgeStatus, type KnowledgeStatus } from './projectKnowledge';
+import { referenceDataFor } from './referenceData';
 import { BROWSER_TOOL_PREFIX, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { applicationKnowledge, applicationOf, environmentChoices, ProjectError, projectEnvironment, promptProjectContext } from '../../projects/context';
 import { playwrightPlanPrompt, playwrightPlanSystemPrompt, type PlaywrightPlanBlocks } from './prompt';
@@ -301,6 +302,7 @@ export class PlaywrightPlanService {
     // The Review answers that apply to these cases, frozen for this attempt: the planner receives exactly these and the plan binds their digest.
     const clarifications = projectClarifications(this.review.agentContext(storyId, runId), caseIds);
     const knowledge = executionKnowledge(project);
+    const referenceData = referenceDataFor(this.config, storyId, runId, cases);
 
     const startedAt = this.now();
     const attemptId = await this.store.mutate(storyId, runId, () => {
@@ -345,7 +347,7 @@ export class PlaywrightPlanService {
         hooks: { step, signIn: (s) => { att = { ...att, signIn: s }; persist(); }, session: (s) => { att = { ...att, session: summarize(s) }; persist(); } },
         blocks: (applications) => ({
           context: { storyId, generationRunId: runId, environment, browser: project.browserChannel, applications },
-          approvedCases, testData, project: promptProjectContext(project, 'planning'), applicationKnowledge: applicationKnowledge(project), clarifications, projectKnowledge: knowledge,
+          approvedCases, testData, project: promptProjectContext(project, 'planning'),           applicationKnowledge: applicationKnowledge(project), clarifications, projectKnowledge: knowledge, referenceData,
         }),
       });
 

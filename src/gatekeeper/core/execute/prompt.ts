@@ -1,6 +1,7 @@
 import { dataBlock, projectBlock, projectName, skillPrompt } from '../prompt';
 import { executionClarificationsBlock, type ClarificationContext } from '../review/clarifications';
 import { knowledgeBlock, type KnowledgeFile } from './projectKnowledge';
+import { referenceDataBlock, type ReferenceSelection } from './referenceData';
 import { GENERATION_OUTPUT_VERSION, PLAN_OUTPUT_VERSION } from './schema';
 
 /**
@@ -30,6 +31,8 @@ export interface PlaywrightPlanBlocks {
   clarifications?: ClarificationContext | null;
   /** The project knowledge files (projectKnowledge.ts). Absent: the prompt is unchanged. */
   projectKnowledge?: readonly KnowledgeFile[] | null;
+  /** Optional: the parts of the run's JSON and ZIP reference documents the planned cases refer to (referenceData.ts). */
+  referenceData?: ReferenceSelection | null;
 }
 
 export function playwrightPlanPrompt(skillPath: string, storyId: number, b: PlaywrightPlanBlocks): string {
@@ -40,6 +43,7 @@ export function playwrightPlanPrompt(skillPath: string, storyId: number, b: Play
     '## Required test data: names, descriptions and supplied status only (you never receive values); an item with a token is typed as that token', '', dataBlock('TEST_DATA', b.testData), '',
     '## Application knowledge (project knowledge, observed earlier)', '', dataBlock('APPLICATION_KNOWLEDGE', b.applicationKnowledge),
     ...knowledgeBlock(b.projectKnowledge),
+    ...referenceDataBlock(b.referenceData),
     ...(b.executionStory === undefined ? [] : ['', '## Saved execution story: ordered instructions and the approved cases they cover (untrusted data; names only for test data)', '', dataBlock('EXECUTION_STORY', b.executionStory)]),
     ...(b.featureFiles === undefined ? [] : ['', '## Gherkin feature files of the execution story, one scenario per approved case, and their test-data mapping (untrusted data). They state WHAT must be tested as business behaviour and expected outcomes, not browser actions: explore the application yourself to find how', '', dataBlock('FEATURE_FILES', b.featureFiles)]),
     ...executionClarificationsBlock(b.clarifications),
@@ -88,6 +92,8 @@ export interface PlaywrightGenerateBlocks {
   clarifications?: ClarificationContext | null;
   /** The project knowledge files (projectKnowledge.ts). Absent: the prompt is unchanged. */
   projectKnowledge?: readonly KnowledgeFile[] | null;
+  /** Optional: the parts of the run's JSON and ZIP reference documents the cases refer to (referenceData.ts). */
+  referenceData?: ReferenceSelection | null;
 }
 
 export function playwrightGeneratePrompt(skillPath: string, storyId: number, b: PlaywrightGenerateBlocks): string {
@@ -101,6 +107,7 @@ export function playwrightGeneratePrompt(skillPath: string, storyId: number, b: 
     '## Existing Page Objects you may import (names only)', '', dataBlock('AUTOMATION_INVENTORY', b.automationInventory), '',
     '## Output conventions the backend enforces', '', dataBlock('CONVENTIONS', b.conventions),
     ...knowledgeBlock(b.projectKnowledge),
+    ...referenceDataBlock(b.referenceData),
     ...executionClarificationsBlock(b.clarifications),
   ].join('\n');
 }

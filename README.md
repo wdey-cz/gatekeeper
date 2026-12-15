@@ -187,7 +187,7 @@ An existing ADO test suite resource is created like this:
 Retrieval is read-only and bounded. The backend stores exactly the content you reviewed, with its provenance (plan, suite path, case IDs and revisions, retrieval time). It refuses incomplete content, such as shared steps, parameters or missing cases. Refreshing is explicit, and changed content becomes a new revision that needs review. Such a resource is shown as "Retrieved from an existing Azure DevOps test suite as supplementary context. Not independently verified as coverage of this story." It never becomes existing coverage, and its steps never become approved execution actions. Details: [docs/gatekeeper/R8B_B2_IMPLEMENTATION.md](docs/gatekeeper/R8B_B2_IMPLEMENTATION.md). It is mock-tested only, not live-verified.
 
 An external document resource is one whole document. It comes from one of two sources:
-- an uploaded TXT, Markdown, PDF, DOCX or XLSX file of up to 1 MiB;
+- an uploaded TXT, Markdown, PDF, DOCX, XLSX or JSON file, or a ZIP of JSON and text files, of up to 1 MiB;
 - one page of an Azure DevOps Wiki in the configured project, identified by the wiki and a page ID or path. A pasted Wiki link is used only as an identifier and is never opened.
 
 You create one like this:

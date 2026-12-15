@@ -19,6 +19,7 @@ import { suppliedToken, maskSupplied } from '../execution/supplied';
 import { dataBlock, skillPrompt } from '../prompt';
 import { executionClarificationsBlock } from '../review/clarifications';
 import { executionKnowledge, knowledgeBlock } from './projectKnowledge';
+import { referenceDataBlock } from './referenceData';
 import { assertRunId, assertStoryId, readJsonIfExists, within, writeJsonAtomic } from '../publish/store';
 import { chromiumPdf, type PdfRenderer } from '../report/pdf';
 import { BROWSER_TOOL_PREFIX, runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
@@ -190,7 +191,7 @@ export class ExecutionStoryRunService {
   private readonly now: () => Date;
   private readonly sleep: (ms: number) => Promise<void>;
 
-  constructor(private readonly config: GatekeeperConfig, private readonly stories: Pick<ExecutionStoryService, 'read' | 'environment'>, private readonly deps: StoryRunDeps = {}) {
+  constructor(private readonly config: GatekeeperConfig, private readonly stories: Pick<ExecutionStoryService, 'read' | 'environment'> & Partial<Pick<ExecutionStoryService, 'referenceData'>>, private readonly deps: StoryRunDeps = {}) {
     this.now = deps.now ?? (() => new Date());
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
@@ -285,6 +286,8 @@ export class ExecutionStoryRunService {
       // The Review answers the story was made with (verified current by preflight) and the project knowledge (verified against its hashes).
       const clarificationBlock = executionClarificationsBlock(story.clarifications?.context).join('\n').trim();
       const knowledgeText = knowledgeBlock(executionKnowledge(project)).join('\n').trim();
+      const reference = this.stories.referenceData?.(storyId, runId, story.test_cases_covered.map((c) => c.test_case_id)) ?? null;
+      const referenceText = referenceDataBlock(reference).join('\n').trim();
       mkdirSync(path.dirname(file), { recursive: true });
       // Every run starts with a fresh, empty log: the previous run's log is replaced (not kept), only now that the story is verified and the run
       // really starts. The empty file is written beside the log and renamed over it, so a failure leaves the earlier log whole.
@@ -299,6 +302,7 @@ export class ExecutionStoryRunService {
       log(`Environment: ${story.execution_story.environment}. Browser: Microsoft Edge. Sign-in: automatic.`);
       if (story.clarifications?.context?.items.length) log(`Review clarifications given to the session: ${story.clarifications.context.items.map((i) => i.gapId).join(', ')}.`);
       log(`Project knowledge given to the session: ${this.config.project.knowledge.execution.concat(this.config.project.knowledge.analysis).map((k) => k.path).filter((p, i, a) => a.indexOf(p) === i).join(', ') || 'none'}.`);
+      if (reference) log(`Reference data given to the session: ${reference.documents.map((d) => `${d.parts.length} of ${d.units} part(s) of "${d.title}" (${d.parts.map((p) => p.unit).slice(0, 8).join(', ')}${d.parts.length > 8 ? ', …' : ''})`).join('; ')}.`);
       log('Data policy: only the supplied test data of this story may be created, changed or deleted; everything else is read-only. Restoration is not implemented: changed or deleted records may not be recoverable.');
       const environment = this.stories.environment();
       const items = story.test_data_required.filter((d) => d.kind === 'identifier' && d.status === 'supplied' && d.value);
@@ -460,6 +464,7 @@ export class ExecutionStoryRunService {
             dataBlock('PROJECT', promptProjectContext(project, 'execution')),
             dataBlock('APPLICATION_KNOWLEDGE', applicationKnowledge(project)),
             ...(knowledgeText ? [knowledgeText] : []),
+            ...(referenceText ? [referenceText] : []),
             ...(clarificationBlock ? [clarificationBlock] : []),
           ].join('\n\n'),
           schema: storyRunReportJsonSchema(),

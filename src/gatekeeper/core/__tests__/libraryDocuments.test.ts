@@ -44,13 +44,13 @@ describe('library documents: reading', () => {
     await assert.rejects(previewLibraryDocument('notes.txt:hidden', Buffer.from('x'), OPTS), refused());
   });
 
-  it('reports content-check failures as not storable, naming labels only', async () => {
-    for (const text of ['password: hunter2hunter2\n', 'Contact synthetic.person@example.com for access.\n', 'Call 555-123-4567 for access.\n']) {
+  it('reports content-check failures as not storable, naming labels only; e-mail addresses in document text are allowed (owner decision 2026-12-14)', async () => {
+    for (const text of ['password: hunter2hunter2\n', 'Call 555-123-4567 for access.\n']) {
       const p = await previewLibraryDocument('data.txt', Buffer.from(text), OPTS);
       assert.equal(p.storable, false, text);
       assert.equal(JSON.stringify(p.problems).includes('hunter2'), false);
-      assert.equal(JSON.stringify(p.problems).includes('synthetic.person'), false);
     }
+    assert.equal((await previewLibraryDocument('data.txt', Buffer.from('Contact synthetic.person@example.com for access.\n'), OPTS)).storable, true);
   });
 
   it('keeps numeric identifiers of any length in a document (owner decision 2026-12-12)', async () => {

@@ -3092,7 +3092,7 @@ describe('Execute: Create Execution Story routes', () => {
 
     const saved = await s.ok('PUT', `${base}/${id}/data`, { values: [{ name: 'Visit ID', value: 'MRN: SEED-881841619 Visit ID: 975179093' }] });
     assert.equal(saved.status, 'complete');
-    assert.deepEqual(readdirSync(path.join(dir, id)), ['execution_plan.json']);
+    assert.deepEqual(readdirSync(path.join(dir, id)).sort(), ['execution_plan.json', 'story_context.json']);
     const file = JSON.parse(readFileSync(path.join(dir, id, 'execution_plan.json'), 'utf8'));
     assert.deepEqual(Object.keys(file).sort(), ['execution_story', 'test_cases_covered', 'test_data_required', 'time_taken', 'tokens_used']);
     assert.equal(file.test_data_required[0].value, 'MRN: SEED-881841619 Visit ID: 975179093');
@@ -3146,7 +3146,7 @@ describe('Execute: Create Execution Story routes', () => {
 
     // read-only: nothing was written, the canonical story is unchanged, and edits to a download cannot reach it
     assert.equal(readFileSync(file, 'utf8'), before);
-    assert.deepEqual(readdirSync(dir), ['execution_plan.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['execution_plan.json', 'story_context.json']);
 
     // strict names and the usual protections
     for (const p of ['features/..%2Fexecution_plan.feature', 'features/Evidence.feature', 'features/evidence-highlights.txt', 'features/test-data/evidence-highlights.feature']) assert.ok((await s.raw('GET', `${base}/${id}/${p}`)).status >= 400, p);
@@ -3243,7 +3243,7 @@ describe('Execute: run the saved execution story routes', () => {
     assert.deepEqual(rest.lines, log.lines.slice(2));
     assert.equal((await s.raw('GET', `${base}/${id}/log?from=-1`)).status, 200, 'a bad offset is read as 0');
     const dir = path.join(s.config.artifactRoot, String(STORY), RUN_A, 'execute', id);
-    assert.deepEqual(readdirSync(dir).sort(), ['execution-report.html', 'execution-report.pdf', 'execution-results.json', 'execution.log', 'execution_plan.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['execution-report.html', 'execution-report.pdf', 'execution-results.json', 'execution.log', 'execution_plan.json', 'story_context.json']);
     assert.deepEqual(log.reports, { html: true, pdf: true });
     const dl = `${base}/${id}/execution-report`;
     const html = await s.raw('GET', `${dl}.html`);
@@ -3381,7 +3381,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     assert.deepEqual([after.status, after.planVerified, after.canSavePlan, after.stale, after.executeReady, after.problems], ['plan-saved', true, true, false, true, []], 'the backend now reports Execute ready: the fixture has a saved story, a verified plan and an automated sign-in');
     assert.match(after.planMarkdown, /Expected \[TC-001\.S2\]/);
     assert.doesNotMatch(after.planMarkdown, /MODEL WORDING/);
-    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json', 'story_context.json']);
     assert.deepEqual(readdirSync(path.join(dir, '..')).filter((n) => !n.startsWith('ES')), [], 'no run-level planner artifacts');
     const text = JSON.stringify([after, done, readFileSync(path.join(dir, 'plan.md'), 'utf8'), readFileSync(path.join(dir, 'playwright-state.json'), 'utf8')]);
     for (const secret of [VALUE, 'Zq7!synthetic-pass-9', 'qa.automation@example.org']) assert.ok(!text.includes(secret), 'no supplied value or credential in the response, plan or state');
@@ -3391,7 +3391,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     // A valid plan can be replaced: Save Plan explores again and replaces plan.md; nothing else in the folder changes.
     const again = await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId);
     assert.equal(again.state, 'completed', JSON.stringify(again));
-    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-state.json', 'story_context.json']);
     const replaced = await s.ok('GET', url);
     assert.deepEqual([replaced.status, replaced.planVerified, replaced.problems], ['plan-saved', true, []]);
   });
@@ -3421,7 +3421,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     const v = await s.ok('GET', url);
     assert.deepEqual([v.status, v.canSavePlan, v.planVerified, v.executeReady, v.planMarkdown], ['plan-failed', true, false, false, null]);
     assert.match(v.lastError.message, /planner session failed/);
-    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'playwright-state.json']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'playwright-state.json', 'story_context.json']);
     mode.fail = false;
     assert.equal((await s.waitJob((await s.ok('POST', `${url}/plan`, {})).jobId)).state, 'completed');
     assert.equal((await s.ok('GET', url)).status, 'plan-saved');
@@ -3563,7 +3563,7 @@ describe('V2 Save Plan routes (Playwright planner for a saved execution story)',
     assert.equal(done.state, 'completed', JSON.stringify(done));
     assert.deepEqual([done.result.status, done.result.phase, done.result.generation, done.result.run, done.result.report.state], ['completed', 'report', 'reused', 'completed', 'generated']);
     assert.equal(xmode.runs, 1);
-    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-evidence', 'playwright-report.html', 'playwright-report.pdf', 'playwright-results.json', 'playwright-state.json', 'tests']);
+    assert.deepEqual(readdirSync(dir).sort(), ['debug', 'execution_plan.json', 'plan.md', 'playwright-evidence', 'playwright-report.html', 'playwright-report.pdf', 'playwright-results.json', 'playwright-state.json', 'story_context.json', 'tests']);
     assert.ok(done.logs.some((l: Json) => String(l.message).startsWith('[Execute] Step 1 of 3')));
     assert.ok(done.logs.some((l: Json) => String(l.message).startsWith('[Execute] Step 3 of 3')));
     assert.ok(!JSON.stringify(done).includes('Pat Typed'), 'the typed name is not in the job');
