@@ -1,7 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { get, post, runUrl, type Analysis, type ItemView, type SourceView, type ValidationIssue, type WorkspaceView } from '../api';
 import { useApp, JobPanel } from '../App';
-import { TestResources } from './TestResources';
 import { Badge, Empty, ErrorBox, Json, KV, List, Notice, Section, Spinner, Status, Text, useAction, useLoad } from '../components';
 
 type Statement = Analysis['businessObjective'];
@@ -61,7 +60,7 @@ export function AnalyzeTab() {
         <span className="muted small">Runs the read-only analysis session and creates a new run; existing runs are never changed.</span>
       </div>
       {activeJob && activeJob.storyId === storyId && <JobPanel job={activeJob} />}
-      <TestResources context="analyze" />
+      <p className="muted small">Supporting test resources are managed in the Generate Test Cases tab; they are shared by analysis, generation and execution planning.</p>
       {!runId && <Empty>No run selected. Start an analysis to create one.</Empty>}
 
       {runId && <div className="grid2 analyze">
@@ -149,7 +148,7 @@ function Clarifications({ ws, reload }: { ws: WorkspaceView | null; reload: () =
   const [text, setText] = useState('');
   const [relatesTo, setRelatesTo] = useState('');
   const act = useAction();
-  if (!ws) return <Section title="Clarifications"><p className="muted">Clarifications are recorded in the review workspace, which exists once test cases are generated and the workspace is created (Generate tab). They never change the source data.</p></Section>;
+  if (!ws) return <Section title="Clarifications"><p className="muted">Clarifications are recorded in the review workspace, which exists once test cases are generated and the workspace is created (Generate Test Cases tab). They never change the source data.</p></Section>;
   const add = () => act.run(async () => {
     await post(`${runUrl(storyId!, runId!)}/workspace/clarifications`, { expectedRevision: ws.workspace.revision, text, relatesTo: relatesTo.trim() || null });
     setText(''); setRelatesTo(''); reload(); bump();

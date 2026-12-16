@@ -9,6 +9,8 @@ import { ATTEMPT_ID, type Attempt, type CaseResult } from '../execution/results'
 import { EXECUTION_ID, ExecutionPlan } from '../execution/schema';
 import { ExecutionPlanService, type ExecutionKey } from '../execution/service';
 import { RegistryStore, type RegistryEntry } from '../publish/registry';
+import { assumptionNotesReader, readAssumptionContext } from '../publish/assumptions';
+import { assumptionAnswerText, type AssumptionNote } from '../review/derive';
 import { listRuns, readRunView, type RunView } from '../publish/runs';
 import { assertRunId, assertStoryId, readJsonIfExists, StoreError, within } from '../publish/store';
 import { WorkspaceService, type FindingRecord, type Workspace } from '../publish/workspace';
@@ -96,7 +98,8 @@ const resourceEntry = (e: SnapshotEntry): ResourceEntryPart => {
   const source = s.kind === 'manual-instruction' ? 'Manual instruction (reviewed)'
     : s.kind === 'project-knowledge' ? `Registered project knowledge reference ${s.path} (sha256 ${s.sha256.slice(0, 12)})`
       : s.kind === 'ado-suite' ? `Azure DevOps test suite ${s.suiteId} of plan ${s.planId}, ${s.cases.length} case(s), retrieved ${s.retrievedAt}`
-        : `External document (${s.format}), read with ${s.reader}`;
+        : s.kind === 'reference-link' ? 'Reference link (listed only, never fetched)'
+          : `External document (${s.format}), read with ${s.reader}`;
   return { resourceId: e.resourceId, type: e.type, title: e.title, revision: e.revision, stages: [...e.stages], source, contentSha256: e.contentSha256 };
 };
 
@@ -181,7 +184,7 @@ export function collectReport(input: CollectInput): ReportModel {
       acceptanceCriteria: rootItem.acceptanceCriteria ? clean(rootItem.acceptanceCriteria.text) : null,
       related: (run.dossier?.items ?? []).filter((i) => i.id !== scope.storyId && i.role !== 'root').map((i) => ({ id: i.id, type: i.type, title: i.title ? clean(i.title) : null, relationship: `${i.role}${i.discoveryPath ? ` (${clean(i.discoveryPath)})` : ''}` })),
     },
-  } : unavailable(run.tampered.includes('discovery.json') ? 'invalid' : 'not-available', run.tampered.includes('discovery.json') ? 'The discovery record does not match its manifest hash and was withheld.' : 'No discovery record is available for this run.');
+  } : unavailable(run.tampered.includes('fetch') ? 'invalid' : 'not-available', run.tampered.includes('fetch') ? 'The discovery record does not match its manifest hash and was withheld.' : 'No discovery record is available for this run.');
 
   const a = run.analysis;
   const analysis: Section<{ value: AnalysisPart }> = a ? {
@@ -195,13 +198,13 @@ export function collectReport(input: CollectInput): ReportModel {
       existingCoverage: a.existingCoverage.map((x) => ({ testCaseId: x.testCaseId, title: clean(x.title), relationship: clean(x.relationship), assessment: clean(x.assessment) })),
       retrievalNotes: cleanAll(a.retrievalNotes),
     },
-  } : unavailable(run.tampered.includes('analysis.json') ? 'invalid' : 'not-available', run.tampered.includes('analysis.json') ? 'The analysis record does not match its manifest hash and was withheld.' : run.problems.some((p) => p.startsWith('analysis')) ? 'The analysis record does not match its schema.' : 'No requirement analysis is recorded for this run.');
+  } : unavailable(run.tampered.includes('plan') ? 'invalid' : 'not-available', run.tampered.includes('plan') ? 'The analysis record does not match its manifest hash and was withheld.' : run.problems.some((p) => p.includes('plan')) ? 'The analysis record does not match its schema.' : 'No requirement analysis is recorded for this run.');
 
   // ---------------------------------------------------------------- coverage (as recorded; never recomputed)
   const isGenerate = (run.manifest as Record<string, unknown>).stage === 'generate';
   let coverage: Section<{ value: CoveragePart }>;
   if (run.coverage === null || run.coverage === undefined) {
-    coverage = run.tampered.includes('coverage.json') ? unavailable('invalid', 'The coverage record does not match its manifest hash and was withheld.')
+    coverage = run.tampered.includes('test_generation') ? unavailable('invalid', 'The coverage record does not match its manifest hash and was withheld.')
       : unavailable(isGenerate ? 'not-available' : 'not-performed', isGenerate ? 'No coverage record is available for this run.' : 'Not performed: this is an analysis-only run (no test design).');
   } else {
     const c = CoverageRecord.safeParse(run.coverage);
@@ -216,7 +219,7 @@ export function collectReport(input: CollectInput): ReportModel {
   }
 
   // ---------------------------------------------------------------- supplementary resources (frozen snapshot, never the current collection)
-  const snap = readRunSnapshot(root, scope.storyId, scope.runId, run.manifest as Record<string, unknown>);
+  const snap = readRunSnapshot(root, scope.storyId, scope.runId);
   if (snap.problem) issues.push(`Resource snapshot: ${snap.problem}`);
   const ctx = planDoc?.resourceContext ?? null;
   const knowledge: ResourcesPart['knowledge'] = [];
@@ -241,6 +244,15 @@ export function collectReport(input: CollectInput): ReportModel {
   if (run.design) {
     const generated = run.design.testCases;
     const ids = [...new Set([...generated.map((c) => c.localCaseId), ...(ws?.cases.map((c) => c.localCaseId) ?? [])])].sort();
+    // Each assumption with its Review answer (the publication wording). If the Review record cannot be read, the assumptions are listed as written.
+    let notesOf: ((localCaseId: string, deps: readonly string[]) => AssumptionNote[]) | null = null;
+    if ([...generated, ...(ws?.cases.map((c) => c.case) ?? [])].some((c) => c.assumptionDependencies.length > 0)) {
+      try {
+        const ctx = readAssumptionContext(config, workspaces, scope.storyId, scope.runId);
+        notesOf = assumptionNotesReader(() => ctx);
+      } catch (e) { issues.push(`The assumption answers recorded in Review cannot be read, so assumptions are listed without answers: ${short(e)}`); }
+    }
+    const assumptionLines = (id: string, deps: string[]): string[] => (notesOf ? notesOf(id, deps).map((n) => `${clean(n.text).trim()} (Answer: ${clean(assumptionAnswerText(n)).trim()})`) : cleanAll(deps));
     const cases: DesignCasePart[] = ids.map((id) => {
       const wc = ws?.cases.find((c) => c.localCaseId === id) ?? null;
       const tc = wc?.case ?? generated.find((c) => c.localCaseId === id)!;
@@ -253,7 +265,7 @@ export function collectReport(input: CollectInput): ReportModel {
         localCaseId: id, title: clean(tc.title), objective: clean(tc.objective), disposition: tc.disposition, existingTestCaseIds: tc.existingTestCaseIds, requirementIds: tc.requirementIds, scenarioIds: tc.scenarioIds,
         priority: tc.priority, preconditions: cleanAll(tc.preconditions),
         testData: tc.testData.map((d) => ({ name: clean(d.name), description: clean(d.description), source: d.source, value: d.value && /^<[^<>]+>$/.test(d.value.trim()) ? d.value : null })),
-        steps: tc.steps.map((s) => ({ action: clean(s.action), expected: clean(s.expectedResult) })), assumptions: cleanAll(tc.assumptionDependencies), blockers: cleanAll(tc.blockers), feasibilityNotes: clean(tc.feasibilityNotes),
+        steps: tc.steps.map((s) => ({ action: clean(s.action), expected: clean(s.expectedResult) })), assumptions: assumptionLines(id, tc.assumptionDependencies), blockers: cleanAll(tc.blockers), feasibilityNotes: clean(tc.feasibilityNotes),
         presented, reviewState: wc ? wc.state : 'Not reviewed', approvedRevision: wc?.approval?.caseRevision ?? null, publication: pub.label, adoTestCaseId: pub.adoTestCaseId ?? (tc.existingTestCaseIds[0] ?? null),
         executionOutcome: executedOutcome.get(id) ?? null,
       };
@@ -262,8 +274,8 @@ export function collectReport(input: CollectInput): ReportModel {
     for (const c of ws?.cases ?? []) counts[c.state] = (counts[c.state] ?? 0) + 1;
     design = { state: 'available', value: { cases, notes: cleanAll(run.design.notes), workspace: ws ? { revision: ws.revision, counts } : null, workspaceNote: ws ? `Review workspace revision ${ws.revision}, created from the generated design of this run.` : wsProblem ?? 'No review workspace exists for this run: no case has been reviewed or approved.' } };
   } else {
-    design = run.tampered.includes('test-cases.json') ? unavailable('invalid', 'The test design record does not match its manifest hash and was withheld.')
-      : run.problems.some((p) => p.startsWith('test-cases')) ? unavailable('invalid', 'The test design record does not match its schema.')
+    design = run.tampered.includes('test_generation') ? unavailable('invalid', 'The test design record does not match its manifest hash and was withheld.')
+      : run.problems.some((p) => p.includes('test_generation')) ? unavailable('invalid', 'The test design record does not match its schema.')
         : unavailable('not-performed', isGenerate ? 'No test design is recorded for this run.' : 'Not performed: this is an analysis-only run.');
   }
 
@@ -281,7 +293,7 @@ export function collectReport(input: CollectInput): ReportModel {
     review = { state: 'available', value: { status: run.reviewStatus ?? 'unknown', summary: clean(rv.summary), findings, residualLimitations: cleanAll(rv.residualLimitations), workspaceFindings: extra } };
   } else {
     review = !isGenerate ? unavailable('not-performed', 'Not performed: this is an analysis-only run.')
-      : run.tampered.includes('review.json') ? unavailable('invalid', 'The review record does not match its manifest hash and was withheld.')
+      : run.tampered.includes('test_generation') ? unavailable('invalid', 'The review record does not match its manifest hash and was withheld.')
         : unavailable('not-available', `No valid independent review is recorded (review status: ${run.reviewStatus ?? 'not run'}).`);
   }
 
@@ -422,10 +434,12 @@ export function collectReport(input: CollectInput): ReportModel {
     const r = Runtime.safeParse(raw);
     if (r.success) rows.push({ stage, model: r.data.model ?? null, durationMs: r.data.durationMs ?? null, sessions: 1, costUsd: r.data.cliReportedCostUsd ?? null, source });
   };
-  if (m.stages?.analyze?.runtime) rt('Requirement analysis', m.stages.analyze.runtime, 'run manifest');
-  else if (m.runtime) rt('Requirement analysis', m.runtime, 'run manifest');
-  for (const g of Array.isArray(m.stages?.generate?.attempts) ? m.stages.generate.attempts : []) rt(`Test design generation (attempt ${g.attempt}${g.repair ? ', repair' : ''})`, g.runtime, 'run manifest');
-  if (m.stages?.review?.runtime) rt('Independent review', m.stages.review.runtime, 'run manifest');
+  void rt;
+  // The run store records time, tokens and LLM calls per stage (all attempts, failed ones included); the CLI no longer reports a cost per run.
+  for (const [stage, label] of [['fetch', 'Fetching the story'], ['plan', 'Requirement analysis'], ['library_analysis', 'Referring to existing resources'], ['traceability', 'Requirement targets'], ['test_generation', 'Test design and independent review']] as const) {
+    const st = run.record.stages[stage];
+    if (st.attempts.length) rows.push({ stage: label, model: null, durationMs: st.executionMs, sessions: st.llmCalls.llmCalls ?? st.attempts.length, costUsd: null, source: 'run record' });
+  }
   if (k) {
     const dir = within(plans.dir(k), 'planner');
     const files = existsSync(dir) ? readdirSync(dir).filter((f) => /^session-\d{3}\.json$/.test(f)).sort() : [];
@@ -435,7 +449,7 @@ export function collectReport(input: CollectInput): ReportModel {
     }
     for (const x of attempts) rows.push({ stage: `Execution ${x.attemptId}${x.attemptId === selected?.attemptId ? ' (selected)' : ''}`, model: x.cases.find((c) => c.session?.model)?.session?.model ?? null, durationMs: x.usage.elapsedMs, sessions: x.usage.sessions, costUsd: x.usage.costUsd, source: 'execution results' });
   }
-  const total = typeof m.cliReportedCostUsdTotal === 'number' ? m.cliReportedCostUsdTotal : null;
+  const total: number | null = null;
 
   // ---------------------------------------------------------------- stages
   const wsState = design.state === 'available' && design.value.workspace ? `revision ${design.value.workspace.revision}` : null;

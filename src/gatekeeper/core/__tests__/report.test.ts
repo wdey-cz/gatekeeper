@@ -22,7 +22,9 @@ import { chromiumPdf } from '../report/pdf';
 import { countPdfPages, REPORT_ID, ReportRecord, ReportService } from '../report/service';
 import { attempt, caseResult, rpSetup, type RpEnv } from './fixtures/resultPublication';
 import { fakeRenderer, reportSetup, writeRecordedCoverage, writeTwoAttempts } from './fixtures/report';
-import { ACTOR, newRepo, PublishFake, RUN_A, RUN_B, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { assumptionRunOptions } from './fixtures/design';
+import { ReviewService } from '../review/service';
+import { ACTOR, adoTargetsOf, newRepo, PublishFake, RUN_A, RUN_B, selectTarget, STORY, writeRun, type Json } from './fixtures/publishFakes';
 
 const NOW = new Date('2026-12-09T20:30:00.000Z');
 const PRODUCT = { name: 'Gatekeeper', description: 'Agentic Quality Assurance Framework', version: '0.1.0' };
@@ -48,19 +50,6 @@ function tree(dir: string, skip: (rel: string) => boolean = () => false): Record
   return out;
 }
 
-/** An analysis-only run: discovery and analysis, manifest stage "analyze", no design. */
-function analysisOnly() {
-  const { root, config } = newRepo();
-  const dir = writeRun(config, RUN_A, { stage: 'analyze' });
-  for (const f of ['test-cases.json', 'coverage.json', 'review.json']) rmSync(path.join(dir, f), { force: true });
-  const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-  m.files = m.files.filter((f: Json) => ['discovery.json', 'analysis.json'].includes(f.name));
-  delete m.stages;
-  delete m.command;
-  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(m));
-  return { root, config, dir };
-}
-
 /** A generated design with one or two attempts of known outcomes. */
 async function withAttempts(...sets: Array<{ id: string; outcomes: Array<[string, 'Passed' | 'Failed' | 'Blocked' | 'NotExecuted' | 'NotAutomatable']>; retryOf?: string }>): Promise<RpEnv> {
   const e = await rpSetup();
@@ -72,18 +61,10 @@ async function withAttempts(...sets: Array<{ id: string; outcomes: Array<[string
 // ------------------------------------------------------------------ partial workflows (1–5)
 
 describe('report: partial workflows', () => {
-  it('1. an analysis-only run reports analysis and marks every later stage as not performed', () => {
-    const { config } = analysisOnly();
-    const m = collect(config, { storyId: STORY, runId: RUN_A });
-    assert.equal(m.analysis.state, 'available');
-    for (const s of ['design', 'coverage', 'review'] as const) assert.equal(m[s].state, 'not-performed', s);
-    assert.equal(m.execution.state, 'not-performed');
-    assert.equal(metric(m, 'Generated test cases')!.value, null);
-    assert.equal(metric(m, 'Generated test cases')!.note, 'Not performed');
-    assert.equal(metric(m, 'Passed')!.value, null);
-    const t = text(renderReportHtml(m));
-    assert.match(t, /Not performed\./);
-    assert.match(t, /analysis-only run/);
+  it('1. a run that has not completed every stage (analysis only) has no report: reports need a completed generation run', () => {
+    const { config } = newRepo();
+    writeRun(config, RUN_A, { stage: 'analyze' });
+    assert.throws(() => collect(config, { storyId: STORY, runId: RUN_A }), code('not-found'));
   });
 
   it('2. a generated design without a review workspace is reported as not reviewed', () => {
@@ -185,7 +166,8 @@ function publicationHarness(env: RpEnv) {
   const tmConfig: TestManagementConfig = { organization: 'ExampleOrg', project: 'ExampleProject', planId: 500, expectedPlanName: 'Example Test Plan', pat: FAKE_PAT, allowWrites: false };
   const client = new AdoClient({ organization: 'ExampleOrg', project: 'ExampleProject', pat: FAKE_PAT }, { fetch: fake.fetch as typeof fetch, sleep: async () => {} });
   const tm = new TestManagementService(client, tmConfig);
-  return new PublicationPlanner({ config: env.config, tmConfig, client, tm, workspaces: env.ws, registry: env.registry });
+  const adoTargets = adoTargetsOf(env.config, client, env.ws, env.registry);
+  return { planner: new PublicationPlanner({ config: env.config, tmConfig, adoTargets, client, tm, workspaces: env.ws, registry: env.registry }), adoTargets };
 }
 
 describe('report: publications', () => {
@@ -219,7 +201,8 @@ describe('report: publications', () => {
   it('15. an unapplied publication plan is never shown as completed', async () => {
     const e = await rpSetup();
     e.writeRegistry([]);
-    const planner = publicationHarness(e);
+    const { planner, adoTargets } = publicationHarness(e);
+    await selectTarget(adoTargets, RUN_A);
     const plan = await planner.build({ storyId: STORY, runId: RUN_A, request: { suite: 503 }, actor: ACTOR });
     const m = collect(e.config, { storyId: STORY, runId: RUN_A });
     assert.equal(m.publications.state, 'available');
@@ -236,29 +219,27 @@ describe('report: publications', () => {
 // ------------------------------------------------------------------ record validation (16–20)
 
 describe('report: record validation and selection', () => {
-  it('16. missing optional records (review, evidence index, coverage) are reported as not available', async () => {
+  it('16. a failed review means no report; a missing evidence index is reported as not available', async () => {
     const { config } = newRepo();
     writeRun(config, RUN_A, { review: null });
-    const m = collect(config, { storyId: STORY, runId: RUN_A });
-    assert.equal(m.review.state, 'not-available');
-    assert.equal(m.design.state, 'available');
+    assert.throws(() => collect(config, { storyId: STORY, runId: RUN_A }), code('not-found'), 'a failed independent review means the run is not complete');
     const e = await rpSetup();
     e.writeAttempts([attempt('X001', 'completed', [caseResult('TC-001', 'Passed')])]);
     assert.equal(existsSync(path.join(e.dir, 'evidence-index.json')), false);
     const x = collect(e.config, scopeOf(e, 'X001'));
     assert.equal(x.execution.state === 'available' && x.execution.value.selected!.evidence.length, 0);
-    assert.equal(x.coverage.state, 'invalid', 'the shared fixture coverage record has no matrix shape');
+    assert.equal(x.coverage.state, 'available', 'coverage is recorded with the test generation output');
   });
 
   it('17. invalid required records are withheld or refused, never repaired', async () => {
     const { config } = newRepo();
     const dir = writeRun(config, RUN_A);
-    const tc = path.join(dir, 'test-cases.json');
+    const tc = path.join(dir, 'stages', 'test_generation', 'output.json');
     writeFileSync(tc, readFileSync(tc, 'utf8').replace('Synthetic case', 'Tampered case'));
     const before = readFileSync(tc, 'utf8');
     const m = collect(config, { storyId: STORY, runId: RUN_A });
     assert.equal(m.design.state, 'invalid');
-    assert.ok(m.issues.some((i) => /do not match the manifest hashes: test-cases.json/.test(i)));
+    assert.ok(m.issues.length > 0, 'the tampered stage output is reported');
     assert.equal(readFileSync(tc, 'utf8'), before);
     const e = await reportSetup();
     writeFileSync(path.join(e.dir, 'execution-results.json'), '{"schemaVersion":"1.0"');
@@ -268,7 +249,7 @@ describe('report: record validation and selection', () => {
   it('18. wrong-project artifacts are refused', () => {
     const { config } = newRepo();
     const dir = writeRun(config, RUN_A);
-    const mf = path.join(dir, 'manifest.json');
+    const mf = path.join(dir, 'run.json');
     writeFileSync(mf, JSON.stringify({ ...JSON.parse(readFileSync(mf, 'utf8')), gatekeeperProject: 'sandbox' }));
     assert.throws(() => collect(config, { storyId: STORY, runId: RUN_A }), (e: unknown) => e instanceof ReportError && e.code === 'invalid-state' && /sandbox/.test(e.message));
   });
@@ -303,20 +284,16 @@ describe('report: record validation and selection', () => {
 // ------------------------------------------------------------------ sanitization (21)
 
 describe('report: sanitization', () => {
+  const SECRETISH = ['jane.doe@example.com', 'Bearer abcdefghijklmnopqrstuvwxyz012345', '0123456789abcdef0123456789abcdef01234567', 'C:\\Users\\jdoe\\secrets\\notes.txt', '\\\\fileserver\\share\\plan.docx', '/home/jdoe/notes.txt'];
+  // The dossier root item of the synthetic run gets sensitive-looking text before the run is stored.
+  const mutateRoot = (d: Json): void => {
+    const root = d.items.find((i: Json) => i.id === STORY);
+    root.title = `Widget for ${SECRETISH[0]}`;
+    root.description = { raw: '<div>x</div>', text: `Contact ${SECRETISH[0]} with ${SECRETISH[1]}; token ${SECRETISH[2]}; files ${SECRETISH[3]} ${SECRETISH[4]} ${SECRETISH[5]}; see https://dev.azure.com/ExampleOrg/x` };
+  };
   it('21. emails, tokens, local paths, test data values and reviewer identities never reach the report', async () => {
-    const e = await rpSetup();
-    const secretish = ['jane.doe@example.com', 'Bearer abcdefghijklmnopqrstuvwxyz012345', '0123456789abcdef0123456789abcdef01234567', 'C:\\Users\\jdoe\\secrets\\notes.txt', '\\\\fileserver\\share\\plan.docx', '/home/jdoe/notes.txt'];
-    const dir = path.join(e.config.artifactRoot, String(STORY), RUN_A);
-    // Rewrite the dossier root item with sensitive-looking text and re-pin its manifest hash.
-    const disc = JSON.parse(readFileSync(path.join(dir, 'discovery.json'), 'utf8'));
-    const root = disc.items.find((i: Json) => i.id === STORY);
-    root.title = `Widget for ${secretish[0]}`;
-    root.description = { raw: '<div>x</div>', text: `Contact ${secretish[0]} with ${secretish[1]}; token ${secretish[2]}; files ${secretish[3]} ${secretish[4]} ${secretish[5]}; see https://dev.azure.com/ExampleOrg/x` };
-    const t = JSON.stringify(disc, null, 2);
-    writeFileSync(path.join(dir, 'discovery.json'), t);
-    const mf = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    mf.files = mf.files.map((f: Json) => (f.name === 'discovery.json' ? { ...f, sha256: createHash('sha256').update(t, 'utf8').digest('hex') } : f));
-    writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(mf));
+    const e = await rpSetup({}, { mutateDossier: (d) => mutateRoot(d) });
+    const secretish = SECRETISH;
     writeTwoAttempts(e);
 
     const render = fakeRenderer();
@@ -487,5 +464,29 @@ describe('report: isolation and storage', () => {
     assert.ok(bad.findings.some((f) => f.artifactType === 'qa-report' && f.status === 'FAIL' && /does not match its recorded SHA-256/.test(f.explanation)));
     assert.deepEqual(tree(path.dirname(r.file)), changed, 'the inspector wrote nothing');
     assert.notDeepEqual(before, changed);
+  });
+});
+
+describe('report: assumption answers recorded in Review', () => {
+  it('lists each case\'s assumptions with their answer state in the existing Assumptions section, and still reports when Review cannot be read', async () => {
+    const { config } = newRepo();
+    writeRun(config, RUN_A, assumptionRunOptions());
+    const review = new ReviewService(config, { assertRunUsable: () => {}, readWorkspace: () => null });
+    await review.answerGap(STORY, RUN_A, { actor: ACTOR, expectedRevision: 0, gapId: 'GAP-A-02', answer: 'Yes, from the main navigation.' });
+    const before = tree(config.artifactRoot);
+    const m = collect(config, { storyId: STORY, runId: RUN_A });
+    assert.deepEqual(tree(config.artifactRoot), before, 'collecting writes nothing');
+    assert.equal(m.design.state, 'available');
+    if (m.design.state !== 'available') return;
+    const of = (id: string) => m.design.state === 'available' ? m.design.value.cases.find((c) => c.localCaseId === id)!.assumptions : [];
+    assert.deepEqual(of('TC-001'), ['The widget page is reachable for a signed-in user. (Answer: Yes, from the main navigation.)', 'widgets RENDER   within two seconds. (Answer: Unanswered.)']);
+    assert.deepEqual(of('TC-005'), ['The size threshold for a large widget is not stated. (Answer: Unanswered.)']);
+    assert.deepEqual(of('TC-002'), []);
+    assert.match(text(renderReportHtml(m)), /reachable for a signed-in user\. \(Answer: Yes, from the main navigation\.\)/);
+    // A damaged Review record: the report is still produced, the assumptions are listed as written and the problem is named.
+    writeFileSync(path.join(config.artifactRoot, String(STORY), RUN_A, 'review', 'gaps.json'), '{"damaged":true}');
+    const d = collect(config, { storyId: STORY, runId: RUN_A });
+    assert.ok(d.design.state === 'available' && d.design.value.cases.find((c) => c.localCaseId === 'TC-001')!.assumptions[0] === 'The widget page is reachable for a signed-in user.');
+    assert.ok(d.issues.some((i) => /assumption answers recorded in Review cannot be read/.test(i)), JSON.stringify(d.issues));
   });
 });

@@ -5,7 +5,8 @@ import type { GatekeeperConfig } from '../config';
 import { buildCoverageMatrix, type CoverageMatrix } from '../generate/coverage';
 import { buildSourcePack } from '../generate/sourcePack';
 import { reviewPrompt, reviewSystemPrompt } from '../prompt';
-import { RESOURCE_SYSTEM_LINE, requireRunSnapshot, resourcePromptBlock, SnapshotError, stageEntries } from '../resources/snapshot';
+import { designClarificationsBlock, type ClarificationContext } from '../review/clarifications';
+import { evidenceEntries, RESOURCE_SYSTEM_LINE, requireRunSnapshot, resourcePromptBlock, SnapshotError, stageEntries } from '../resources/snapshot';
 import { checkRecordProject, ProjectBindingError, promptProjectContext } from '../../projects/context';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { resolveClaudeExecutable } from '../runtime/executable';
@@ -24,6 +25,30 @@ export const WORKSPACE_SCHEMA_VERSION = '1.0';
 
 export const CaseState = z.enum(['Draft', 'NeedsReview', 'ReadyForApproval', 'Approved', 'Excluded', 'Published', 'PublicationFailed']);
 export type CaseState = z.infer<typeof CaseState>;
+
+/**
+ * review/approved.json: the latest decision of every test case of a run, a derived mirror of the review workspace (workspace.json stays the
+ * only authority; nothing reads this file). rejected = excluded; approved = a current approval on a case that is still approved or already
+ * published; pending = everything else. Only the latest state is kept, never a history.
+ */
+export const DecisionStatus = z.enum(['approved', 'rejected', 'pending']);
+export type DecisionStatus = z.infer<typeof DecisionStatus>;
+export const ApprovedFile = z.object({
+  schemaVersion: z.literal('1.0'),
+  project: z.string().optional(),
+  storyId: z.number().int().positive(),
+  runId: z.string(),
+  /** The revision of the workspace these decisions were derived from; 0 when the run has no workspace yet. */
+  workspaceRevision: z.number().int().min(0),
+  updatedAt: z.string(),
+  cases: z.array(z.object({ localCaseId: z.string().regex(/^TC-\d{3}$/), status: DecisionStatus }).strict()).max(1000),
+}).strict();
+export type ApprovedFile = z.infer<typeof ApprovedFile>;
+
+export function decisionOf(c: Pick<WorkingCase, 'state' | 'approval'>): DecisionStatus {
+  if (c.state === 'Excluded') return 'rejected';
+  return c.approval !== null && (c.state === 'Approved' || c.state === 'Published' || c.state === 'PublicationFailed') ? 'approved' : 'pending';
+}
 
 export const ResolutionKind = z.enum([
   'resolved-by-edit', // the affected cases were edited after the finding was raised
@@ -151,6 +176,14 @@ const MIN_RATIONALE = 10;
 export function isUnresolved(f: FindingRecord): boolean {
   return f.resolution === null || f.resolution.kind === 'pending-ai-review';
 }
+/**
+ * Findings that concern publication, not the review of a test case (kind `duplicate`: the comparison with existing Azure DevOps cases).
+ * They do not stop a case from being marked ready or approved. They are still returned by caseBlockingFindings and blockingGlobalFindings,
+ * so the publication plan and execution keep refusing them until a person resolves them.
+ */
+export const PUBLICATION_ONLY_FINDING_KINDS: readonly string[] = ['duplicate'];
+export const isPublicationOnlyFinding = (f: Pick<FindingRecord, 'kind'>): boolean => PUBLICATION_ONLY_FINDING_KINDS.includes(f.kind);
+
 /** Unresolved major findings that name this case block it. */
 export function caseBlockingFindings(ws: Workspace, localCaseId: string): FindingRecord[] {
   return ws.findings.filter((f) => f.severity === 'major' && isUnresolved(f) && f.testCaseIds.includes(localCaseId));
@@ -201,7 +234,8 @@ export function evaluateWorkspace(ws: Workspace, run: LoadedRun, opts: { maxTest
     const reasons: string[] = [];
     const errors = caseIssues[c.localCaseId].filter((i) => i.severity === 'error');
     if (errors.length) reasons.push(`${errors.length} validation error(s): ${errors.map((e) => e.message).join(' | ')}`);
-    for (const f of caseBlockingFindings(ws, c.localCaseId)) reasons.push(`unresolved major finding ${f.findingId}`);
+    // Approval readiness only: publication-only findings stay blocking in caseBlockingFindings, which the publication plan uses.
+    for (const f of caseBlockingFindings(ws, c.localCaseId)) if (!isPublicationOnlyFinding(f)) reasons.push(`unresolved major finding ${f.findingId}`);
     if (c.state === 'Excluded') reasons.push('case is excluded');
     if (c.state === 'Published') reasons.push('case is already published');
     readiness[c.localCaseId] = { ready: reasons.length === 0, reasons };
@@ -215,6 +249,8 @@ export interface WorkspaceDeps {
   run?: (request: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
   executable?: string;
   executablePrefixArgs?: readonly string[];
+  /** The run's current Review clarifications (ReviewService.agentContext), read once when an additional review starts. Absent: none. */
+  clarifications?: (storyId: number, runId: string) => ClarificationContext;
 }
 
 export interface MutationContext {
@@ -251,6 +287,14 @@ export class WorkspaceService {
     const run = loadRun(this.config.artifactRoot, storyId, runId);
     // Milestone R.4: run manifests name their Gatekeeper project as gatekeeperProject (inputProject is the ADO project).
     try { checkRecordProject(this.config.project, run.manifest.gatekeeperProject, `Run ${runId}`); } catch (error) { if (error instanceof ProjectBindingError) throw new WorkspaceError('invalid-state', error.message); throw error; }
+    // Several configured projects: a run that records its ADO project is only usable under that project. A run
+    // that records none was bound to its project by an explicit selection, never by a guess (core/adoTargets.ts).
+    if (this.config.multiProject && !this.config.publicationDestination) {
+      const recorded = run.manifest.inputProject;
+      if (typeof recorded === 'string' && recorded.trim().toLowerCase() !== this.config.target.project.toLowerCase()) {
+        throw new WorkspaceError('invalid-state', `Run ${runId} was created for project "${recorded}", not "${this.config.target.project}".`);
+      }
+    }
     return run;
   }
 
@@ -315,11 +359,11 @@ export class WorkspaceService {
       const ws: Workspace = {
         schemaVersion: WORKSPACE_SCHEMA_VERSION, project: this.config.project.id, storyId, runId, createdAt: at, createdBy: actor, revision: 1, updatedAt: at,
         source: {
-          runStatus: run.status, rootRevision: run.design.rootRevision, designSha256: integrity.get('test-cases.json') ?? '',
-          reviewSha256: integrity.get('review.json') ?? null, reviewStatus: run.reviewStatus,
+          runStatus: run.status, rootRevision: run.design.rootRevision, designSha256: integrity.get('test_generation') ?? '',
+          reviewSha256: run.review ? (integrity.get('test_generation') ?? null) : null, reviewStatus: run.reviewStatus,
         },
         cases, findings,
-        reviews: run.review ? [{ reviewId: 'initial', at: String(run.manifest.finishedAt ?? at), by: 'sm1-review', status: run.reviewStatus, findings: run.review.findings.length, reviewedRevision: 1, file: 'review.json' }] : [],
+        reviews: run.review ? [{ reviewId: 'initial', at: String(run.manifest.finishedAt ?? at), by: 'sm1-review', status: run.reviewStatus, findings: run.review.findings.length, reviewedRevision: 1, file: 'stages/test_generation/output.json' }] : [],
         storyReassessment: null,
         clarifications: [],
         publicationDestination: null,
@@ -333,6 +377,36 @@ export class WorkspaceService {
     Workspace.parse(ws);
     writeJsonAtomic(this.file(ws.storyId, ws.runId, 'workspace.json'), ws);
     appendAudit(this.file(ws.storyId, ws.runId, 'audit.jsonl'), { at: ws.updatedAt, actor, action, workspaceRevision: ws.revision, details });
+    // The decision is already saved and audited; the mirror is repaired by the next change or the next Review open if this fails.
+    try { writeJsonAtomic(this.approvedPath(ws.storyId, ws.runId), this.decisionsOf(ws.storyId, ws.runId, ws.revision, ws.updatedAt, ws.cases.map((c) => [c.localCaseId, decisionOf(c)]))); } catch { /* derived file only */ }
+  }
+
+  private approvedPath(storyId: number, runId: string): string { return within(this.config.artifactRoot, String(storyId), runId, 'review', 'approved.json'); }
+
+  private decisionsOf(storyId: number, runId: string, workspaceRevision: number, updatedAt: string, entries: ReadonlyArray<readonly [string, DecisionStatus]>): ApprovedFile {
+    return { schemaVersion: '1.0', ...(this.config.project.id ? { project: this.config.project.id } : {}), storyId, runId, workspaceRevision, updatedAt, cases: entries.map(([localCaseId, status]) => ({ localCaseId, status })) };
+  }
+
+  /**
+   * Creates or repairs review/approved.json from the existing approval records. With a workspace it runs under the workspace lock and writes
+   * only when the stored decisions differ; without one every case of the run is pending, written only if the file is missing. Never changes
+   * a decision, an approval or the audit.
+   */
+  async syncDecisions(storyId: number, runId: string, runCaseIds: readonly string[]): Promise<void> {
+    const file = this.approvedPath(storyId, runId);
+    if (!this.read(storyId, runId)) {
+      if (existsSync(file)) return;
+      try { writeJsonExclusive(file, this.decisionsOf(storyId, runId, 0, this.now().toISOString(), [...runCaseIds].sort().map((id) => [id, 'pending'] as const))); } catch { /* another writer created it first, or it cannot be written */ }
+      return;
+    }
+    await withLock(this.dir(storyId, runId), () => {
+      const ws = this.require(storyId, runId);
+      const entries = ws.cases.map((c) => [c.localCaseId, decisionOf(c)] as const);
+      let stored: ApprovedFile | null = null;
+      try { const raw = readJsonIfExists(file); stored = raw === null ? null : ApprovedFile.parse(raw); } catch { stored = null; }
+      if (stored && stored.workspaceRevision === ws.revision && stored.cases.length === entries.length && stored.cases.every((c, i) => c.localCaseId === entries[i][0] && c.status === entries[i][1])) return;
+      writeJsonAtomic(file, this.decisionsOf(storyId, runId, ws.revision, ws.updatedAt, entries));
+    });
   }
 
   /** Locks, re-reads, checks the expected revision, applies `fn`, bumps the revision, saves and audits. */
@@ -598,14 +672,16 @@ export class WorkspaceService {
     const pack = buildSourcePack(run.dossier, run.analysis, { maxFieldChars: g.maxFieldChars, maxPackChars: g.maxPackChars });
     // R.8B-B1: the same frozen design evidence as the run's generation and review (never the current collection).
     let snapshot;
-    try { snapshot = requireRunSnapshot(this.config.artifactRoot, storyId, runId, run.manifest); } catch (error) { if (error instanceof SnapshotError) throw new WorkspaceError('invalid-state', error.message); throw error; }
-    const evidence = resourcePromptBlock(stageEntries(snapshot, 'generation'));
+    try { snapshot = requireRunSnapshot(this.config.artifactRoot, storyId, runId); } catch (error) { if (error instanceof SnapshotError) throw new WorkspaceError('invalid-state', error.message); throw error; }
+    const evidence = resourcePromptBlock(evidenceEntries(snapshot, 'generation'));
+    // The run's Review answers, frozen for this review: read once, before the session starts.
+    const clarifications = this.deps.clarifications?.(storyId, runId) ?? null;
     const runFn = this.deps.run ?? runClaude;
     const outcome = await runFn({
       executable: this.deps.executable ?? resolveClaudeExecutable(this.config.claudePath),
       executablePrefixArgs: this.deps.executablePrefixArgs,
       cwd: this.config.repoRoot,
-      prompt: reviewPrompt(g.reviewSkillPath, storyId, pack, design, warnings, promptProjectContext(this.config.project, 'review'), evidence),
+      prompt: reviewPrompt(g.reviewSkillPath, storyId, pack, design, warnings, promptProjectContext(this.config.project, 'review'), evidence, designClarificationsBlock(clarifications, true)),
       appendSystemPrompt: reviewSystemPrompt(storyId, this.config.project.displayName) + (evidence.length ? `\n${RESOURCE_SYSTEM_LINE}` : ''),
       jsonSchema: reviewJsonSchema(),
       model: this.config.model,
@@ -629,6 +705,8 @@ export class WorkspaceService {
         context: 'fresh headless Claude session with no tools; input = stored source pack + current working copy',
         // R.8B-B1: present only when the run froze supplementary resources (the same design evidence).
         ...(evidence.length && snapshot ? { supplementaryResources: { digest: snapshot.digest, resources: stageEntries(snapshot, 'generation').map((e) => ({ resourceId: e.resourceId, revision: e.revision })) } } : {}),
+        // Present only when Review answers were given to the session: which ones (by gap) and the digest of exactly what it received.
+        ...(clarifications && clarifications.items.length ? { reviewClarifications: { digest: clarifications.digest, gapIds: clarifications.items.map((i) => i.gapId) } } : {}),
         runtime: { ok: outcome.ok, failure: outcome.failure, model: outcome.init?.model ?? null, costUsd: outcome.result?.totalCostUsd ?? null },
         issues: validation?.issues ?? [], review: validation?.review ?? outcome.result?.structuredOutput ?? null,
       });

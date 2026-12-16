@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from './core/config';
-import { InputError, parseStoryInput } from './core/input';
+import { AdoProjectError, resolveStoryForCommand } from './core/adoTargets';
+import { InputError } from './core/input';
 import { ATTEMPT_ID } from './core/execution/results';
 import { EXECUTION_ID } from './core/execution/schema';
 import { listRuns } from './core/publish/runs';
@@ -78,8 +79,13 @@ export async function runReportCli(argv: readonly string[], deps: ReportCliDeps)
     return REPORT_EXIT.failure;
   }
   let storyId: number;
-  try { storyId = parseStoryInput([args.story], config.target).storyId; } catch (e) {
-    if (!(e instanceof InputError)) throw e;
+  try {
+    // Several configured projects: a bare ID is accepted only when the story's stored runs record its project.
+    const resolved = resolveStoryForCommand([args.story], config, 'existing', repoRoot, deps.env ?? process.env);
+    storyId = resolved.input.storyId;
+    config = resolved.config;
+  } catch (e) {
+    if (!(e instanceof InputError) && !(e instanceof AdoProjectError)) throw e;
     io.err(`gatekeeper report: ${e.message}\nUsage: ${REPORT_USAGE}\n`);
     return REPORT_EXIT.usage;
   }

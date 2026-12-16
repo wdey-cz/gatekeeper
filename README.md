@@ -4,6 +4,19 @@
 
 The `SM1`/`sm1` names you still see in npm scripts, `SM1_*` settings, `artifacts/sm1/`, skills (`/sm1-*`), Azure DevOps markers and browser profiles are the SM1 project's namespace and stored contracts. They are deliberately unchanged (see [docs/gatekeeper/R1_IMPLEMENTATION.md](docs/gatekeeper/R1_IMPLEMENTATION.md)).
 
+## Install on your own computer (Gatekeeper Launcher)
+
+For colleagues on Windows: copy **`Gatekeeper Launcher.bat`** (in this folder) into an empty folder, double-click it and follow the menu. It needs no administrator rights apart from the installers Windows may ask you to approve.
+
+| Option | What it does |
+|---|---|
+| 1. Install | Checks Git, Node.js 20+, Microsoft Edge and Claude Code, installs missing ones (winget; Claude Code with npm), clones the repository into a `gatekeeper` subfolder and installs its components (`npm ci`). Then creates shortcuts with the Gatekeeper icon (a `.bat` file cannot have its own icon): **Gatekeeper** on the Desktop and in the Start menu starts Gatekeeper directly (option 4 without the menu; pin it to the taskbar if you like), and **Gatekeeper Launcher** in the Start menu opens this menu. |
+| 2. Update | Pulls the latest version (fast-forward only; refused when Gatekeeper's own files were changed locally), refreshes the shortcuts, reinstalls the components and runs `gatekeeper doctor`. Settings, runs and references are kept. |
+| 3. First-time setup | Signs you in to Claude with your Vatica account (`claude auth login`), checks the **Azure DevOps Standard** connector of the Vatica Claude account (connect it once in claude.ai, Settings, Connectors), and writes `.env` with the team settings plus what you type: the Devtest sign-in e-mail and password (hidden) and your Azure DevOps token for publishing (hidden). The file is readable only by your Windows user; an existing one is backed up. Then runs `gatekeeper doctor`. |
+| 4. Launch Gatekeeper | Starts the Workspace in its own window and opens it in your browser. Marked **[Not installed]** or **[Setup needed]** until those steps are done. Stop it with Ctrl+C in its window. The **Gatekeeper** shortcut (or `"Gatekeeper Launcher.bat" launch`) does the same without showing the menu; it shows the menu only when Gatekeeper is not installed or set up yet. |
+
+The team settings (repository, branch, Azure DevOps organization and projects, application URLs, model) are at the top of the launcher; edit them before sharing it. Run from inside a Gatekeeper folder, the launcher manages that folder instead of cloning a new one.
+
 ## Gatekeeper command line
 
 The repository has its own launcher. Nothing is installed globally and PATH is not changed.
@@ -187,7 +200,7 @@ An existing ADO test suite resource is created like this:
 Retrieval is read-only and bounded. The backend stores exactly the content you reviewed, with its provenance (plan, suite path, case IDs and revisions, retrieval time). It refuses incomplete content, such as shared steps, parameters or missing cases. Refreshing is explicit, and changed content becomes a new revision that needs review. Such a resource is shown as "Retrieved from an existing Azure DevOps test suite as supplementary context. Not independently verified as coverage of this story." It never becomes existing coverage, and its steps never become approved execution actions. Details: [docs/gatekeeper/R8B_B2_IMPLEMENTATION.md](docs/gatekeeper/R8B_B2_IMPLEMENTATION.md). It is mock-tested only, not live-verified.
 
 An external document resource is one whole document. It comes from one of two sources:
-- an uploaded TXT, Markdown, PDF, DOCX or XLSX file of up to 1 MiB;
+- an uploaded TXT, Markdown, PDF, DOCX, XLSX or JSON file, or a ZIP of JSON and text files, of up to 1 MiB;
 - one page of an Azure DevOps Wiki in the configured project, identified by the wiki and a page ID or path. A pasted Wiki link is used only as an identifier and is never opened.
 
 You create one like this:
@@ -682,6 +695,7 @@ A local web UI over the Milestone 1-3B services: open a story, review previous r
 - If the port is in use, the next ports are tried (up to 10). Set `GATEKEEPER_UI_PORT` (legacy: `SM1_UI_PORT`) to choose the port.
 - Stop with **Ctrl+C**. Running Claude jobs are cancelled; a running publication stops before its next write phase, and confirmed ADO changes are kept and recorded. Press Ctrl+C again to force exit.
 - `npm.cmd run sm1:ui:dev` serves the UI through Vite middleware with hot reload (development only; relaxed CSP). `npm.cmd run sm1:ui:build` only builds `ui/dist`.
+- `--open` (`.\gatekeeper.cmd workspace --open`) also opens the sign-in link in the default browser (Windows); the link is printed either way.
 
 The existing commands (`sm1:analyze`, `sm1:generate`, `sm1`, `sm1:workspace`, `sm1:publish`, `ado:*`) are unchanged and can be used alongside the UI; both use the same artifacts and locks.
 

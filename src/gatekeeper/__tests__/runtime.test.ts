@@ -16,7 +16,7 @@ import { ExecutionPlanService } from '../core/execution/service';
 import { generateForStory } from '../core/pipeline';
 import { RegistryStore } from '../core/publish/registry';
 import { WorkspaceService } from '../core/publish/workspace';
-import { BASE_CHILD_VARIABLES, buildChildEnv, ChildEnvError, droppedNames, ORCHESTRATOR_VARIABLES } from '../core/runtime/childEnv';
+import { BASE_CHILD_VARIABLES, buildChildEnv, buildPlaywrightTestEnv, ChildEnvError, droppedNames, ORCHESTRATOR_VARIABLES } from '../core/runtime/childEnv';
 import { buildClaudeArgs, buildClaudeEnv, runClaude, type ClaudeRunRequest } from '../core/runtime/claude';
 import { SESSION_STAGES, sessionStage, stageLabel, STAGE_LABELS, type SessionDescriptor } from '../core/runtime/session';
 import { JobManager } from '../core/server/jobs';
@@ -24,9 +24,9 @@ import { validDesign, validReview } from '../core/__tests__/fixtures/design';
 import { TEST_ENVIRONMENTS } from '../core/__tests__/fixtures/environments';
 import { executionDesign, plannerOutput } from '../core/__tests__/fixtures/execution';
 import { outcome, scripted } from '../core/__tests__/fixtures/fakeClaude';
-import { ACTOR, newRepo, RUN_A, STORY, writeRun } from '../core/__tests__/fixtures/publishFakes';
+import { ACTOR, newRepo, RUN_A, STORY, writeRun, adaptScript } from '../core/__tests__/fixtures/publishFakes';
 import { validAnalysis } from '../core/__tests__/fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
 
 // Fake credentials (never real values).
 const FAKE_PAT = 'fakepat0000000000000000000000000000000000000000000';
@@ -138,13 +138,14 @@ describe('R.3 Claude subprocess environments (deny by default)', () => {
 
 describe('R.3 job-stage metadata (trusted session descriptor)', () => {
   it('labels: the pre-R.3 labels are kept word for word; unknown or forged stages are Unknown', () => {
-    assert.equal(STAGE_LABELS.RequirementAnalysis, 'requirement analysis (read-only ADO session)');
+    assert.equal(STAGE_LABELS.RequirementAnalysis, 'requirement analysis (tool-less session)');
     assert.equal(STAGE_LABELS.TestGeneration, 'test design (tool-less session)');
     assert.equal(STAGE_LABELS.TestReview, 'independent review (tool-less session)');
     assert.equal(STAGE_LABELS.TestPublication, 'publication write session (guarded)');
     assert.equal(STAGE_LABELS.ExecutionPlanning, 'execution planning (tool-less session)');
     assert.equal(STAGE_LABELS.TestExecution, 'test execution (browser session behind the SM1 gateway)');
-    assert.equal(SESSION_STAGES.length, 10);
+    assert.equal(SESSION_STAGES.length, 15, 'the standalone Planner agent stage was added; the earlier labels are unchanged');
+    assert.match(STAGE_LABELS.PlannerAgent, /standalone session, Playwright Test MCP/);
     assert.equal(sessionStage(undefined), 'Unknown');
     assert.equal(sessionStage({ stage: 'Administrator' } as unknown as SessionDescriptor), 'Unknown');
     assert.equal(stageLabel(undefined), 'Claude session (stage not described)');
@@ -180,17 +181,19 @@ describe('R.3 job-stage metadata (trusted session descriptor)', () => {
     const input = { storyId: 1001, source: 'id' as const, project: TEST_TARGET.project };
 
     const a = scripted(outcome(validAnalysis(), { ado: true }));
-    await analyzeStory(input, cfg(), { run: a.run, executable: 'unused' });
+    await analyzeStory(input, cfg(), { run: a.run, executable: 'unused', plan: TEST_PLAN });
     assert.equal(a.requests[0].session?.stage, 'RequirementAnalysis');
     assert.equal(a.requests[0].session?.storyId, 1001);
 
     // Generation with one repair, then the independent review.
     const bad = validDesign() as Record<string, any>;
     bad.testCases[0].sourceRefs = [{ workItemId: 4242, field: 'System.Description', section: null, commentId: null }];
-    const g = scripted(outcome(validAnalysis(), { ado: true }), outcome(bad), outcome(validDesign()), outcome(validReview()));
-    await generateForStory(input, cfg(), 'generate', { run: g.run, executable: 'unused' });
+    const g = adaptScript(scripted(outcome(validAnalysis(), { ado: true }), outcome(bad), outcome(validDesign()), outcome(validReview())));
+    await generateForStory(input, cfg(), 'generate', { run: g.run, executable: 'unused', plan: TEST_PLAN });
+    // The pipeline's fetch stage (read-only Azure DevOps session) and plan stage (tool-less analysis) are separate sessions.
+    assert.deepEqual(g.fetchRequests.map((r) => [r.session?.stage, r.session?.attempt ?? null]), [['RequirementDiscovery', null]]);
     assert.deepEqual(g.requests.map((r) => [r.session?.stage, r.session?.attempt ?? null]), [['RequirementAnalysis', null], ['TestGeneration', 1], ['TestRepair', 2], ['TestReview', null]]);
-    assert.ok(g.requests.every((r) => r.session?.runId === g.requests[0].session?.runId));
+    assert.ok([...g.fetchRequests, ...g.requests].every((r) => r.session?.runId === g.requests[0].session?.runId));
 
     // Additional review and execution planning (workspace services).
     const repo = newRepo();
@@ -220,5 +223,25 @@ describe('R.3 job-stage metadata (trusted session descriptor)', () => {
     await runBrowserSession(bcfg, { name: 'd', sessionDir: sessionDir('d'), serverUrl: 'http://127.0.0.1:9/mcp', systemPrompt: 's', prompt: 'p', schema: {}, run: b.run, executable: 'unused', session: { stage: 'BrowserDiscovery', toolProfile: 'none' } });
     await runBrowserSession(bcfg, { name: 'u', sessionDir: sessionDir('u'), serverUrl: 'http://127.0.0.1:9/mcp', systemPrompt: 'You are the SM1 test execution agent', prompt: 'p', schema: {}, run: b.run, executable: 'unused' });
     assert.deepEqual(b.requests.map((r) => [r.session?.stage, r.session?.toolProfile]), [['BrowserDiscovery', 'browser'], ['Unknown', 'browser']]);
+  });
+});
+
+describe('Execute E5: the Playwright test runner environment (deny by default)', () => {
+  const inherited = { PATH: 'C:\\bin', SystemRoot: 'C:\\Windows', ADO_PAT: 'fake-pat-value', ADO_ALLOW_WRITES: 'true', SSO_EMAIL: 'qa.person@example.org', SM1_AUTHORIZED_REVIEWERS: 'qa.reviewer', GATEKEEPER_UI: 'v2', ANTHROPIC_API_KEY: 'fake-key', DEVTEST_ORION: 'https://devtest.example.com/orion', GK_TESTDATA_OTHER: 'inherited' };
+
+  it('inherits only the operating-system allowlist: no credentials, settings, reviewers, URLs or earlier test data', () => {
+    const env = buildPlaywrightTestEnv(inherited, {});
+    assert.equal(env.PATH, 'C:\\bin');
+    for (const k of ['ADO_PAT', 'ADO_ALLOW_WRITES', 'SSO_EMAIL', 'SM1_AUTHORIZED_REVIEWERS', 'GATEKEEPER_UI', 'ANTHROPIC_API_KEY', 'DEVTEST_ORION', 'GK_TESTDATA_OTHER']) assert.equal(env[k], undefined, k);
+  });
+
+  it('adds test data, addresses and control names only by their exact patterns, and never names a value in an error', () => {
+    const env = buildPlaywrightTestEnv(inherited, { data: { GK_TESTDATA_LOGIN_PASSWORD: 'synthetic-value-1' }, urls: { GK_URL_ORION: 'https://devtest.example.com/orion/queue' }, control: { GK_REPORT_FILE: 'report.json', GK_ALLOWED_HOSTS: 'devtest.example.com' } });
+    assert.equal(env.GK_TESTDATA_LOGIN_PASSWORD, 'synthetic-value-1');
+    assert.equal(env.GK_URL_ORION, 'https://devtest.example.com/orion/queue');
+    assert.equal(env.GK_REPORT_FILE, 'report.json');
+    for (const bad of <Array<Parameters<typeof buildPlaywrightTestEnv>[1]>>[{ data: { ADO_PAT: 'secret-1' } }, { data: { GK_TESTDATA_lower: 'secret-2' } }, { data: { PASSWORD: 'secret-3' } }, { urls: { GK_URL_: 'secret-4' } }, { control: { SM1_GUARD_AUTH_FILE: 'secret-5' } }, { control: { GK_OTHER: 'secret-6' } }]) {
+      assert.throws(() => buildPlaywrightTestEnv(inherited, bad), (e: Error) => e instanceof ChildEnvError && !/secret-\d/.test(e.message));
+    }
   });
 });

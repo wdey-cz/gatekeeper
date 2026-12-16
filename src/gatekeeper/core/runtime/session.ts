@@ -14,7 +14,7 @@ import type { ToolProfile } from './claude';
  */
 export const SESSION_STAGES = [
   'RequirementDiscovery', 'RequirementAnalysis', 'TestGeneration', 'TestReview', 'TestRepair',
-  'TestPublication', 'BrowserDiscovery', 'ExecutionPlanning', 'TestExecution', 'Unknown',
+  'TestPublication', 'BrowserDiscovery', 'ExecutionPlanning', 'ExecutionStory', 'ExecutionStoryRun', 'PlaywrightPlanning', 'PlannerAgent', 'PlaywrightGeneration', 'TestExecution', 'Unknown',
 ] as const;
 export type SessionStage = (typeof SESSION_STAGES)[number];
 
@@ -36,14 +36,19 @@ export interface SessionDescriptor {
  * attempts keep the test design label they had. Stages that never ran as Workspace jobs get their own.
  */
 export const STAGE_LABELS: Readonly<Record<SessionStage, string>> = {
-  RequirementDiscovery: 'requirement analysis (read-only ADO session)',
-  RequirementAnalysis: 'requirement analysis (read-only ADO session)',
+  RequirementDiscovery: 'fetching the story (read-only ADO session)',
+  RequirementAnalysis: 'requirement analysis (tool-less session)',
   TestGeneration: 'test design (tool-less session)',
   TestRepair: 'test design (tool-less session)',
   TestReview: 'independent review (tool-less session)',
   TestPublication: 'publication write session (guarded)',
   BrowserDiscovery: 'browser discovery (browser session)',
   ExecutionPlanning: 'execution planning (tool-less session)',
+  ExecutionStory: 'execution story (tool-less session)',
+  ExecutionStoryRun: 'execution story run (browser session behind the SM1 gateway)',
+  PlaywrightPlanning: 'Playwright test planning (guarded read-only browser session)',
+  PlannerAgent: 'Playwright planner agent (standalone session, Playwright Test MCP, guarded by hooks)',
+  PlaywrightGeneration: 'Playwright test generation (tool-less session)',
   TestExecution: 'test execution (browser session behind the SM1 gateway)',
   Unknown: 'Claude session (stage not described)',
 };

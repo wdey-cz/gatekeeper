@@ -1,0 +1,13 @@
+diff --git a/node_modules/playwright/lib/mcp/test/browserBackend.js b/node_modules/playwright/lib/mcp/test/browserBackend.js
+index db9414d..a1bc77e 100644
+--- a/node_modules/playwright/lib/mcp/test/browserBackend.js
++++ b/node_modules/playwright/lib/mcp/test/browserBackend.js
+@@ -36,7 +36,7 @@ var import_crypto = __toESM(require("crypto"));
+ const { stripAnsiEscapes } = require("playwright-core/lib/coreBundle").iso;
+ function createCustomMessageHandler(testInfo, context) {
+   let backend;
+-  const config = { capabilities: ["testing"] };
++  const config = { capabilities: ["testing", "vision"] };
+   let tools;
+   context.once("close", () => {
+     void backend?.dispose();

@@ -25,12 +25,14 @@ import { ResourceError, ResourceService } from '../resources/service';
 import { readRunSnapshot, SUITE_PLANNING_RULE } from '../resources/snapshot';
 import { validDesign, validReview } from './fixtures/design';
 import { executionDesign, plannerOutput } from './fixtures/execution';
-import { outcome, scripted } from './fixtures/fakeClaude';
-import { ACTOR, newRepo, PublishFake, RUN_A, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { outcome, scripted as scriptedBase } from './fixtures/fakeClaude';
+import { ACTOR, newRepo, PublishFake, RUN_A, STORY, writeRun, type Json, adaptScript, runManifest, ROOT_OF, stageData } from './fixtures/publishFakes';
 import { CASE, seedSuite, SUITE, SUITE_PATH } from './fixtures/suites';
 import { validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
+/** Scripts are written in the order analysis (with Azure DevOps tools), design, review; the pipeline's fetch and plan sessions share the first outcome (see adaptLegacyScript). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 const AUTHOR = 'qa.author';
 const OTHER = 'someone.else';
 const NOW = '2026-12-09T10:00:00.000Z';
@@ -125,8 +127,8 @@ describe('R.8B-B2 suite references and configured-plan validation', () => {
     assert.deepEqual(env.fake.writes(), [], 'read-only');
 
     // Another plan name, plan, project or organization is refused; the configured destination is never switched.
-    await assert.rejects(suiteEnv({ configured: { expectedPlanName: 'Another Plan' }, target: { planName: 'Another Plan' } }).provider.discover(SUITE, opts(env)), code('outside-plan'));
-    await assert.rejects(suiteEnv({ configured: { planId: 501 }, target: { planId: 501 } }).provider.discover(SUITE, opts(env)), code('not-found'));
+    await assert.rejects(suiteEnv({ configured: { expectedPlanName: 'Another Plan' } }).provider.discover(SUITE, opts(env)), code('outside-plan'));
+    await assert.rejects(suiteEnv({ configured: { planId: 501 } }).provider.discover(SUITE, opts(env)), code('not-found'));
     await assert.rejects(suiteEnv({ target: { project: 'OtherProject' } }).provider.discover(SUITE, opts(env)), code('outside-plan', /ambiguous/));
     await assert.rejects(suiteEnv({ target: { organization: 'OtherOrg' } }).provider.discover(SUITE, opts(env)), code('outside-plan', /ambiguous/));
   });
@@ -220,16 +222,14 @@ describe('R.8B-B2 selective retrieval and normalization', () => {
     assert.ok(!JSON.stringify(s).includes('synthetic.person@example.com'), 'never echoed');
     await assert.rejects(env.provider.retrieveForSave(SUITE, [CASE.email], 'a'.repeat(64), opts(env)), (x: unknown) => code('data')(x) && !(x as Error).message.includes('@example.com'));
 
-    // A record identifier inside step text is refused under the ticket-value rule; allowed when ticket values are approved.
-    assert.match((await env.provider.retrieve(SUITE, [CASE.identifier], opts(env))).problems[0].message, /record identifier/);
-    const allowed = suiteEnv({ allowTicketValues: true });
-    assert.equal((await allowed.provider.retrieve(SUITE, [CASE.identifier], opts(allowed))).storable, true);
-    // Structural ADO identifiers are typed metadata: the six-digit case ID and revision appear in the rendered text,
-    // which would fail the free-text check, while the case itself passes.
+    // A record identifier inside step text is kept (owner decision 2026-12-12), whatever the setting.
+    const ids = await env.provider.retrieve(SUITE, [CASE.identifier], opts(env));
+    assert.equal(ids.storable, true);
+    assert.match(ids.text ?? '', /visit 1234567/);
     const clean = await env.provider.retrieve(SUITE, [CASE.clean], opts(env));
     assert.equal(clean.storable, true);
     assert.ok(clean.text!.includes(`Test case ${CASE.clean} (revision 4)`));
-    assert.ok(textProblems(clean.text!, STORY, false).length > 0, 'the rendered header is not passed through the free-text check');
+    assert.deepEqual(textProblems(clean.text!, STORY, false), [], 'numbers in the rendered text are not problems');
   });
 
   it('maps provider failures to sanitized errors, retries only within the client bounds and leaves no resource state', async () => {
@@ -319,9 +319,9 @@ describe('R.8B-B2 suite resources in the existing review lifecycle', () => {
     const env = suiteEnv();
     const content = await retrieved(env, [CASE.clean]);
     const add = (suite: AdoSuiteContent) => env.svc.add(STORY, { actor: AUTHOR, expectedRevision: rev(env), type: 'ado-suite', title: 'Suite', stages: ['analysis'], suite });
-    await assert.rejects(add({ ...content, source: { ...content.source, project: 'OtherProject' } }), (x: unknown) => x instanceof ResourceError && /not the configured test plan/.test(x.message));
-    await assert.rejects(add({ ...content, source: { ...content.source, organization: 'OtherOrg' } }), /not the configured test plan/);
-    await assert.rejects(add({ ...content, source: { ...content.source, planId: 501 } }), /not the configured test plan/);
+    await assert.rejects(add({ ...content, source: { ...content.source, project: 'OtherProject' } }), (x: unknown) => x instanceof ResourceError && /not the configured Azure DevOps project/.test(x.message));
+    await assert.rejects(add({ ...content, source: { ...content.source, organization: 'OtherOrg' } }), /not the configured Azure DevOps project/);
+    // The plan is not configured, so the plan a suite came from is provenance, not a condition (the project is).
     const crafted = { ...content, cases: [{ ...content.cases[0], steps: [{ stepId: 2, kind: 'action' as const, action: 'Mail synthetic.person@example.com', expectedResult: '' }] }] };
     await assert.rejects(add(crafted), (x: unknown) => x instanceof ResourceError && /e-mail/.test(x.message) && !x.message.includes('synthetic.person@example.com'));
     await assert.rejects(env.svc.add(STORY, { actor: AUTHOR, expectedRevision: rev(env), type: 'ado-suite', title: 'No content', stages: ['analysis'] }), /complete retrieved test cases/);
@@ -335,8 +335,8 @@ describe('R.8B-B2 suite resources in the existing review lifecycle', () => {
     // Isolation: another story has its own collection.
     assert.deepEqual(env.svc.view(STORY + 1).resources, []);
     // The configured destination changes later: the recorded resource is kept but no longer used.
-    const moved = new ResourceService({ ...env.config, target: { ...env.config.target, planId: 501 } });
-    assert.match(moved.view(STORY).resources.find((r) => r.resourceId === suite.resourceId)!.notEffectiveReason!, /not the configured test plan/);
+    const moved = new ResourceService({ ...env.config, target: { ...env.config.target, project: 'OtherProject' } });
+    assert.match(moved.view(STORY).resources.find((r) => r.resourceId === suite.resourceId)!.notEffectiveReason!, /not the configured Azure DevOps project/);
     assert.deepEqual(moved.resolve(STORY, ['analysis']).entries.map((x) => x.resourceId), [manual.resourceId]);
   });
 });
@@ -344,7 +344,7 @@ describe('R.8B-B2 suite resources in the existing review lifecycle', () => {
 // ------------------------------------------------------------------ lifecycle integration (fake Claude)
 
 const input = { storyId: STORY, source: 'id' as const, project: TEST_TARGET.project };
-const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused' }).then((r) => ({ r, requests: s.requests })); };
+const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN }).then((r) => ({ r, requests: s.requests })); };
 
 describe('R.8B-B2 suite resources in analysis, generation, repair, review and planning', () => {
   it('only an accepted, selected suite resource reaches its stages; generation, repair and review share it; it never becomes coverage', async () => {
@@ -373,22 +373,22 @@ describe('R.8B-B2 suite resources in analysis, generation, repair, review and pl
     assert.equal(block(repair.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'repair sees the same evidence');
     assert.equal(block(review.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'the independent review sees the same evidence');
     assert.ok(block(ana.prompt, 'SUPPLEMENTARY_RESOURCES')!.includes(used.resourceId), 'analysis receives it too');
-    assert.deepEqual(requests.map((q) => q.toolProfile), ['ado-read', 'none', 'none', 'none'], 'no tool changes, no live retrieval');
+    assert.deepEqual(requests.map((q) => q.toolProfile), ['none', 'none', 'none', 'none'], 'no tool changes, no live retrieval');
     assert.match(repair.prompt, new RegExp(`${CASE.clean} was not found`));
 
     const dir = r.artifactDir!;
-    const dossier = JSON.parse(readFileSync(path.join(dir, 'discovery.json'), 'utf8'));
+    const dossier = (stageData(dir, 'fetch').dossier as Json);
     assert.ok(!dossier.existingCoverage.some((x: Json) => x.testCaseId === CASE.clean), 'never merged into existing coverage');
     // The frozen snapshot reproduces exactly the text of the accepted revision.
-    const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot!;
+    const m = runManifest(ROOT_OF(dir), STORY, path.basename(dir));
+    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot!;
     const frozen = snap.resources.find((x) => x.resourceId === used.resourceId)!;
     const revisionFile = JSON.parse(readFileSync(path.join(env.svc.dir(STORY), 'revisions', `${used.resourceId}.r0001.json`), 'utf8'));
     assert.equal(frozen.text, renderSuiteText(revisionFile.content));
     // A later refresh does not change the run.
     env.fake.items.get(CASE.clean)!.fields['System.Title'] = 'Changed later';
     await env.svc.edit(STORY, { actor: AUTHOR, expectedRevision: rev(env), resourceId: used.resourceId, expectedResourceRevision: 1, title: used.title, stages: used.stages, suite: await retrieved(env, [CASE.clean, CASE.second]) });
-    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot, snap);
+    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot, snap);
   });
 
   it('planning receives the frozen suite context with its rules; imported steps never become approved actions', async () => {

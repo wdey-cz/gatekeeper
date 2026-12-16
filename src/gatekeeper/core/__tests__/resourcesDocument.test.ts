@@ -15,7 +15,7 @@ import { ExecutionPlanService } from '../execution/service';
 import { generateForStory } from '../pipeline';
 import { RegistryStore } from '../publish/registry';
 import { WorkspaceError, WorkspaceService } from '../publish/workspace';
-import { DocumentReadError, readDocument } from '../resources/documents/readers';
+import { DocumentReadError, readDocument, zipFiles } from '../resources/documents/readers';
 import { ZipArchive, ZipError } from '../resources/documents/zip';
 import {
   DOCUMENT_ATTRIBUTION, documentContentKey, documentSourceAvailability, DocumentSourceError, parseWikiReference, previewUpload, renderDocumentText,
@@ -27,11 +27,13 @@ import { DOCUMENT_PLANNING_RULE, DOCUMENT_RESOURCE_RULES, readRunSnapshot, resou
 import { docx, para, pdf, xlsx, zip } from './fixtures/documents';
 import { validDesign, validReview } from './fixtures/design';
 import { executionDesign, plannerOutput } from './fixtures/execution';
-import { outcome, scripted } from './fixtures/fakeClaude';
-import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { outcome, scripted as scriptedBase } from './fixtures/fakeClaude';
+import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json, adaptScript, runManifest, ROOT_OF, stageData } from './fixtures/publishFakes';
 import { validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
+/** Scripts are written in the order analysis (with Azure DevOps tools), design, review; the pipeline's fetch and plan sessions share the first outcome (see adaptLegacyScript). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 const AUTHOR = 'qa.author';
 const OTHER = 'someone.else';
 const NOW = '2026-12-09T10:00:00.000Z';
@@ -238,6 +240,57 @@ describe('R.8B-B3 unsupported, malformed, encrypted and oversized documents are 
   });
 });
 
+// ------------------------------------------------------------------ JSON and ZIP of JSON and text files
+
+describe('JSON and ZIP reference documents', () => {
+  it('minifies JSON without changing a value, and refuses JSON that is not well-formed', async () => {
+    const raw = '{\n  "n": 1.0,\n  "big": 12345678901234567890,\n  "e": 1e2,\n  "s": "keep  two  spaces\\n and \\"quotes\\"",\n  "dup": 1,\n  "dup": 2,\n  "list": [ 1, 2 ]\n}\n';
+    const r = await readDocument(Buffer.from(raw), 'bundle.json');
+    assert.equal(r.format, 'json');
+    assert.equal(r.text, '{"n":1.0,"big":12345678901234567890,"e":1e2,"s":"keep  two  spaces\\n and \\"quotes\\"","dup":1,"dup":2,"list":[1,2]}');
+    assert.match(r.notes.join(' '), /no value was changed/);
+    await assert.rejects(readDocument(Buffer.from('{"a": 1,}'), 'bad.json'), code('invalid', /not valid JSON/));
+    await assert.rejects(readDocument(zip([{ name: 'a.json', data: '{}' }]), 'packed.json'), code('invalid', /binary document/));
+  });
+
+  it('reads the JSON and text files of a ZIP under their paths, lists other files as not read, and refuses an archive with nothing to read', async () => {
+    const archive = zip([
+      { name: 'packages/', data: '' },
+      { name: 'packages/p-02/fhir-bundle.json', data: '{\n  "resourceType": "Bundle"\n}' },
+      { name: 'packages/p-01/create-request.json', data: '{ "visitId": "975100001" }' },
+      { name: 'notes.md', data: '# Notes\nSynthetic.' },
+      { name: 'ids.csv', data: 'visitId\n975100001\n' },
+      { name: 'image.png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+      { name: 'inner.zip', data: Buffer.from('PK') },
+    ]);
+    const r = await readDocument(archive, 'data.zip');
+    assert.equal(r.format, 'zip');
+    assert.deepEqual(zipFiles(r.text), [
+      { path: 'ids.csv', text: 'visitId\n975100001' },
+      { path: 'notes.md', text: '# Notes\nSynthetic.' },
+      { path: 'packages/p-01/create-request.json', text: '{"visitId":"975100001"}' },
+      { path: 'packages/p-02/fhir-bundle.json', text: '{"resourceType":"Bundle"}' },
+    ]);
+    assert.match(r.notes.join(' '), /4 file\(s\) read from the archive \(2 JSON, 2 text\)/);
+    assert.match(r.notes.join(' '), /Not read .*image\.png, inner\.zip/);
+    await assert.rejects(readDocument(zip([{ name: 'only.png', data: 'x' }]), 'none.zip'), code('unreadable', /no JSON, TXT, Markdown or CSV/));
+    await assert.rejects(readDocument(zip([{ name: 'a/b.json', data: '{"x":' }]), 'broken.zip'), code('invalid', /a\/b\.json is not valid JSON/));
+    await assert.rejects(readDocument(Buffer.from('not an archive'), 'fake.zip'), code('invalid', /not a ZIP archive/));
+    await assert.rejects(readDocument(zip([{ name: 'a.json', data: '{}', flags: 1 }]), 'locked.zip'), code('encrypted'));
+  });
+
+  it('allows e-mail addresses in document text and hashes in hash-named JSON fields; other secret-like values are still refused', async () => {
+    const env = docEnv();
+    const ok = await previewUpload('bundle.json', Buffer.from(JSON.stringify({ email: 'qa-user@example.com', merge: 'a'.repeat(39) + '1', commitSha: '0123456789abcdef'.repeat(4) })), { ...opts(env), allowLarge: true });
+    assert.equal(ok.storable, true, JSON.stringify(ok.problems));
+    const bad = await previewUpload('bundle.json', Buffer.from(JSON.stringify({ token: 'a'.repeat(39) + '1' })), { ...opts(env), allowLarge: true });
+    assert.equal(bad.storable, false);
+    assert.match(bad.problems[0].message, /long encoded secret-like string/);
+    const named = await previewUpload('qa-user@example.com.json', Buffer.from('{}'), { ...opts(env), allowLarge: true });
+    assert.equal(named.storable, false, 'the file name is still checked');
+  });
+});
+
 // ------------------------------------------------------------------ upload: names, preview and save
 
 describe('R.8B-B3 local upload preview and save', () => {
@@ -279,9 +332,9 @@ describe('R.8B-B3 local upload preview and save', () => {
     assert.match(p.problems[0].message, /heuristic/);
     await assert.rejects(uploadForSave('setup.txt', secret, 'a'.repeat(64), opts(env)), (x: unknown) => code('data')(x) && !(x as Error).message.includes('Hunter2'));
     const ids = Buffer.from('Open visit 1234567 in the viewer.');
-    assert.equal((await previewUpload('ids.txt', ids, opts(env))).storable, false, 'record identifiers are refused unless ticket values are approved');
-    const allowed = docEnv({ allowTicketValues: true });
-    assert.equal((await previewUpload('ids.txt', ids, opts(allowed))).storable, true);
+    const kept = await previewUpload('ids.txt', ids, opts(env));
+    assert.equal(kept.storable, true, 'numeric identifiers are allowed (owner decision 2026-12-12)');
+    assert.match(kept.text ?? '', /visit 1234567/, 'kept unchanged');
     assert.equal((await previewUpload('jane.doe@example.com.txt', NOTE, opts(env))).storable, false, 'the name is checked too');
   });
 });
@@ -441,7 +494,7 @@ describe('R.8B-B3 document resources in the existing review lifecycle', () => {
 // ------------------------------------------------------------------ lifecycle integration (fake Claude)
 
 const input = { storyId: STORY, source: 'id' as const, project: TEST_TARGET.project };
-const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused' }).then((r) => ({ r, requests: s.requests })); };
+const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN }).then((r) => ({ r, requests: s.requests })); };
 
 describe('R.8B-B3 document resources in analysis, generation, repair, review and planning', () => {
   it('only accepted, selected documents reach their stages; generation, repair and review share the evidence; never coverage or tools', async () => {
@@ -470,19 +523,19 @@ describe('R.8B-B3 document resources in analysis, generation, repair, review and
     assert.equal(block(repair.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'repair sees the same evidence');
     assert.equal(block(review.prompt, 'SUPPLEMENTARY_RESOURCES'), ev, 'the independent review sees the same evidence');
     assert.ok(block(ana.prompt, 'SUPPLEMENTARY_RESOURCES')!.includes(used.resourceId), 'analysis receives it too');
-    assert.deepEqual(requests.map((q) => q.toolProfile), ['ado-read', 'none', 'none', 'none'], 'no tool changes and no document provider in any session');
+    assert.deepEqual(requests.map((q) => q.toolProfile), ['none', 'none', 'none', 'none'], 'no tool changes and no document provider in any session');
     const dir = r.artifactDir!;
-    const dossier = JSON.parse(readFileSync(path.join(dir, 'discovery.json'), 'utf8'));
+    const dossier = (stageData(dir, 'fetch').dossier as Json);
     assert.ok(!JSON.stringify(dossier).includes('lists widgets by category'), 'never merged into discovery or existing coverage');
-    const m = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot!;
+    const m = runManifest(ROOT_OF(dir), STORY, path.basename(dir));
+    const snap = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot!;
     const frozen = snap.resources.find((x) => x.resourceId === used.resourceId)!;
     assert.equal(frozen.source.kind, 'external-document');
     const revisionFile = JSON.parse(readFileSync(path.join(env.svc.dir(STORY), 'revisions', `${used.resourceId}.r0001.json`), 'utf8'));
     assert.equal(frozen.text, renderDocumentText(revisionFile.content));
     // Replacing the document later never changes the run.
     await env.svc.edit(STORY, { actor: AUTHOR, expectedRevision: rev(env), resourceId: used.resourceId, expectedResourceRevision: 1, title: used.title, stages: used.stages, document: await uploaded(env, 'guide.md', Buffer.from('Replaced synthetic text.')) });
-    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot, snap);
+    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot, snap);
   });
 
   it('planning receives the frozen document context with its rules; documents never become approved actions', async () => {

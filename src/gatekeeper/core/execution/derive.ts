@@ -1,6 +1,6 @@
 import { hashOf } from '../publish/store';
 import type { WorkingCase, Workspace } from '../publish/workspace';
-import { IDENTIFIER_RUN, PLACEHOLDER, SENSITIVE_PATTERNS } from '../validation/testDesign';
+import { PLACEHOLDER, SENSITIVE_PATTERNS } from '../validation/testDesign';
 import type { EnvironmentKey } from '../browser/environments';
 import { applicationOf, type ProjectContext } from '../../projects/context';
 import type { TrustedProjectPolicy } from '../../../projects/types';
@@ -112,6 +112,9 @@ export const EMPLOYEE_DATA = /\b(employee|staff|colleague|my|user'?s?|reviewer'?
  * need no confirmation, and ticket values follow SM1_ALLOW_TICKET_VALUES; neither can be confirmed here.
  */
 export const CONFIRMABLE_SOURCES: readonly string[] = ['to-be-provided', 'synthetic-unconfirmed', 'confirmed-synthetic', 'unknown'];
+/** True when the project owner declared all data supplied or proposed in this environment synthetic (SM1: Devtest only). */
+export const suppliedDataSynthetic = (project: Pick<ProjectContext, 'policy'>, environment: string): boolean =>
+  (project.policy.dataPolicy.suppliedDataSyntheticEnvironments ?? []).includes(environment) && project.policy.dataPolicy.syntheticEnvironments.includes(environment);
 /** True for test data that may never be confirmed as synthetic (credentials, actual employee information). */
 export const neverConfirmable = (d: { name: string; purpose: string }): boolean => CREDENTIAL_DATA.test(`${d.name} ${d.purpose}`) || EMPLOYEE_DATA.test(`${d.name} ${d.purpose}`);
 
@@ -160,6 +163,7 @@ export function assessDataProtection(
     reasons.push('The plan handles credentials or sign-in secrets; sign-in is a human checkpoint and is never automated.');
     controls.add('no credential handling by the agent (sign-in stays a human checkpoint)');
   }
+  const declared = suppliedDataSynthetic(project, environment);
   for (const d of e.requiredData) {
     const text = `${d.name} ${d.purpose}`;
     if (CREDENTIAL_DATA.test(text)) {
@@ -179,7 +183,8 @@ export function assessDataProtection(
         reasons.push(`"${d.name}": synthetic records located through the approved application (source 1).`);
         break;
       case 'confirmed-synthetic':
-        if (d.confirmation) reasons.push(`"${d.name}": synthetic test data confirmed by ${d.confirmation.by} (source 2).`);
+        if (declared) reasons.push(`"${d.name}": supplied or proposed data in ${env.label}, synthetic by the owner declaration (no per-item confirmation).`);
+        else if (d.confirmation) reasons.push(`"${d.name}": synthetic test data confirmed by ${d.confirmation.by} (source 2).`);
         else { reasons.push(`"${d.name}" is marked confirmed synthetic without a confirmation statement.`); controls.add('a confirmation statement from the person supplying synthetic test data'); }
         break;
       case 'ticket-reference':
@@ -189,6 +194,7 @@ export function assessDataProtection(
         break;
       default:
         if (d.identifiability === 'none') { reasons.push(`"${d.name}": ${d.source}, not identifying.`); break; }
+        if (declared) { reasons.push(`"${d.name}": supplied or proposed data in ${env.label}, synthetic by the owner declaration (no per-item confirmation).`); break; }
         exposure = maxExposure(exposure, d.identifiability);
         reasons.push(`"${d.name}" (${d.source}, identifiability ${d.identifiability}) is supplied or proposed data, not a record of the application; a person must confirm it is synthetic.`);
         controls.add('confirmed synthetic test data (a person confirms values that are supplied or proposed for the test)');
@@ -374,8 +380,11 @@ export function placeholderEntry(ctx: BuildContext, reason: string): { entry: Pl
   return { entry: r.entry, issues: r.issues.filter((i) => i.path !== 'actions') };
 }
 
-/** The same sensitive-data and record-identifier rules as generated cases (SM1_ALLOW_TICKET_VALUES is honored, never widened). */
-function scanSensitive(e: PlanCaseEntry, ctx: Pick<BuildContext, 'knownIds' | 'allowTicketValues'>): ExecutionPlanIssue[] {
+/**
+ * The same sensitive-data rules as generated cases. Numbers are never refused for their length (owner decision
+ * 2026-12-12): identifiers from the approved cases stay exactly as written in actions, assertions and preconditions.
+ */
+function scanSensitive(e: PlanCaseEntry, _ctx: Pick<BuildContext, 'knownIds' | 'allowTicketValues'>): ExecutionPlanIssue[] {
   const text = [
     e.functionalArea ?? '', ...e.preconditions, e.feasibilityExplanation, e.riskRationale, ...e.sideEffects, ...e.cleanupRequirements, ...e.limitations, ...e.blockers,
     e.phiExposure.rationale, ...e.phiExposure.areas,
@@ -385,10 +394,6 @@ function scanSensitive(e: PlanCaseEntry, ctx: Pick<BuildContext, 'knownIds' | 'a
   ].join('\n');
   const out: ExecutionPlanIssue[] = [];
   for (const { re, label } of SENSITIVE_PATTERNS) if (re.test(text)) out.push({ severity: 'error', localCaseId: e.localCaseId, path: 'text', message: `Possible sensitive data (${label}) in the plan text; use a placeholder.` });
-  if (!ctx.allowTicketValues) {
-    const unknown = [...new Set(text.match(IDENTIFIER_RUN) ?? [])].filter((n) => !ctx.knownIds.has(n));
-    if (unknown.length) out.push({ severity: 'error', localCaseId: e.localCaseId, path: 'text', message: `Possible record identifier(s) ${unknown.join(', ')} in the plan text; use a <placeholder> (copying record identifiers requires SM1_ALLOW_TICKET_VALUES=true).` });
-  }
   return out;
 }
 

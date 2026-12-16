@@ -113,5 +113,20 @@ export function validateAnalysis(raw: unknown, dossier: Dossier): AnalysisValida
     }
   });
 
+  // Clarification questions: unique IDs, known related IDs, and wording a QA engineer can read (no internal terms or IDs).
+  const known = new Set([...analysis.requirements.map((r) => r.localId), ...analysis.scenarios.map((s) => s.scenarioId)]);
+  const seen = new Set<string>();
+  (analysis.questions ?? []).forEach((q, i) => {
+    const where = `questions[${i}]`;
+    if (seen.has(q.questionId)) issues.push({ severity: 'error', path: where, message: `Duplicate question ID ${q.questionId}.` });
+    seen.add(q.questionId);
+    for (const id of q.relatedIds) if (!known.has(id)) issues.push({ severity: 'error', path: where, message: `Question ${q.questionId} relates to unknown ${id}.` });
+    const term = INTERNAL_TERMS.exec(`${q.question} ${q.why}`);
+    if (term) issues.push({ severity: 'error', path: where, message: `Question ${q.questionId} uses an internal term (${term[0]}); ask it in everyday QA language.` });
+  });
+
   return { valid: !issues.some((i) => i.severity === 'error'), analysis, issues };
 }
+
+/** Words that mean something to the pipeline, not to the person who answers: they must not appear in a question. */
+const INTERNAL_TERMS = /\b(JSON|schema|sourceRef|StructuredOutput|classification|LLM|REQ-\d+|SCN-\d+|dossier)\b/i;

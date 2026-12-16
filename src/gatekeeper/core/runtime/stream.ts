@@ -21,6 +21,31 @@ export interface ToolCall {
   spill?: { path: string | null; read: boolean; error: string | null };
 }
 
+/**
+ * Token usage exactly as the CLI's final event reports it. A value the event does not carry is null, never zero and never
+ * estimated. `outputTokens` is what Claude reports as output (it includes any thinking). `thinkingTokens` is set only when the
+ * event reports it separately. Cache tokens are listed apart from `inputTokens`, as Claude reports them.
+ */
+export interface TokenUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  thinkingTokens: number | null;
+  cacheCreationInputTokens: number | null;
+  cacheReadInputTokens: number | null;
+}
+
+const count = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null);
+
+/** The usage object of a result event, or null when the event has none. Nothing is derived or estimated. */
+export function tokenUsageOf(raw: unknown): TokenUsage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const u = raw as Record<string, unknown>;
+  return {
+    inputTokens: count(u.input_tokens), outputTokens: count(u.output_tokens), thinkingTokens: count(u.thinking_tokens),
+    cacheCreationInputTokens: count(u.cache_creation_input_tokens), cacheReadInputTokens: count(u.cache_read_input_tokens),
+  };
+}
+
 export interface ResultInfo {
   subtype: string | null;
   isError: boolean;
@@ -32,6 +57,8 @@ export interface ResultInfo {
   permissionDenials: unknown[];
   apiErrorStatus: unknown;
   terminalReason: string | null;
+  /** Token usage the final event reported (absent or null when it reported none). */
+  usage?: TokenUsage | null;
 }
 
 export interface GuardOptions {
@@ -47,7 +74,15 @@ export interface GuardOptions {
   requireServer?: string;
   /** Abort if any exposed tool starts with one of these prefixes (browser sessions: the ADO connector). */
   forbidToolPrefixes?: readonly string[];
+  /**
+   * Tools that are deliberately not exposed to the session (`--disallowedTools`). The CLI refuses a call to one ("No such tool available") and nothing runs,
+   * so a few attempts are recorded in `withheldAttempts` and the session carries on; a tool that is neither allowed nor listed here still aborts it.
+   */
+  withheldTools?: readonly string[];
 }
+
+/** How many attempts on a withheld tool one session may make before it is aborted (the model is looping on a tool it does not have). */
+export const MAX_WITHHELD_ATTEMPTS = 10;
 
 /** Thrown when stdout is not the documented stream-json format. */
 export class MalformedStreamError extends Error {}
@@ -79,12 +114,18 @@ export class StreamCollector {
   readonly toolCalls: ToolCall[] = [];
   readonly malformedLines: string[] = [];
   readonly guardViolations: string[] = [];
+  /** Names of withheld tools the model tried to call (refused by the CLI; recorded, not a violation). */
+  readonly withheldAttempts: string[] = [];
   private readonly byId = new Map<string, ToolCall>();
+  private readonly messageIds = new Set<string>();
   private readonly allowed: Set<string>;
 
   constructor(private readonly guard: GuardOptions) {
     this.allowed = new Set(guard.allowedTools);
   }
+
+  /** Model responses seen in the stream (each distinct assistant message ID is one call); null when the stream showed none. */
+  get llmCalls(): number | null { return this.messageIds.size > 0 ? this.messageIds.size : null; }
 
   handleLine(line: string): string | void {
     let event: Record<string, unknown>;
@@ -171,6 +212,7 @@ export class StreamCollector {
 
   private onAssistant(event: Record<string, unknown>): string | void {
     const message = event.message as Record<string, unknown> | undefined;
+    if (typeof message?.id === 'string' && message.id) this.messageIds.add(message.id);
     const content = Array.isArray(message?.content) ? message.content : [];
     for (const block of content) {
       if (!block || typeof block !== 'object') continue;
@@ -180,6 +222,10 @@ export class StreamCollector {
       const call: ToolCall = { toolUseId: String(b.id ?? ''), name, input: b.input, resultText: null, isError: false };
       this.toolCalls.push(call);
       this.byId.set(call.toolUseId, call);
+      if (name !== 'StructuredOutput' && !this.allowed.has(name) && (this.guard.withheldTools ?? []).includes(name) && this.withheldAttempts.length < MAX_WITHHELD_ATTEMPTS) {
+        this.withheldAttempts.push(name);
+        continue;
+      }
       if (name !== 'StructuredOutput' && !this.allowed.has(name)) {
         const reason = `agent attempted a tool outside the session allowlist: ${name}`;
         this.guardViolations.push(reason);
@@ -220,6 +266,7 @@ export class StreamCollector {
       permissionDenials: Array.isArray(event.permission_denials) ? event.permission_denials : [],
       apiErrorStatus: event.api_error_status ?? null,
       terminalReason: asString(event.terminal_reason),
+      usage: tokenUsageOf(event.usage),
     };
   }
 }

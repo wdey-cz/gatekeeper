@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { sessionStage, type SessionDescriptor, type SessionStage } from '../runtime/session';
 
-export type JobKind = 'analyze' | 'generate' | 'review' | 'publish' | 'execution-plan' | 'execution-run';
+export type JobKind = 'analyze' | 'generate' | 'review' | 'publish' | 'execution-plan' | 'execution-run' | 'playwright-plan' | 'execution-playwright-plan' | 'execution-playwright-execute' | 'playwright-generate' | 'playwright-run' | 'execution-story' | 'execution-story-run';
 export type JobState = 'queued' | 'running' | 'completed' | 'incomplete' | 'failed' | 'cancelled';
 
 /** The current Claude session's trusted stage metadata (Milestone R.3), identifiers only. */

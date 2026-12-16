@@ -15,7 +15,7 @@ import { resolveClaudeExecutable } from '../runtime/executable';
 import { knownAdoIds } from '../validation/testDesign';
 import type { PlanResourceContext } from '../resources/schema';
 import { ResourceError, ResourceService } from '../resources/service';
-import { buildPlanContext, planContextProblem, planningResourceBlock, requireRunSnapshot, RESOURCE_SYSTEM_LINE, SnapshotError } from '../resources/snapshot';
+import { buildPlanContext, planContextProblem, planningResourceBlock, requireRunSnapshot, RESOURCE_SYSTEM_LINE, SnapshotError, type LibraryResolution } from '../resources/snapshot';
 import { applicationKnowledge, browserLabel, checkRecordProject, environmentChoices, ProjectBindingError, ProjectError, projectEnvironment, promptProjectContext, readKnowledge, type ProjectContext } from '../../projects/context';
 import {
   actionHash, assessDataProtection, buildEntry, CONFIRMABLE_SOURCES, currentBinding, entryHash, evaluatePlan, KIND_RISK, neverConfirmable, placeholderEntry, policyCurrent, staleReason, type BuildContext, type PlanEvaluation,
@@ -196,10 +196,16 @@ export class ExecutionPlanService {
    * R.8B-B1: the resource context of a new plan: the generation run's frozen design evidence plus the
    * accepted, selected planning resources now. Resolved once; the plan keeps it for its lifetime.
    */
-  private planResources(run: LoadedRun): PlanResourceContext | null {
+  private planResources(run: LoadedRun, cases: WorkingCase[], library?: LibraryResolution): PlanResourceContext | null {
     try {
-      const inherited = requireRunSnapshot(this.config.artifactRoot, run.storyId, run.runId, run.manifest);
-      return buildPlanContext(inherited, new ResourceService(this.config).resolve(run.storyId, ['execution-planning']));
+      const inherited = requireRunSnapshot(this.config.artifactRoot, run.storyId, run.runId);
+      const v1 = new ResourceService(this.config).resolve(run.storyId, ['execution-planning']);
+      // Stage 4: library and run-only resources the caller asked for (already resolved and checked) join the V1 planning
+      // resources. Large documents are chosen against the text of the cases being planned.
+      const additional = library
+        ? { collectionRevision: v1.collectionRevision, entries: [...v1.entries, ...library.entries], excluded: [...v1.excluded, ...library.excluded], libraryCollectionRevision: library.collectionRevision }
+        : v1;
+      return buildPlanContext(inherited, additional, library ? cases.map((c) => JSON.stringify(c.case)).join('\n') : undefined);
     } catch (error) {
       if (error instanceof SnapshotError || error instanceof ResourceError) throw new ExecutionError('invalid-state', error.message);
       throw error;
@@ -300,10 +306,10 @@ export class ExecutionPlanService {
     return { environment, ws, selected, notIncluded };
   }
 
-  async generate(input: { storyId: number; runId: string; environment: string; caseIds?: string[]; actor: string; signal?: AbortSignal; onProgress?: ClaudeRunRequest['onProgress'] }): Promise<{ executionId: string; plan: ExecutionPlan; outcome: ClaudeRunOutcome }> {
+  async generate(input: { storyId: number; runId: string; environment: string; caseIds?: string[]; actor: string; signal?: AbortSignal; onProgress?: ClaudeRunRequest['onProgress']; libraryResources?: LibraryResolution }): Promise<{ executionId: string; plan: ExecutionPlan; outcome: ClaudeRunOutcome }> {
     const { environment, ws, selected, notIncluded } = this.preflight(input);
     const run = this.workspaces.loadRun(input.storyId, input.runId);
-    const resourceContext = this.planResources(run);
+    const resourceContext = this.planResources(run, selected, input.libraryResources);
     const session = await this.planSession(run, ws, selected, environment, input.signal, undefined, input.onProgress, resourceContext);
     if (!session.output) throw new ExecutionError('planner-failed', `The execution planner did not return a valid plan: ${session.issues.join(' | ')}`, { failure: session.outcome.failure?.kind ?? null });
 
@@ -827,7 +833,7 @@ export class ExecutionPlanService {
     writeJsonAtomic(within(dir, 'manifest.json'), {
       executionId: k.executionId, kind: 'sm1-execution-plan', storyId: k.storyId, generationRunId: k.runId, environment: plan.environment, browserChannel: plan.browserChannel,
       createdAt: plan.createdAt, updatedAt: plan.updatedAt, planRevision: plan.revision,
-      files: ['execution-plan.json', 'execution-approvals.json', 'amendments.json', 'execution-results.json', 'evidence-index.json', 'execution-events.jsonl', 'execution-summary.md', 'result-publications.json', 'audit.jsonl'].map(entry).filter(Boolean),
+      files: ['execution-plan.json', 'execution-approvals.json', 'amendments.json', 'execution-results.json', 'evidence-index.json', 'execution-events.jsonl', 'execution_log.json', 'execution-summary.md', 'result-publications.json', 'audit.jsonl'].map(entry).filter(Boolean),
       revisions: list('revisions'), plannerSessions: list('planner'),
       attempts: (readJsonIfExists<{ attempts?: Array<{ attemptId: string; status: string; startedAt: string; endedAt: string | null; counts: unknown }> }>(within(dir, 'execution-results.json'))?.attempts ?? []).map((a) => ({ attemptId: a.attemptId, status: a.status, startedAt: a.startedAt, endedAt: a.endedAt, counts: a.counts })),
       evidenceDirs: existsSync(within(dir, 'evidence')) ? readdirSync(within(dir, 'evidence')).sort() : [],

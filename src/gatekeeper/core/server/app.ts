@@ -3,12 +3,34 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { z, ZodError } from 'zod';
 import { AdoApiError, AdoClient } from '../../../utils/ado/adoClient';
-import { TestManagementError, TestManagementService } from '../../../utils/ado/testManagement';
-import { ConfigError, loadTestManagementConfig, readEnvSources, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
+import { inspectPlanAndSuite, TestManagementError, TestManagementService } from '../../../utils/ado/testManagement';
+import { bindPlan, ConfigError, legacyPlanWarning, loadAdoConnection, readEnvSources, type AdoConnectionConfig, type AdoTarget, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
 import { analyzeStory } from '../analyze';
+import { AdoProjectError, configForDestination, configForTarget, findTarget, configuredProjectNames, readProjectEvidence, resolveStoryTarget, storyScopeOf } from '../adoTargets';
 import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from '../config';
 import { canonicalStoryUrl, InputError, parseStoryInput, STORY_ENV, storyFromEnv, type StoryInput } from '../input';
 import { generateForStory } from '../pipeline';
+import { AnswerError } from '../pipeline/questions';
+import { PipelineStoreError } from '../pipeline/runStore';
+import { generateJobOutcome, registerPipelineRoutes } from './pipelineRoutes';
+import { ReviewError, ReviewService } from '../review/service';
+import { registerReviewRoutes } from './reviewRoutes';
+import { registerExecuteRoutes } from './executeRoutes';
+import { PlaywrightPlanService } from '../execute/service';
+import { PlaywrightGenerateService } from '../execute/generate';
+import { ExecutionStoryService } from '../execute/executionStory';
+import { ExecutionStoryRunService } from '../execute/executionStoryRun';
+import { ExecutionPlaywrightExecuteService } from '../execute/playwrightExecute';
+import { ExecutionPlaywrightGenerateService } from '../execute/playwrightGenerate';
+import { ExecutionPlaywrightPlanService } from '../execute/playwrightPlan';
+import type { GeneratorAgentRunner } from '../execute/generatorAgent';
+import type { HealerAgentRunner } from '../execute/healerAgent';
+import { ExecutionPlaywrightHealService } from '../execute/playwrightHeal';
+import type { PlannerAgentRunner } from '../execute/plannerAgent';
+import { ExecutionPlaywrightReportService } from '../execute/playwrightReportService';
+import { ExecutionPlaywrightRunService, type ExecutionRunDeps } from '../execute/playwrightRun';
+import { PlaywrightRunService, type PlaywrightRunDeps } from '../execute/run';
+import { ExecuteError } from '../execute/store';
 import { browserEnvSources, loadEnvironmentBrowserConfig } from '../browser/config';
 import { PROJECTS, productInfo } from '../../identity';
 import { configurationSummary, readConfigSources, type ConfigSources } from '../../env';
@@ -23,21 +45,31 @@ import { ATTEMPT_ID, EVIDENCE_ID } from '../execution/results';
 import { ACTION_ID, EXECUTION_ID } from '../execution/schema';
 import { PublicationExecutor } from '../publish/execute';
 import { ClaudeMcpWriter, type McpWriter } from '../publish/mcpWriter';
-import { PublicationError, PublicationPlanner } from '../publish/plan';
+import { AdoTargetError, AdoTargetService } from '../publish/adoTarget';
+import { PublicationError, PublicationPlanner, readStoredPlan } from '../publish/plan';
 import { RegistryStore } from '../publish/registry';
-import { listRuns, listStories, readRunView, RunLoadError } from '../publish/runs';
+import { buildAdoExport } from '../publish/adoExport';
+import { assumptionNotesReader, readAssumptionContext } from '../publish/assumptions';
+import { listRuns, listStories, loadRun as loadStoredRun, readRunView, RunLoadError } from '../publish/runs';
 import { assertPublicationId, assertRunId, assertStoryId, hashOf, PUBLICATION_ID, RUN_ID, StaleRevisionError, StoreError } from '../publish/store';
 import { defaultActor, ResolutionKind, WorkspaceError, WorkspaceService } from '../publish/workspace';
 import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { stageLabel } from '../runtime/session';
 import { JobConflictError, JobManager, type JobContext, type JobOutcome } from './jobs';
 import { CSRF_HEADER, securityHeaders, sessionGuard, type SessionSecrets } from './security';
+import { readTraceabilityView } from './traceabilityView';
 import { listPublications, overviewView, readPublicationRecord, sourceView, workspaceView } from './views';
 import { RESOURCE_ID } from '../resources/schema';
 import { parseSuiteReference, SUITE_ERROR_STATUS, SuiteProvider, SuiteSourceError } from '../resources/adoSuite';
 import { DOCUMENT_ERROR_STATUS, DocumentSourceError, documentSourceAvailability, parseWikiReference, previewUpload, uploadForSave, WikiProvider } from '../resources/externalDocument';
 import { DOCUMENT_LIMITS } from '../resources/schema';
 import { ResourceError, ResourceService } from '../resources/service';
+import { LibraryError, ReferenceLibraryService } from '../resources/library/store';
+import { registerLibraryRoutes } from './libraryRoutes';
+import { RunOnlyResourceStore } from '../resources/runonly/store';
+import { registerRunResourceRoutes } from './runResourceRoutes';
+import { resolveReferenceResources } from '../resources/library/resolve';
+import type { ResourceStage } from '../resources/schema';
 import { ReportError } from '../report/collect';
 import { PdfRenderError, type PdfRenderer } from '../report/pdf';
 import { REPORT_ID, ReportService } from '../report/service';
@@ -52,9 +84,16 @@ export interface ServerDeps {
   project?: import('../../projects/context').ProjectContext;
   /** Configuration sources for the settings provenance display (Milestone R.2); tests inject synthetic ones. */
   configurationSources?: ConfigSources;
+  /**
+   * Tests only: a test plan handed to the analysis stage (see AnalyzeDeps.plan). The Workspace never supplies one,
+   * so analysis does not search plan-dependent coverage.
+   */
+  analysisPlan?: { planId: number; planName: string };
   /** undefined: load from environment / .env. null: not configured. */
   tmConfig?: TestManagementConfig | null;
   client?: AdoClient | null;
+  /** Several configured projects (tests): the ADO configuration and client of each, keyed by the lower-cased project name. */
+  projectServices?: Record<string, { tmConfig: TestManagementConfig | null; client: AdoClient | null }>;
   /** Claude CLI runner; tests inject fakes so no subscription usage is consumed. */
   runClaude?: (request: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
   /** Claude executable; resolved from SM1_CLAUDE_PATH or PATH at job time when omitted. */
@@ -66,8 +105,21 @@ export interface ServerDeps {
   edgeVersion?: () => string | null;
   /** Execution engine overrides (tests: fake browser server, MCP client and sessions). */
   executionEngine?: EngineDeps;
+  /** Test seam for the Playwright run service (Execute workflow, Stage E5): the runner process, the CLI path and the per-test timeout. */
+  playwrightRunner?: Pick<PlaywrightRunDeps, 'runner' | 'playwrightCli' | 'testTimeoutMs'>;
+  /** Test seam for V2 Execute: the Playwright runner process of the run service, or the whole run service (tests: no Edge, no process). */
+  executionPlaywright?: { run?: Pick<ExecutionRunDeps, 'runner' | 'playwrightCli' | 'testTimeoutMs' | 'glueSource' | 'workspaceRoot'>; runner?: Pick<ExecutionPlaywrightRunService, 'run'> };
   /** Milestone 5: PDF renderer for QA reports (tests inject a fake; default: local headless Chromium). */
   reportRenderer?: PdfRenderer;
+  /**
+   * The standalone Planner agent (opt-in). When given, Save Plan launches that one named agent through the trusted sign-in; when absent the
+   * gateway-fronted planner session runs as before. The composition root decides; nothing here enables it by default.
+   */
+  plannerAgent?: Pick<PlannerAgentRunner, 'run'>;
+  /** The standalone Generator agent for Generate (GATEKEEPER_GENERATOR_AGENT=on); passed by `server/main.ts` only. */
+  generatorAgent?: Pick<GeneratorAgentRunner, 'run'>;
+  /** The standalone Healer agent for Heal and run again (GATEKEEPER_HEALER_AGENT=on); passed by `server/main.ts` only. */
+  healerAgent?: Pick<HealerAgentRunner, 'run'>;
   dev?: boolean;
   /** Static directory with the built UI (production mode). */
   staticDir?: string;
@@ -97,6 +149,7 @@ const resourceParam = (raw: string): string => { if (!RESOURCE_ID.test(raw)) thr
 const ResStages = z.array(z.string().max(40)).max(8);
 const ResDraft = { title: z.string().max(400), stages: ResStages, text: z.string().max(20_000).optional(), knowledgePath: z.string().max(120).optional() };
 const SuiteRef = z.union([z.number(), z.string().max(300)]);
+const PlanIdRef = z.number().int().positive().max(2_000_000_000);
 const CaseIds = z.array(z.number().int()).max(50);
 const Sha = z.string().regex(/^[0-9a-f]{64}$/);
 // R.8B-B3: an uploaded file travels base64-encoded inside the existing JSON body limit (no new body parser).
@@ -107,8 +160,15 @@ const DocWikiRef = { wiki: z.string().max(200).optional(), pageId: z.union([z.nu
 const Rev = z.number().int().nonnegative();
 const Hash = z.string().regex(/^[0-9a-f]{64}$/);
 const Ids = z.array(z.number().int().positive()).max(200);
+/** V2: `runOnly` is either every accepted story resource (true) or the resource IDs a person selected for this run. */
+const JobResources = z.object({ library: z.boolean().optional(), runOnly: z.union([z.boolean(), z.array(z.string().regex(/^TMP-\d{4}$/)).max(50)]).optional() }).strict();
 const Bodies = {
   input: z.object({ input: z.string().min(1).max(300) }).strict(),
+  // GateKeeper V2 (Stage 3): an explicit choice to give a run the project reference library and/or the staged run-only
+  // resources. Absent or both false: the run behaves exactly as before (per-story resources only).
+  jobInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional() }).strict(),
+  /** Generate only: an explicit earlier run whose Review answers the new run uses as clarifications. Absent: none (never implied). */
+  generateInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional(), clarificationsFrom: z.string().regex(/^[0-9TZ]+-[0-9a-f]{6}$/).optional() }).strict(),
   rev: z.object({ expectedRevision: Rev }).strict(),
   edit: z.object({ expectedRevision: Rev, expectedCaseRevision: z.number().int().positive(), content: z.record(z.string(), z.unknown()) }).strict(),
   add: z.object({ expectedRevision: Rev, content: z.record(z.string(), z.unknown()) }).strict(),
@@ -120,11 +180,20 @@ const Bodies = {
   clarify: z.object({ expectedRevision: Rev, text: z.string().min(1).max(4000), relatesTo: z.string().max(20).nullable() }).strict(),
   reassess: z.object({ expectedRevision: Rev, toRevision: z.number().int().positive(), rationale: z.string().max(4000) }).strict(),
   destination: z.object({ expectedRevision: Rev, destination: z.record(z.string(), z.unknown()) }).strict(),
-  preview: z.object({ runId: z.string().regex(RUN_ID) }).strict(),
+  // `policy` is chosen by the caller: absent is the standard policy (console, V1); the V2 Workspace sends 'simplified' (publish/policy.ts).
+  preview: z.object({ runId: z.string().regex(RUN_ID), policy: z.literal('simplified').optional(), crossProjectLink: z.boolean().optional(), fieldValues: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9_.]{0,100}$/), z.string().min(1).max(500)).optional(), replaceFieldValues: z.boolean().optional() }).strict(),
   pubApprove: z.object({ planSha256: Hash, extendIds: Ids.default([]), reuseLinkIds: Ids.default([]), suiteCreation: z.boolean().default(false), note: z.string().max(1000).optional() }).strict(),
-  apply: z.object({ planSha256: Hash, confirm: z.literal(true) }).strict(),
+  // The person types the selected suite's ID (checked against the run's recorded destination before any write).
+  apply: z.object({ planSha256: Hash, confirm: z.literal(true), confirmSuiteId: z.number().int().positive() }).strict(),
+  // The publishing destination of a run: a plan ID and a suite ID are the only inputs. Organization and project come
+  // from the configuration; the plan name is typed back by the person and checked against Azure DevOps.
+  adoTargetPreview: z.object({ planId: z.number().int().positive().max(2_000_000_000), suiteId: z.number().int().positive().max(2_000_000_000) }).strict(),
+  adoTargetSelect: z.object({
+    planId: z.number().int().positive().max(2_000_000_000), suiteId: z.number().int().positive().max(2_000_000_000),
+    previewSha256: Hash, typedPlanName: z.string().min(1).max(300), expectedRevision: Rev,
+  }).strict(),
   // Milestone 4B.1 execution planning and approval
-  execGenerate: z.object({ environment: z.string().max(40), caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional() }).strict(),
+  execGenerate: z.object({ environment: z.string().max(40), caseIds: z.array(z.string().regex(/^TC-\d{3}$/)).max(150).optional(), resources: JobResources.optional() }).strict(),
   execRev: z.object({ expectedPlanRevision: z.number().int().positive() }).strict(),
   execEdit: z.object({ expectedPlanRevision: z.number().int().positive(), expectedEntryRevision: z.number().int().positive(), draft: z.record(z.string(), z.unknown()) }).strict(),
   execAssess: z.object({ expectedPlanRevision: z.number().int().positive(), kind: z.string().max(40), rationale: z.string().max(2000) }).strict(),
@@ -150,7 +219,7 @@ const Bodies = {
   resultApply: z.object({ previewSha256: z.string().regex(/^[0-9a-f]{64}$/), overrideNewer: z.boolean().optional() }).strict(),
   // Milestone R.8B-B1 supplementary resources
   resAdd: z.object({
-    expectedRevision: Rev, type: z.string().max(40), ...ResDraft, suite: z.object({ suite: SuiteRef, caseIds: CaseIds, expectedRetrievalSha256: Sha }).strict().optional(),
+    expectedRevision: Rev, type: z.string().max(40), ...ResDraft, suite: z.object({ planId: PlanIdRef, suite: SuiteRef, caseIds: CaseIds, expectedRetrievalSha256: Sha }).strict().optional(),
     document: z.discriminatedUnion('source', [
       z.object({ source: z.literal('upload'), ...DocUpload, expectedPreviewSha256: Sha }).strict(),
       z.object({ source: z.literal('ado-wiki'), ...DocWikiRef, expectedPreviewSha256: Sha }).strict(),
@@ -167,8 +236,9 @@ const Bodies = {
   docUpload: z.object(DocUpload).strict(),
   docWiki: z.object(DocWikiRef).strict(),
   // R.8B-B2: a suite reference is a numeric ID (a URL is refused by parseSuiteReference, never fetched).
-  suiteDiscover: z.object({ suite: SuiteRef }).strict(),
-  suiteRetrieve: z.object({ suite: SuiteRef, caseIds: CaseIds }).strict(),
+  // The test plan is named by the person (its ID only); the backend reads its real name from Azure DevOps.
+  suiteDiscover: z.object({ planId: PlanIdRef, suite: SuiteRef }).strict(),
+  suiteRetrieve: z.object({ planId: PlanIdRef, suite: SuiteRef, caseIds: CaseIds }).strict(),
   resAccept: z.object({ expectedRevision: Rev, expectedResourceRevision: z.number().int().positive(), expectedContentSha256: Hash, note: z.string().max(2000).optional() }).strict(),
   resReject: z.object({ expectedRevision: Rev, expectedResourceRevision: z.number().int().positive(), reason: z.string().max(2000) }).strict(),
   resRetire: z.object({ expectedRevision: Rev, reason: z.string().max(2000) }).strict(),
@@ -179,34 +249,45 @@ const body = <T extends z.ZodTypeAny>(schema: T, req: Request): z.infer<T> => sc
 
 export function createApp(deps: ServerDeps) {
   const repoRoot = deps.repoRoot;
-  const config = deps.config ?? loadConfig(frameworkEnvSources(repoRoot), repoRoot, deps.project);
-  if (deps.project && deps.project !== config.project) throw new Error('Workspace project context does not match the loaded configuration.');
+  // With several configured projects this is the project-neutral configuration; each story's routes use a copy bound to its own project.
+  const baseConfig = deps.config ?? loadConfig(frameworkEnvSources(repoRoot), repoRoot, deps.project);
+  if (deps.project && deps.project !== baseConfig.project) throw new Error('Workspace project context does not match the loaded configuration.');
+  const multi = baseConfig.targets.length > 1;
+  const ignoredPlanWarning = legacyPlanWarning(baseConfig.ignoredPlanSettings ?? []);
+  const ignoredPlanWarnings = ignoredPlanWarning ? [ignoredPlanWarning] : [];
   // Names, sources and statuses only (never values), computed once like the configuration itself.
   const configSources = deps.configurationSources ?? readConfigSources(repoRoot);
   const configuration = configurationSummary(configSources);
-  let tmConfig: TestManagementConfig | null = null;
-  let tmConfigError: string | null = null;
-  if (deps.tmConfig !== undefined) tmConfig = deps.tmConfig;
-  else {
-    try { tmConfig = loadTestManagementConfig(readEnvSources(repoRoot)); } catch (error) { tmConfigError = error instanceof ConfigError ? error.message : 'Invalid ADO configuration.'; }
-  }
-  const client = deps.client !== undefined ? deps.client : tmConfig?.pat ? new AdoClient({ organization: tmConfig.organization, project: tmConfig.project, pat: tmConfig.pat }) : null;
-  const pat = tmConfig?.pat ?? null;
+  /** The Azure DevOps configuration and REST client of one project (several configured) or of the only project (null). */
+  const adoServicesCache = new Map<string, { tmConfig: TestManagementConfig | null; connection: AdoConnectionConfig | null; tmConfigError: string | null; client: AdoClient | null }>();
+  const adoServicesOf = (target: AdoTarget | null) => {
+    const key = target?.project.toLowerCase() ?? '';
+    const cached = adoServicesCache.get(key);
+    if (cached) return cached;
+    const injected = target ? deps.projectServices?.[key] : undefined;
+    // `connection` is the organization, project, PAT and write switch from the environment, never a plan. `tmConfig`
+    // is the plan-bound configuration: the environment never supplies one (the plan is chosen when publishing), so it
+    // exists only when one is injected.
+    let tmConfig: TestManagementConfig | null = null;
+    let connection: AdoConnectionConfig | null = null;
+    let tmConfigError: string | null = null;
+    if (injected) tmConfig = injected.tmConfig;
+    else if (!target && deps.tmConfig !== undefined) tmConfig = deps.tmConfig;
+    else {
+      try { connection = loadAdoConnection(readEnvSources(repoRoot), target?.project); } catch (error) { tmConfigError = error instanceof ConfigError ? error.message : 'Invalid ADO configuration.'; }
+    }
+    if (tmConfig) connection = tmConfig;
+    const client = injected ? injected.client : !target && deps.client !== undefined ? deps.client : connection?.pat ? new AdoClient({ organization: connection.organization, project: connection.project, pat: connection.pat }) : null;
+    const services = { tmConfig, connection, tmConfigError, client };
+    adoServicesCache.set(key, services);
+    return services;
+  };
+  // The PAT is one value for every project; the first target stands for credential scrubbing and error redaction.
+  const primary = adoServicesOf(multi ? baseConfig.targets[0] : null);
+  const pat = primary.connection?.pat ?? null;
   const actor = deps.actor ?? defaultActor();
   const baseRun = deps.runClaude ?? runClaude;
-  const workspaces = new WorkspaceService(config, { now: deps.now });
-  // R.8B-B1: review uses the existing reviewer allowlist through the workspace's authorize rule (no second list).
-  const resources = new ResourceService(config, { authorize: (a, what, opts) => workspaces.authorize(a, what, opts), now: deps.now });
-  const registry = new RegistryStore(config.artifactRoot, deps.now, config.project);
-  const jobs = new JobManager(config.project.id, () => [pat ?? '', deps.secrets.token, deps.secrets.csrf], deps.now);
-
-  const ado = () => {
-    if (!tmConfig) throw new HttpError(503, tmConfigError ?? 'Azure DevOps is not configured.');
-    if (!client) throw new HttpError(503, 'ADO_PAT is not configured in the git-ignored .env file; Azure DevOps reads and publication are unavailable. Analysis and generation do not need it.');
-    const tm = new TestManagementService(client, tmConfig);
-    const planner = new PublicationPlanner({ config, tmConfig, client, tm, workspaces, registry, now: deps.now });
-    return { tmConfig, client, tm, planner };
-  };
+  const jobs = new JobManager(baseConfig.project.id, () => [pat ?? '', deps.secrets.token, deps.secrets.csrf], deps.now);
 
   /**
    * Claude runner bound to a job: cancellation, sanitized progress and the current stage. The stage comes
@@ -225,9 +306,6 @@ export function createApp(deps: ServerDeps) {
     .sort((a, b) => b.length - a.length);
   const scrub = (text: string): string => credentialForms.reduce((t, s) => (t.includes(s) ? t.split(s).join('<redacted>') : t), text);
 
-  /** Full URL in the configured organization and project, so a job re-resolves to exactly this story. */
-  const canonicalInput = (s: StoryInput): string => canonicalStoryUrl(s.storyId, config.target);
-  const resolveInput = (raw: string): StoryInput => parseStoryInput([raw.trim()], config.target);
   const runStatusToJob = (status: string, failureKind: string | undefined): JobOutcome['state'] =>
     (failureKind === 'cancelled' ? 'cancelled' : status === 'complete' ? 'completed' : status === 'incomplete' ? 'incomplete' : 'failed');
 
@@ -244,6 +322,68 @@ export function createApp(deps: ServerDeps) {
     res.json = (value: unknown) => json(JSON.parse(scrub(JSON.stringify(value))));
     next();
   });
+
+  /**
+   * The routes of one project. With one configured project this is called once, exactly as the routes always
+   * were. With several, it is called once per project (a copy of the configuration bound to that project, its
+   * own REST client and its own services, sharing nothing but the job queue) and once more, without ADO
+   * services, for the few project-neutral routes (session, settings, story resolution, story and job lists).
+   */
+  const buildApi = (config: GatekeeperConfig, tmConfig: TestManagementConfig | null, connection: AdoConnectionConfig | null, tmConfigError: string | null, client: AdoClient | null): express.Router => {
+  const workspaces = new WorkspaceService(config, { now: deps.now });
+  // R.8B-B1: review uses the existing reviewer allowlist through the workspace's authorize rule (no second list).
+  const resources = new ResourceService(config, { authorize: (a, what, opts) => workspaces.authorize(a, what, opts), now: deps.now });
+  // GateKeeper V2 reference library (project level, under project_knowledge/<project>/). Separate from the per-story store above.
+  const library = new ReferenceLibraryService(config, { now: deps.now });
+  // Stage 2: temporary, run-only resources. Memory only (two-hour lifetime); never written anywhere.
+  const runOnly = new RunOnlyResourceStore(config, { now: deps.now });
+  const registry = new RegistryStore(config.artifactRoot, deps.now, config.project);
+  // The publishing destination of each run (plan and static parent suite), selected by a person; read-only toward Azure DevOps.
+  const adoTargets = new AdoTargetService(config, { client: client ?? undefined, authorize: (a, what, opts) => workspaces.authorize(a, what, opts), registry, now: deps.now });
+
+  /** The organization, project and client, with no plan: enough for reads that name no test plan (a wiki page). */
+  const adoConnection = () => {
+    if (!connection) throw new HttpError(503, tmConfigError ?? 'Azure DevOps is not configured.');
+    if (!client) throw new HttpError(503, 'ADO_PAT is not configured in the git-ignored .env file; Azure DevOps reads and publication are unavailable. Analysis and generation do not need it.');
+    return { connection, client };
+  };
+  const ado = () => {
+    adoConnection();
+    if (!tmConfig) throw new HttpError(503, 'No Azure DevOps test plan and suite are selected. The plan is no longer read from the configuration, and choosing the publishing destination is not available yet in this version, so features that need a test plan (publication, suite resources, result publication) are unavailable.');
+    if (!client) throw new HttpError(503, 'ADO_PAT is not configured in the git-ignored .env file; Azure DevOps reads and publication are unavailable. Analysis and generation do not need it.');
+    const tm = new TestManagementService(client, tmConfig);
+    return { tmConfig, client, tm };
+  };
+  /**
+   * The Azure DevOps services of one run, bound to the plan of the run's selected destination (never to the
+   * environment). A run without a selection, or with a damaged record, is refused.
+   */
+  const adoFor = (storyId: number, runId: string) => {
+    const { connection: conn, client: cl } = adoConnection();
+    const bound = adoTargets.bind(storyId, runId, conn);
+    const tm = new TestManagementService(cl, bound);
+    const planner = new PublicationPlanner({ config, tmConfig: bound, adoTargets, client: cl, tm, workspaces, registry, now: deps.now });
+    return { tmConfig: bound, client: cl, tm, planner };
+  };
+
+  const sharedMulti = config.targets.length > 1;
+  const storyScope = storyScopeOf(config);
+  /** Full URL in the configured organization and project, so a job re-resolves to exactly this story. */
+  const canonicalInput = (s: StoryInput): string => canonicalStoryUrl(s.storyId, sharedMulti ? { organization: storyScope.organization, project: s.project } : config.target);
+  const resolveInput = (raw: string): StoryInput => {
+    const text = raw.trim();
+    if (!sharedMulti) return parseStoryInput([text], config.target);
+    // Several projects: a bare ID is accepted only when the story's stored runs record its project; otherwise a full URL.
+    if (/^\d+$/.test(text)) {
+      const storyId = Number(text);
+      if (!Number.isSafeInteger(storyId) || storyId <= 0) throw new InputError('Story ID must be a positive safe integer.');
+      const target = resolveStoryTarget({ targets: config.targets, evidence: readProjectEvidence(config.artifactRoot, storyId) });
+      return { storyId, source: 'id', project: target.project };
+    }
+    const parsed = parseStoryInput([text], storyScope);
+    const target = resolveStoryTarget({ targets: config.targets, evidence: readProjectEvidence(config.artifactRoot, parsed.storyId), selection: parsed.project });
+    return { ...parsed, project: target.project };
+  };
 
   const api = express.Router();
 
@@ -269,8 +409,9 @@ export function createApp(deps: ServerDeps) {
   api.use('/jobs/generate', requireCapability('generate'));
   api.use('/stories/:storyId/runs/:runId/workspace', requireCapability('review'));
   api.use('/stories/:storyId/publications', requireCapability('publish'));
-  api.use('/ado/hierarchy', requireCapability('publish'));
+  api.use('/stories/:storyId/runs/:runId/ado-target', requireCapability('publish'));
   api.use('/stories/:storyId/runs/:runId/executions', requireCapability('execution-plan'));
+  api.use('/stories/:storyId/runs/:runId/execute', requireCapability('execution-plan'));
   // R.8B-B1: resources serve analysis, generation and execution planning; any one of them makes them available.
   const requireAnyCapability = (names: string[]) => (_req: Request, _res: Response, next: NextFunction) => {
     if (!names.some((n) => config.project.capabilities.includes(n))) { next(new HttpError(403, `Project "${config.project.id}" supports none of ${names.join(', ')}.`, 'capability-unavailable')); return; }
@@ -278,13 +419,15 @@ export function createApp(deps: ServerDeps) {
   };
   api.use('/stories/:storyId/resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
   api.use('/stories/:storyId/runs/:runId/resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
+  api.use('/library', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
+  api.use('/stories/:storyId/run-only-resources', requireAnyCapability(['analyze', 'generate', 'execution-plan']));
 
   api.get('/session', (_req, res) => { res.json({ csrfToken: deps.secrets.csrf, csrfHeader: CSRF_HEADER, actor }); });
 
   api.get('/settings', (_req, res) => {
     let defaultStory: { storyId: number; project: string; input: string } | null = null;
     let defaultStoryError: string | null = null;
-    try { const s = storyFromEnv(config.target, repoRoot); defaultStory = s ? { storyId: s.storyId, project: s.project, input: canonicalInput(s) } : null; } catch (error) { defaultStoryError = (error as Error).message; }
+    try { const s = storyFromEnv(storyScope, repoRoot); defaultStory = s ? { storyId: s.storyId, project: s.project, input: canonicalInput(s) } : null; } catch (error) { defaultStoryError = (error as Error).message; }
     res.json({
       product: productInfo(),
       project: {
@@ -310,25 +453,30 @@ export function createApp(deps: ServerDeps) {
         capabilities: PROJECT_CAPABILITIES.map((name) => ({ name, available: config.project.capabilities.includes(name) })),
         policyVersions: { policy: config.project.policy.version, dataPolicy: config.project.policy.dataPolicy.version },
         configurationPresence: {
-          adoConfigured: Boolean(tmConfig), adoPatConfigured: Boolean(tmConfig?.pat), claudePathConfigured: Boolean(config.claudePath),
+          adoConfigured: Boolean(connection) || sharedMulti, adoPatConfigured: Boolean(pat), claudePathConfigured: Boolean(config.claudePath),
           applicationUrls: Object.fromEntries(config.project.environments.map((environment) => [environment.id, Object.fromEntries(config.project.applications.map((application) => {
             const setting = application.urlSettings[environment.id] ?? `${environment.id.toUpperCase()}_${application.id.toUpperCase().replace(/-/g, '_')}`;
           return [application.id, Boolean((configSources.process[setting] ?? configSources.dotenv[setting])?.trim())];
           }))])),
         },
       },
-      ado: tmConfig ? {
-        organization: tmConfig.organization, project: tmConfig.project, planId: tmConfig.planId, planName: tmConfig.expectedPlanName,
-        patConfigured: Boolean(tmConfig.pat), writesEnabled: tmConfig.allowWrites,
+      ado: connection ? {
+        organization: connection.organization, project: connection.project, planId: tmConfig?.planId ?? null, planName: tmConfig?.expectedPlanName ?? null,
+        patConfigured: Boolean(connection.pat), writesEnabled: connection.allowWrites,
       } : null,
       adoError: tmConfigError,
-      storyScope: { organization: config.target.organization, project: config.target.project },
+      // Names only: legacy plan settings that are set but ignored (the plan is chosen when publishing).
+      adoWarnings: ignoredPlanWarnings,
+      storyScope: { organization: storyScope.organization, project: storyScope.projects ? storyScope.projects.join(', ') : storyScope.project },
+      // Safe metadata of every enabled project. No test plan: it is chosen when publishing.
+      adoProjects: baseConfig.targets.map((t) => ({ project: t.project })),
+      multiProject: baseConfig.targets.length > 1,
       defaultStory, defaultStoryEnv: STORY_ENV, defaultStoryError,
       actor, authorizedReviewers: config.publish.authorizedReviewers, actorAuthorized: config.publish.authorizedReviewers.map((r) => r.toLowerCase()).includes(actor.toLowerCase()),
       artifactRoot: path.relative(repoRoot, config.artifactRoot) || '.',
       models: { analysis: config.model, publication: config.publish.model },
       limits: { maxTestCases: config.generation.maxTestCases, allowTicketValues: config.generation.allowTicketValues, timeoutMs: config.timeoutMs },
-      integrations: { claudeCli: config.claudePath ? 'configured path' : 'resolved from PATH at run time', adoRest: client ? 'available' : 'unavailable (no PAT)', mcpConnector: 'used by Claude sessions (verified per run)' },
+      integrations: { claudeCli: config.claudePath ? 'configured path' : 'resolved from PATH at run time', adoRest: client || (sharedMulti && pat) ? 'available' : 'unavailable (no PAT)', mcpConnector: 'used by Claude sessions (verified per run)' },
       writeControls: 'Writes need ADO_ALLOW_WRITES=true in .env, an authorized reviewer, an approved plan and an explicit confirmation. These cannot be changed from the browser.',
       configuration,
     });
@@ -336,7 +484,32 @@ export function createApp(deps: ServerDeps) {
 
   api.post('/story/resolve', (req, res) => {
     const { input } = body(Bodies.input, req);
-    try { const s = resolveInput(input); res.json({ storyId: s.storyId, project: s.project, input: canonicalInput(s) }); } catch (error) { throw new HttpError(400, (error as Error).message); }
+    try { const s = resolveInput(input); res.json({ storyId: s.storyId, project: s.project, input: canonicalInput(s) }); } catch (error) {
+      if (error instanceof AdoProjectError) throw new HttpError(409, error.message, `ado-project-${error.code}`);
+      throw new HttpError(400, (error as Error).message);
+    }
+  });
+
+  /**
+   * Read-only display aid: the title and type of the story in its own project, read live through the existing REST client.
+   * The input is resolved exactly like `/story/resolve` (no organization, project or URL beyond it). It never writes, never
+   * starts Claude and returns nothing but the sanitized title and type; any failure is a null title, not an error.
+   */
+  api.post('/story/title', async (req, res) => {
+    const { input } = body(Bodies.input, req);
+    let story: StoryInput;
+    try { story = resolveInput(input); } catch (error) {
+      if (error instanceof AdoProjectError) throw new HttpError(409, error.message, `ado-project-${error.code}`);
+      throw new HttpError(400, (error as Error).message);
+    }
+    const none = { title: null, type: null };
+    if (!connection || !client) { res.json(none); return; }
+    try {
+      const [item] = await client.getWorkItemsBatch([story.storyId], ['System.Title', 'System.WorkItemType', 'System.TeamProject']);
+      const text = (v: unknown, max: number): string | null => { const t = typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max) : ''; return t || null; };
+      const inProject = String(item?.fields['System.TeamProject'] ?? '').toLowerCase() === connection.project.toLowerCase();
+      res.json(item && inProject ? { title: text(item.fields['System.Title'], 300), type: text(item.fields['System.WorkItemType'], 60) } : none);
+    } catch { res.json(none); }
   });
 
   api.get('/stories', (_req, res) => {
@@ -382,33 +555,49 @@ export function createApp(deps: ServerDeps) {
 
   // ---- supplementary resources (Milestone R.8B-B1): one story-scoped collection shared by Analyze, Generate and Execute
   // R.8B-B3: the view also says which document sources are available; an unconfigured provider is never offered.
-  const resourcesView = (storyId: number) => ({ ...resources.view(storyId), documentSources: documentSourceAvailability(Boolean(tmConfig && client)) });
+  const resourcesView = (storyId: number) => ({ ...resources.view(storyId), documentSources: documentSourceAvailability(Boolean(connection && client)) });
   api.get('/stories/:storyId/resources', (req, res) => { res.json(resourcesView(storyParam(req.params.storyId))); });
   // R.8B-B2: existing ADO test suites. Read-only provider operations, each started explicitly by the user, against
   // the configured plan only (no organization, project, plan or URL from the client). Nothing here stores anything.
-  const suiteProvider = () => {
-    const a = ado();
-    return new SuiteProvider({ tm: a.tm, client: a.client, configured: a.tmConfig, target: config.target, now: deps.now });
+  // The plan is the one the person names (its ID); it is read live (read-only) and must belong to the configured
+  // organization and project. Its real name is what the provider and the stored provenance use.
+  const suiteProvider = async (planId: number) => {
+    const { connection: conn, client: cl } = adoConnection();
+    const t = config.target;
+    const live = await inspectPlanAndSuite(cl, { organization: t.organization, project: t.project }, planId);
+    const bound = bindPlan(conn, { planId: live.plan.id, planName: live.plan.name });
+    return new SuiteProvider({ tm: new TestManagementService(cl, bound), client: cl, configured: bound, target: t, now: deps.now });
   };
   const suiteOpts = (storyId: number) => ({ storyId, allowTicketValues: config.generation.allowTicketValues });
   api.post('/stories/:storyId/resources/ado-suite/discover', async (req, res) => {
     const storyId = storyParam(req.params.storyId);
     const b = body(Bodies.suiteDiscover, req);
     workspaces.authorize(actor, 'look up an Azure DevOps suite for a supplementary resource');
-    res.json(await suiteProvider().discover(parseSuiteReference(b.suite), suiteOpts(storyId)));
+    const suiteId = parseSuiteReference(b.suite); // a pasted URL is refused before anything is requested
+    res.json(await (await suiteProvider(b.planId)).discover(suiteId, suiteOpts(storyId)));
   });
   api.post('/stories/:storyId/resources/ado-suite/retrieve', async (req, res) => {
     const storyId = storyParam(req.params.storyId);
     const b = body(Bodies.suiteRetrieve, req);
     workspaces.authorize(actor, 'retrieve Azure DevOps test cases for a supplementary resource');
-    const { content: _content, ...preview } = await suiteProvider().retrieve(parseSuiteReference(b.suite), b.caseIds, suiteOpts(storyId));
+    const suiteId = parseSuiteReference(b.suite);
+    const { content: _content, ...preview } = await (await suiteProvider(b.planId)).retrieve(suiteId, b.caseIds, suiteOpts(storyId));
     res.json(preview);
+  });
+
+  registerLibraryRoutes({
+    api, library, actor, suiteProvider,
+    allowTicketValues: config.generation.allowTicketValues, now: deps.now,
+  });
+  registerRunResourceRoutes({
+    api, store: runOnly, actor, parseStory: storyParam,
+    suiteProvider, wikiProvider: () => wikiProvider(), target: () => config.target, allowTicketValues: config.generation.allowTicketValues,
   });
 
   // R.8B-B3: external documents. Each read is an explicit user action; nothing is stored by a preview.
   const wikiProvider = () => {
-    const a = ado();
-    return new WikiProvider({ client: a.client, configured: { organization: a.tmConfig.organization, project: a.tmConfig.project }, target: config.target, now: deps.now });
+    const a = adoConnection();
+    return new WikiProvider({ client: a.client, configured: { organization: a.connection.organization, project: a.connection.project }, target: config.target, now: deps.now });
   };
   const decodeUpload = (b64: string): Buffer => {
     if (b64.length % 4 !== 0) throw new HttpError(400, 'The uploaded file is not valid base64.');
@@ -439,7 +628,7 @@ export function createApp(deps: ServerDeps) {
     if ((b.type === 'ado-suite') !== Boolean(ref)) throw new HttpError(400, b.type === 'ado-suite' ? 'A suite resource needs the suite, the selected cases and the preview you reviewed.' : 'Only a suite resource has suite details.');
     if ((b.type === 'external-document') !== Boolean(doc)) throw new HttpError(400, b.type === 'external-document' ? 'A document resource needs the document and the preview you reviewed.' : 'Only a document resource has document details.');
     // The stored content is retrieved again and must match the preview the user reviewed (never taken from the body).
-    const suite = ref ? (workspaces.authorize(actor, 'add a supplementary resource'), await suiteProvider().retrieveForSave(parseSuiteReference(ref.suite), ref.caseIds, ref.expectedRetrievalSha256, suiteOpts(storyId))) : undefined;
+    const suite = ref ? (workspaces.authorize(actor, 'add a supplementary resource'), await (await suiteProvider(ref.planId)).retrieveForSave(parseSuiteReference(ref.suite), ref.caseIds, ref.expectedRetrievalSha256, suiteOpts(storyId))) : undefined;
     let document;
     if (doc) {
       workspaces.authorize(actor, 'add a supplementary resource');
@@ -469,7 +658,8 @@ export function createApp(deps: ServerDeps) {
       const source = resources.suiteSource(storyId, resourceId);
       if (!source) throw new HttpError(400, `${resourceId} is not a suite resource.`);
       workspaces.authorize(actor, 'edit a supplementary resource');
-      suite = await suiteProvider().retrieveForSave(source.suiteId, ref.caseIds, ref.expectedRetrievalSha256, suiteOpts(storyId));
+      // A refresh always uses the plan the resource was retrieved from (the client cannot change it).
+      suite = await (await suiteProvider(source.planId)).retrieveForSave(source.suiteId, ref.caseIds, ref.expectedRetrievalSha256, suiteOpts(storyId));
     }
     await resources.edit(storyId, { actor, resourceId, ...b, suite, document });
     res.json(resourcesView(storyId));
@@ -490,7 +680,7 @@ export function createApp(deps: ServerDeps) {
   api.get('/stories/:storyId/runs/:runId/resources', (req, res) => {
     const { storyId, runId } = run(req);
     const view = readRunView(config.artifactRoot, storyId, runId);
-    const r = readRunSnapshot(config.artifactRoot, storyId, runId, view.manifest);
+    const r = readRunSnapshot(config.artifactRoot, storyId, runId);
     const s = r.snapshot;
     let planning: Record<string, unknown> | null = null;
     let planningProblem: string | null = null;
@@ -527,6 +717,31 @@ export function createApp(deps: ServerDeps) {
   api.get('/stories/:storyId/runs/:runId/workspace/audit', (req, res) => {
     const { storyId, runId } = run(req);
     res.json(workspaces.audit(storyId, runId));
+  });
+  // Stage 4: read-only views for the review experience. They write nothing and accept no path or content.
+  api.get('/stories/:storyId/runs/:runId/workspace/traceability', (req, res) => {
+    const { storyId, runId } = run(req);
+    res.json(readTraceabilityView(config.artifactRoot, storyId, runId));
+  });
+  // The export summary describes the import profile (the V2 download), so it applies the same assumption-answer rule.
+  const exportAssumptions = (storyId: number, runId: string) => assumptionNotesReader(() => readAssumptionContext(config, workspaces, storyId, runId));
+  api.get('/stories/:storyId/runs/:runId/workspace/export', (req, res) => {
+    const { storyId, runId } = run(req);
+    const { csv: _csv, ...summary } = buildAdoExport(workspaces.require(storyId, runId).cases, { assumptions: exportAssumptions(storyId, runId) });
+    res.json(summary);
+  });
+  api.get('/stories/:storyId/runs/:runId/workspace/export.csv', (req, res) => {
+    const { storyId, runId } = run(req);
+    // The Azure DevOps import profile (V2) is opt-in; without it the file is exactly what it always was. Its Area Path is the story's Azure DevOps project name.
+    const profile = req.query.profile;
+    if (profile !== undefined && profile !== 'import') throw new HttpError(400, 'Unknown export profile.');
+    const areaPath = profile === 'import' ? resolveStoryTarget({ targets: config.targets, evidence: readProjectEvidence(config.artifactRoot, storyId), selection: null }).project : null;
+    const result = buildAdoExport(workspaces.require(storyId, runId).cases, areaPath ? { importProfile: { areaPath }, assumptions: exportAssumptions(storyId, runId) } : {});
+    if (result.included.length === 0) throw new HttpError(409, 'No approved case can be exported.', 'nothing-to-export');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="gatekeeper-${storyId}-${runId}-${areaPath ? 'ado-import' : 'test-cases'}.csv"`);
+    res.type('text/csv; charset=utf-8').send(result.csv);
   });
   api.post('/stories/:storyId/runs/:runId/workspace/validate/:caseId', (req, res) => {
     const { storyId, runId } = run(req);
@@ -619,24 +834,120 @@ export function createApp(deps: ServerDeps) {
   });
 
   // ---- jobs (Claude workflows)
+  /** Stage 3: library and run-only resources for a new run, resolved and checked now; undefined when the job did not ask for them. */
+  const referenceResources = async (storyId: number, stages: ResourceStage[], opt: z.infer<typeof JobResources> | undefined) => {
+    // A list holds the story resources a person selected for this run; an empty list selects none.
+    const ro = Array.isArray(opt?.runOnly) ? (opt.runOnly.length ? opt.runOnly : false) : Boolean(opt?.runOnly);
+    if (!opt?.library && !ro) return undefined;
+    return resolveReferenceResources({ config, library, runOnly, suiteProvider, wikiProvider: () => wikiProvider(), now: deps.now }, storyId, stages, { library: Boolean(opt?.library), runOnly: ro });
+  };
+  /** The pipeline's deps for a job: the job's Claude runner, stage announcements, the run's ID as soon as it exists, and the credentials to keep out of files. */
+  const pipelineJobDeps = (ctx: JobContext) => ({
+    run: jobRunner(ctx), onStage: (label: string) => ctx.stage(label), onRunCreated: (runId: string) => ctx.setRunId(runId),
+    executable: deps.claudeExecutable, plan: deps.analysisPlan, now: deps.now, secrets: () => credentialForms,
+  });
   api.post('/jobs/analyze', (req, res) => {
-    const input = resolveOrThrow(body(Bodies.input, req).input);
+    const jb = body(Bodies.jobInput, req);
+    const input = resolveOrThrow(jb.input);
     const job = jobs.submit({ kind: 'analyze', storyId: input.storyId }, async (ctx) => {
-      const r = await analyzeStory(input, config, { run: jobRunner(ctx), executable: deps.claudeExecutable });
+      const libraryResources = await referenceResources(input.storyId, ['analysis'], jb.resources);
+      const r = await analyzeStory(input, config, { run: jobRunner(ctx), executable: deps.claudeExecutable, plan: deps.analysisPlan, ...(libraryResources ? { libraryResources } : {}) });
       const runId = r.artifactDir ? path.basename(r.artifactDir) : null;
       return { state: runStatusToJob(r.status, r.failure?.kind), runId, result: { status: r.status, issues: r.issues.length }, error: r.failure?.message ?? null };
     });
     res.status(202).json(job);
   });
   api.post('/jobs/generate', (req, res) => {
-    const input = resolveOrThrow(body(Bodies.input, req).input);
+    const jb = body(Bodies.generateInput, req);
+    const input = resolveOrThrow(jb.input);
+    // The chosen run must be a completed, usable run of this story: checked now, read again (and frozen) when the run's fetch stage runs.
+    const from = jb.clarificationsFrom;
+    if (from) executeReview.agentContext(input.storyId, from);
     const job = jobs.submit({ kind: 'generate', storyId: input.storyId }, async (ctx) => {
-      const r = await generateForStory(input, config, 'generate', { run: jobRunner(ctx), executable: deps.claudeExecutable });
-      const runId = r.artifactDir ? path.basename(r.artifactDir) : null;
-      // Incomplete (CLI exit code 3) keeps every generated case reviewable.
-      return { state: runStatusToJob(r.status, r.failure?.kind), runId, result: { status: r.status, statusReasons: r.statusReasons, testCases: r.design?.testCases.length ?? 0 }, error: r.failure?.message ?? null };
+      const libraryResources = await referenceResources(input.storyId, ['analysis', 'generation', 'review'], jb.resources);
+      const request = { input: jb.input, resources: { ...(jb.resources?.library !== undefined ? { library: jb.resources.library } : {}), ...(jb.resources?.runOnly !== undefined ? { runOnly: jb.resources.runOnly } : {}) }, ...(from ? { clarificationsFrom: from } : {}) };
+      // The run exists as soon as the job starts (its ID is shown while the stages work); a stage failure keeps everything done so far.
+      const r = await generateForStory(input, config, 'generate', { ...pipelineJobDeps(ctx), request, ...(libraryResources ? { libraryResources } : {}), ...(from ? { clarifications: () => executeReview.agentContext(input.storyId, from) } : {}) });
+      // Only a run whose five stages all completed is complete; one with open findings stays reviewable (incomplete, CLI exit code 3).
+      return generateJobOutcome(r);
     });
     res.status(202).json(job);
+  });
+  registerPipelineRoutes({
+    api, config, jobs, storyParam, runParam, jobDeps: pipelineJobDeps,
+    resourcesFor: (storyId, request) => referenceResources(storyId, ['analysis', 'generation', 'review'], request),
+    clarificationsFor: (storyId, sourceRunId) => () => executeReview.agentContext(storyId, sourceRunId),
+  });
+  // Review redesign (Stage R1): gaps and required test data of one completed run. Test case approvals stay in the workspace routes above.
+  registerReviewRoutes({
+    api, config, storyParam, runParam, actor, badRequest: (message) => new HttpError(400, message),
+    service: new ReviewService(config, { now: deps.now, assertRunUsable: (storyId, runId) => { workspaces.loadRun(storyId, runId); }, readWorkspace: (storyId, runId) => workspaces.read(storyId, runId), syncDecisions: (storyId, runId, caseIds) => workspaces.syncDecisions(storyId, runId, caseIds) }),
+    // The story list spans every configured ADO project, so it verifies the run itself and leaves the ADO-project check to each story's routes.
+    listingService: new ReviewService(config, { now: deps.now, assertRunUsable: (storyId, runId) => { loadStoredRun(config.artifactRoot, storyId, runId); }, readWorkspace: (storyId, runId) => workspaces.read(storyId, runId) }),
+  });
+  // Playwright Tests workflow (Execute). The view has no syncDecisions, so opening it writes nothing. Stage E2: one planner attempt as a job,
+  // through the existing guarded, read-only browser path (the engine's browser test doubles are shared, so tests run without Edge or Claude).
+  const executeReview = new ReviewService(config, { now: deps.now, assertRunUsable: (storyId, runId) => { workspaces.loadRun(storyId, runId); }, readWorkspace: (storyId, runId) => workspaces.read(storyId, runId) });
+  const playwrightPlanner = (ctx?: JobContext) => new PlaywrightPlanService(config, executeReview, workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, ...deps.executionEngine });
+  const playwrightGenerator = (ctx?: JobContext) => new PlaywrightGenerateService(config, executeReview, workspaces, { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
+  const executionStories = (ctx?: JobContext) => new ExecutionStoryService(config, executeReview, workspaces, { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
+  // Which Save Plan or Execute job of the story is queued or running ('execute' wins when both are listed). They exclude each other.
+  const playwrightJobActive = (storyId: number, runId: string): false | 'plan' | 'execute' => {
+    const live = jobs.list().filter((j) => (j.kind === 'execution-playwright-plan' || j.kind === 'execution-playwright-execute') && j.storyId === storyId && (j.runId === null || j.runId === runId) && (j.state === 'queued' || j.state === 'running'));
+    return live.some((j) => j.kind === 'execution-playwright-execute') ? 'execute' : live.length ? 'plan' : false;
+  };
+  const execPlaywrightPlanner = (ctx?: JobContext) => new ExecutionPlaywrightPlanService(config, executionStories(ctx), playwrightPlanner(ctx), { now: deps.now, executeCheck: (ids) => execPwExecutor().readiness(ids), jobActive: playwrightJobActive, ...(deps.plannerAgent ? { plannerAgent: deps.plannerAgent } : {}) });
+  // V2 Execute: one job = generate (valid tests are reused) -> run -> report, from the existing services only. Readiness is the backend's.
+  const execPwReporter = new ExecutionPlaywrightReportService(config, { now: deps.now, render: deps.reportRenderer });
+  const execPwGenerator = (ctx?: JobContext) => new ExecutionPlaywrightGenerateService(config, executionStories(ctx), { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, ...(deps.generatorAgent ? { generatorAgent: deps.generatorAgent, signedIn: playwrightPlanner(ctx) } : {}) });
+  const execPwHealer = (ctx?: JobContext) => new ExecutionPlaywrightHealService(config, executionStories(ctx), { now: deps.now, ...(deps.healerAgent ? { healerAgent: deps.healerAgent, signedIn: playwrightPlanner(ctx) } : {}) });
+  const execPwRunService = new ExecutionPlaywrightRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, ...(deps.executionPlaywright?.run ?? {}) });
+  const execPwExecutor = (ctx?: JobContext) => new ExecutionPlaywrightExecuteService(config, executionStories(), execPwGenerator(ctx), deps.executionPlaywright?.runner ?? execPwRunService, execPwReporter, { now: deps.now, jobActive: playwrightJobActive, ...(deps.executionEngine?.browserConfig ? { browserConfig: deps.executionEngine.browserConfig } : {}), ...(deps.executionEngine?.environmentPolicy ? { environmentPolicy: deps.executionEngine.environmentPolicy } : {}) });
+  const storyRunner = (ctx?: JobContext) => new ExecutionStoryRunService(config, executionStories(), { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable, render: deps.reportRenderer });
+  const playwrightRunner = (_ctx?: JobContext) => new PlaywrightRunService(config, executeReview, workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, ...deps.executionEngine, ...(deps.playwrightRunner ?? {}) });
+  registerExecuteRoutes({
+    api, config, actor, storyParam, runParam, review: executeReview, planner: playwrightPlanner(), generator: playwrightGenerator(), runner: playwrightRunner(),
+    stories: executionStories(),
+    execPlan: execPlaywrightPlanner(),
+    startExecPlan: ({ storyId, runId, executionId, instructions }) => jobs.submit({ kind: 'execution-playwright-plan', storyId, runId }, async (ctx) => {
+      const r = await execPlaywrightPlanner(ctx).savePlan({ storyId, runId, executionId, actor, progress: ctx, ...(instructions !== undefined ? { instructions } : {}) });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId, status: r.status, ...(r.planned !== undefined ? { planned: r.planned, skipped: r.skipped ?? [] } : {}) }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    execute: execPwExecutor(),
+    startExecute: ({ storyId, runId, executionId, typedName }) => jobs.submit({ kind: 'execution-playwright-execute', storyId, runId }, async (ctx) => {
+      const r = await execPwExecutor(ctx).execute({ storyId, runId, executionId, typedName, actor, progress: ctx });
+      return { state: r.status, runId, result: { executionId, status: r.status, phase: r.phase, generation: r.generation, run: r.run, report: r.report }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    heal: execPwHealer(),
+    startHeal: ({ storyId, runId, executionId, typedName }) => jobs.submit({ kind: 'execution-playwright-execute', storyId, runId }, async (ctx) => {
+      // One job: repair the failed tests, then the ordinary Execute (the repaired tests are valid for the unchanged plan, so nothing is generated again).
+      const h = await execPwHealer(ctx).heal({ storyId, runId, executionId, actor, progress: ctx });
+      if (h.status === 'cancelled') return { state: 'cancelled', runId, result: { executionId, status: 'cancelled', phase: 'heal', heal: h }, error: null };
+      if (h.status === 'failed') ctx.log('The tests could not be repaired. The earlier tests are run again.', 'warn');
+      const r = await execPwExecutor(ctx).execute({ storyId, runId, executionId, typedName, actor, progress: ctx });
+      return { state: r.status, runId, result: { executionId, status: r.status, phase: r.phase, generation: r.generation, run: r.run, report: r.report, heal: h }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    storyRun: storyRunner(),
+    startStoryRun: ({ storyId, runId, executionId }) => jobs.submit({ kind: 'execution-story-run', storyId, runId }, async (ctx) => {
+      const r = await storyRunner(ctx).run({ storyId, runId, executionId, actor, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId, status: r.status, totalTokens: r.totalTokens }, error: r.failure ? r.failure.message.slice(0, 1500) : null };
+    }),
+    startStory: ({ storyId, runId }) => jobs.submit({ kind: 'execution-story', storyId, runId }, async (ctx) => {
+      const r = await executionStories(ctx).generate({ storyId, runId, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { executionId: r.executionId, status: r.status, storyState: r.state }, error: r.failure ? [r.failure.message, ...r.issues].join(' | ').slice(0, 1500) : null };
+    }),
+    startRun: ({ storyId, runId, generationId, typedName, acknowledgeWrites }) => jobs.submit({ kind: 'playwright-run', storyId, runId }, async (ctx) => {
+      const r = await playwrightRunner(ctx).run({ storyId, runId, generationId, typedName, acknowledgeWrites, actor, progress: ctx });
+      return { state: r.status, runId, result: { executionRunId: r.executionRunId, status: r.status }, error: r.failure?.message ?? null };
+    }),
+    startGenerate: ({ storyId, runId }) => jobs.submit({ kind: 'playwright-generate', storyId, runId }, async (ctx) => {
+      const r = await playwrightGenerator(ctx).generate({ storyId, runId, actor, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { generationId: r.generationId, status: r.status }, error: r.failure ? [r.failure.message, ...r.issues].join(' | ').slice(0, 1500) : null };
+    }),
+    startPlan: ({ storyId, runId, environment }) => jobs.submit({ kind: 'playwright-plan', storyId, runId }, async (ctx) => {
+      const r = await playwrightPlanner(ctx).plan({ storyId, runId, environment, actor, progress: ctx });
+      return { state: r.status === 'succeeded' ? 'completed' : r.status === 'cancelled' ? 'cancelled' : 'failed', runId, result: { attemptId: r.attemptId, planRevision: r.planRevision, status: r.status }, error: r.failure?.message ?? null };
+    }),
   });
   api.post('/stories/:storyId/runs/:runId/workspace/review', (req, res) => {
     const { storyId, runId } = run(req);
@@ -645,7 +956,7 @@ export function createApp(deps: ServerDeps) {
     // Checked before queueing so a stale page gets an immediate 409 instead of a failed job (re-checked by the service).
     if (current.revision !== b.expectedRevision) throw new StaleRevisionError(`Workspace changed since you loaded it (expected revision ${b.expectedRevision}, current ${current.revision}).`, b.expectedRevision, current.revision);
     const job = jobs.submit({ kind: 'review', storyId, runId }, async (ctx) => {
-      const reviewer = new WorkspaceService(config, { now: deps.now, run: jobRunner(ctx), executable: deps.claudeExecutable });
+      const reviewer = new WorkspaceService(config, { now: deps.now, run: jobRunner(ctx), executable: deps.claudeExecutable, clarifications: (s, r) => executeReview.agentContext(s, r) });
       const r = await reviewer.runAdditionalReview(storyId, runId, { actor, expectedRevision: b.expectedRevision });
       return { state: r.status === 'complete' ? 'completed' : runStatusToJob('failed', r.outcome.failure?.kind), runId, result: { reviewId: r.reviewId, status: r.status, findings: r.findings.length }, error: r.status === 'complete' ? null : r.outcome.failure?.message ?? `review ${r.status}` };
     });
@@ -685,7 +996,7 @@ export function createApp(deps: ServerDeps) {
   // writes to Azure DevOps. Execution runs only approved cases, through the engine and its gateway.
   const executions = (ctx?: JobContext) => new ExecutionPlanService(config, workspaces, registry, { now: deps.now, run: ctx ? jobRunner(ctx) : baseRun, executable: deps.claudeExecutable });
   const exec = (req: Request) => ({ ...run(req), executionId: execParam(String(req.params.executionId)) });
-  const engine = (ctx?: JobContext) => new ExecutionEngine(config, executions(ctx), workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, run: ctx ? jobRunner(ctx) : baseRun, ...deps.executionEngine });
+  const engine = (ctx?: JobContext) => new ExecutionEngine(config, executions(ctx), workspaces, { now: deps.now, edgeVersion: deps.edgeVersion, run: ctx ? jobRunner(ctx) : baseRun, reviewData: executeReview, ...deps.executionEngine });
   const envInfo = (key: string) => {
     try {
       const b = loadEnvironmentBrowserConfig(key, browserEnvSources(repoRoot, process.env, config.project), repoRoot, undefined, config.project);
@@ -714,7 +1025,9 @@ export function createApp(deps: ServerDeps) {
     executions().preflight({ storyId, runId, environment: b.environment, caseIds: b.caseIds });
     const job = jobs.submit({ kind: 'execution-plan', storyId, runId }, async (ctx) => {
       ctx.stage('execution planning');
-      const r = await executions(ctx).generate({ storyId, runId, environment: b.environment, caseIds: b.caseIds, actor, signal: ctx.signal });
+      // Stage 4: library and run-only resources only when the request asks for them; resolved and checked now, frozen in the plan.
+      const libraryResources = await referenceResources(storyId, ['execution-planning'], b.resources);
+      const r = await executions(ctx).generate({ storyId, runId, environment: b.environment, caseIds: b.caseIds, actor, signal: ctx.signal, ...(libraryResources ? { libraryResources } : {}) });
       return { state: 'completed', runId, result: { executionId: r.executionId, cases: r.plan.cases.length, revision: r.plan.revision }, error: null };
     });
     res.status(202).json(job);
@@ -793,7 +1106,8 @@ export function createApp(deps: ServerDeps) {
       results: e.results(k),
       evidence: e.evidenceIndex(k).items,
       amendments: executions().amendments(k).records,
-      readiness: { runnable: r.runnable.map((x) => x.localCaseId), skipped: r.skipped, blockers: r.blockers, suppliable: suppliableData(r.runnable) },
+      log: e.executionLog(k),
+      readiness: { runnable: r.runnable.map((x) => x.localCaseId), skipped: r.skipped, blockers: r.blockers, suppliable: suppliableData(r.runnable), reviewData: e.reviewDataStatus(k) },
     });
   });
   api.get('/stories/:storyId/runs/:runId/executions/:executionId/evidence/:evidenceId', (req, res) => {
@@ -832,12 +1146,15 @@ export function createApp(deps: ServerDeps) {
   // ---- Milestone 4B.4: publication of one selected, completed attempt's Passed and Failed outcomes to the
   // existing ADO test points. The target comes only from the persisted result and the verified publication
   // registry; the client supplies the attempt, the confirmed preview hash and the override decision.
-  const resultPublications = () => new ResultPublicationService({ config, plans: executions(), engine: engine(), registry, workspaces, ado: () => { const a = ado(); return { tmConfig: a.tmConfig, client: a.client, tm: a.tm }; }, now: deps.now });
+  const resultPublications = () => new ResultPublicationService({ config, plans: executions(), engine: engine(), registry, workspaces, ado: (k) => { const a = adoFor(k.storyId, k.runId); return { tmConfig: a.tmConfig, client: a.client, tm: a.tm }; },
+    // The plan comes from the run's selected destination (a local read); the live preview and apply re-verify it.
+    destination: (k) => { const s = adoTargets.require(k.storyId, k.runId).content; return { organization: s.organization, project: s.project, planId: s.planId, planName: s.planName }; },
+    verify: (k) => adoTargets.verifyLive(k.storyId, k.runId), now: deps.now });
   const attemptParam = (raw: string): string => { if (!ATTEMPT_ID.test(raw)) throw new HttpError(400, 'Invalid attempt ID.'); return raw; };
   const resultPub = '/stories/:storyId/runs/:runId/executions/:executionId/attempts/:attemptId/result-publication';
   api.get(resultPub, requireCapability('publish'), (req, res) => {
     const s = resultPublications().status(exec(req), attemptParam(String(req.params.attemptId)));
-    res.json({ ...s, writesEnabled: Boolean(tmConfig?.allowWrites), adoAvailable: Boolean(tmConfig && client), actorAuthorized: config.publish.authorizedReviewers.map((r) => r.toLowerCase()).includes(actor.toLowerCase()) });
+    res.json({ ...s, writesEnabled: Boolean(connection?.allowWrites), adoAvailable: Boolean(connection && client), actorAuthorized: config.publish.authorizedReviewers.map((r) => r.toLowerCase()).includes(actor.toLowerCase()) });
   });
   api.post(`${resultPub}/preview`, requireCapability('publish'), async (req, res) => {
     body(Bodies.resultPreview, req);
@@ -879,8 +1196,31 @@ export function createApp(deps: ServerDeps) {
   });
 
   // ---- Azure DevOps (REST, read) and publication
-  api.get('/ado/hierarchy', async (_req, res) => {
-    const { tm, tmConfig: t } = ado();
+  // The publishing destination of one run. Nothing here writes to Azure DevOps. The plan and suite IDs come from the
+  // person; the plan name shown is what Azure DevOps reports, and selecting needs it typed back.
+  const targetUrl = '/stories/:storyId/runs/:runId/ado-target';
+  api.get(targetUrl, (req, res) => {
+    const { storyId, runId } = run(req);
+    const selection = adoTargets.read(storyId, runId);
+    const lock = adoTargets.lockState(storyId, runId);
+    res.json({ selection, locked: lock.locked, lockedReason: lock.reason, adoAvailable: Boolean(connection && client), organization: connection?.organization ?? null, project: connection?.project ?? null, writesEnabled: Boolean(connection?.allowWrites) });
+  });
+  api.post(`${targetUrl}/preview`, async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.adoTargetPreview, req);
+    adoConnection();
+    res.json(await adoTargets.preview(storyId, runId, { planId: b.planId, suiteId: b.suiteId }));
+  });
+  api.put(targetUrl, async (req, res) => {
+    const { storyId, runId } = run(req);
+    const b = body(Bodies.adoTargetSelect, req);
+    adoConnection();
+    res.json(await adoTargets.select(storyId, runId, { actor, planId: b.planId, suiteId: b.suiteId, expectedPreviewSha256: b.previewSha256, typedPlanName: b.typedPlanName, expectedRevision: b.expectedRevision }));
+  });
+  // The suite tree of the run's selected plan (for choosing a child suite or the parent of a new suite).
+  api.get(`${targetUrl}/hierarchy`, async (req, res) => {
+    const { storyId, runId } = run(req);
+    const { tm, tmConfig: t } = adoFor(storyId, runId);
     const h = await tm.getHierarchy();
     res.json({ organization: t.organization, project: t.project, plan: h.plan, suites: h.suites, warnings: h.warnings });
   });
@@ -890,18 +1230,18 @@ export function createApp(deps: ServerDeps) {
 
   api.post('/stories/:storyId/publications/preview', async (req, res) => {
     const storyId = storyParam(req.params.storyId);
-    const { runId } = body(Bodies.preview, req);
+    const { runId, policy, crossProjectLink, fieldValues, replaceFieldValues } = body(Bodies.preview, req);
     const ws = workspaces.require(storyId, runId);
-    const { planner } = ado();
+    const { planner } = adoFor(storyId, runId);
     const d = ws.publicationDestination ?? {};
-    const plan = await planner.build({ storyId, runId, actor, request: { suite: d.suite, newSuiteName: d.newSuiteName, parentSuite: d.parentSuite, configurationIds: d.configurationIds } });
+    const plan = await planner.build({ storyId, runId, actor, policy, crossProjectLink, fieldValues, replaceFieldValues, request: { suite: d.suite, newSuiteName: d.newSuiteName, parentSuite: d.parentSuite, configurationIds: d.configurationIds } });
     res.json({ plan, planSha256: hashOf(plan) });
   });
 
   api.get('/stories/:storyId/publications/:publicationId', (req, res) => {
     const storyId = storyParam(req.params.storyId);
     const publicationId = pubParam(req.params.publicationId);
-    ado();
+    adoConnection();
     // Milestone R.8C: the listing's validation (readPublicationRecord): authoritative schemas, folder, story, run,
     // project and plan-hash identities, approval and results bindings and result case membership, read through
     // ReadOnlyTree. A malformed or inconsistent record is a sanitized 422; nothing is repaired.
@@ -915,7 +1255,7 @@ export function createApp(deps: ServerDeps) {
     const storyId = storyParam(req.params.storyId);
     const publicationId = pubParam(req.params.publicationId);
     const b = body(Bodies.pubApprove, req);
-    const { planner } = ado();
+    const { planner } = adoFor(storyId, readStoredPlan(config, storyId, publicationId).plan.generationRunId);
     res.json(planner.approve({ storyId, publicationId, planSha256: b.planSha256, actor, extendIds: b.extendIds, reuseLinkIds: b.reuseLinkIds, suiteCreation: b.suiteCreation, note: b.note }));
   });
 
@@ -923,7 +1263,10 @@ export function createApp(deps: ServerDeps) {
     const storyId = storyParam(req.params.storyId);
     const publicationId = pubParam(req.params.publicationId);
     const b = body(Bodies.apply, req);
-    const { planner, tm, client: c, tmConfig: t } = ado();
+    const pubRunId = readStoredPlan(config, storyId, publicationId).plan.generationRunId;
+    const { planner, tm, client: c, tmConfig: t } = adoFor(storyId, pubRunId);
+    // The typed suite ID is checked here so a wrong one fails at once; the executor checks it again before any write.
+    if (adoTargets.require(storyId, pubRunId).content.suiteId !== b.confirmSuiteId) throw new PublicationError('invalid', 'The typed suite ID does not match the selected destination suite. Nothing was written.');
     if (!t.allowWrites) throw new PublicationError('writes-disabled', 'ADO_ALLOW_WRITES is not true; the workspace is read-only (dry run). It can only be enabled in .env by the user.');
     const { sha256 } = planner.readPlan(storyId, publicationId);
     if (sha256 !== b.planSha256) throw new PublicationError('stale', 'The plan you confirmed is not the stored plan; reload it.');
@@ -932,8 +1275,8 @@ export function createApp(deps: ServerDeps) {
     const job = jobs.submit({ kind: 'publish', storyId, publicationId, cancelMode: 'between-write-phases' }, async (ctx) => {
       ctx.stage('publication');
       const writer = deps.writerFactory ? deps.writerFactory(jobRunner(ctx)) : new ClaudeMcpWriter(config, { run: jobRunner(ctx), executable: deps.claudeExecutable });
-      const executor = new PublicationExecutor({ config, tmConfig: t, client: c, tm, workspaces, registry, planner, writer, now: deps.now });
-      const r = await executor.apply({ storyId, publicationId, apply: true, actor, shouldStop: ctx.cancelRequested, onProgress: (m) => ctx.stage(m) });
+      const executor = new PublicationExecutor({ config, tmConfig: t, adoTargets, client: c, tm, workspaces, registry, planner, writer, now: deps.now });
+      const r = await executor.apply({ storyId, publicationId, apply: true, actor, confirmSuiteId: b.confirmSuiteId, shouldStop: ctx.cancelRequested, onProgress: (m) => ctx.stage(m) });
       return {
         state: r.cancelled ? 'cancelled' : r.status === 'complete' ? 'completed' : r.status === 'partial' ? 'incomplete' : 'failed',
         result: { status: r.status, cancelled: r.cancelled, published: r.cases.filter((x) => x.outcome === 'published').length, failed: r.cases.filter((x) => x.outcome === 'failed').length },
@@ -943,7 +1286,75 @@ export function createApp(deps: ServerDeps) {
     res.status(202).json(job);
   });
 
-  app.use('/api', api);
+  return api;
+  };
+
+  if (!multi) {
+    app.use('/api', buildApi(baseConfig, primary.tmConfig, primary.connection, primary.tmConfigError, primary.client));
+  } else {
+    // Several configured projects: one isolated set of routes per project, chosen for every request from the story's
+    // own project (stored runs, checked against an explicit selection). Nothing is guessed; an unresolved project is a 409.
+    const targets = baseConfig.targets;
+    const storyScope = storyScopeOf(baseConfig);
+    const neutral = buildApi(baseConfig, null, null, 'Several Azure DevOps projects are configured. Open a story with its full URL to see the project, test plan and write status that apply to it.', null);
+    const routers = new Map<string, express.Router>();
+    const routerOf = (target: AdoTarget): express.Router => {
+      let router = routers.get(target.project);
+      if (!router) {
+        const s = adoServicesOf(target);
+        router = buildApi(configForTarget(baseConfig, target), s.tmConfig, s.connection, s.tmConfigError, s.client);
+        routers.set(target.project, router);
+      }
+      return router;
+    };
+    // The publishing routes of a story. Only these can name a destination project other than the story's own, with
+    // x-gatekeeper-publish-project; every other route keeps using the story's project.
+    const PUBLISH_ROUTE = /^\/stories\/\d{1,15}\/(?:runs\/[^/]+\/(?:ado-target|workspace\/destination)|publications)(?:\/|$)/;
+    const destinationRouters = new Map<string, express.Router>();
+    const destinationRouterOf = (target: AdoTarget): express.Router => {
+      let router = destinationRouters.get(target.project);
+      if (!router) {
+        const s = adoServicesOf(target);
+        router = buildApi(configForDestination(baseConfig, target), s.tmConfig, s.connection, s.tmConfigError, s.client);
+        destinationRouters.set(target.project, router);
+      }
+      return router;
+    };
+    /** The explicitly chosen destination project of a publishing request, or null. Never guessed: an unknown name is refused. */
+    const destinationOf = (req: Request, source: AdoTarget): AdoTarget | null => {
+      const named = req.get('x-gatekeeper-publish-project')?.trim();
+      if (!named || !PUBLISH_ROUTE.test(req.path)) return null;
+      const destination = findTarget(targets, named);
+      if (!destination) throw new AdoProjectError('unconfigured', `Publication project "${named}" is not one of the configured projects (${configuredProjectNames(targets)}).`);
+      return destination.project === source.project ? null : destination;
+    };
+    const noEvidence = { runs: 0, projects: [] as string[], withoutEvidence: 0 };
+    /** The target a request belongs to, or null for a project-neutral route. */
+    const pick = (req: Request): AdoTarget | null => {
+      const selection = req.get('x-gatekeeper-ado-project');
+      const storyPath = /^\/stories\/(\d{1,15})(?:\/|$)/.exec(req.path);
+      if (storyPath) return resolveStoryTarget({ targets, evidence: readProjectEvidence(baseConfig.artifactRoot, Number(storyPath[1])), selection });
+      if (req.path.startsWith('/stories/')) throw new HttpError(400, 'Invalid story ID.');
+      if (req.method === 'POST' && (req.path === '/jobs/analyze' || req.path === '/jobs/generate' || req.path === '/story/title')) {
+        const raw = typeof req.body?.input === 'string' ? req.body.input : '';
+        let input: StoryInput;
+        try { input = parseStoryInput([raw.trim()], storyScope); } catch (error) { throw new HttpError(400, (error as Error).message); }
+        return resolveStoryTarget({ targets, evidence: readProjectEvidence(baseConfig.artifactRoot, input.storyId), selection: input.project });
+      }
+      if (req.path === '/ado' || req.path.startsWith('/ado/') || req.path.startsWith('/library/suites')) return resolveStoryTarget({ targets, evidence: noEvidence, selection });
+      if (req.method === 'GET' && req.path === '/settings' && selection) return resolveStoryTarget({ targets, evidence: noEvidence, selection });
+      return null;
+    };
+    app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const target = pick(req);
+        const destination = target ? destinationOf(req, target) : null;
+        (destination ? destinationRouterOf(destination) : target ? routerOf(target) : neutral)(req, res, next);
+      } catch (error) {
+        next(error instanceof AdoProjectError ? new HttpError(409, error.message, `ado-project-${error.code}`) : error);
+      }
+    });
+  }
   app.use('/api', (_req, res) => { res.status(404).json({ error: 'Unknown API endpoint.' }); });
 
   if (deps.staticDir) {
@@ -959,10 +1370,10 @@ export function createApp(deps: ServerDeps) {
     const { status, message, code } = mapError(error);
     // Unexpected errors are reported generically to the browser and logged (scrubbed) on the console.
     if (status === 500) console.error(`Unexpected error on ${req.method} ${req.path}: ${scrub(error instanceof Error ? error.stack ?? error.message : String(error))}`);
-    res.status(status).json({ error: client ? client.redact(message) : message, code });
+    res.status(status).json({ error: primary.client ? primary.client.redact(message) : message, code });
   });
 
-  return { app, jobs, config, actor };
+  return { app, jobs, config: baseConfig, actor };
 }
 
 export function mapError(error: unknown): { status: number; message: string; code: string } {
@@ -970,6 +1381,8 @@ export function mapError(error: unknown): { status: number; message: string; cod
   if (error instanceof ZodError) return { status: 400, message: `Invalid request: ${error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ')}`, code: 'invalid-request' };
   if (error instanceof SyntaxError) return { status: 400, message: 'Malformed JSON body.', code: 'invalid-request' };
   if (error instanceof StaleRevisionError) return { status: 409, message: error.message, code: 'stale' };
+  if (error instanceof ReviewError) return { status: { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409 }[error.code], message: error.message, code: error.code };
+  if (error instanceof ExecuteError) return { status: { 'invalid-input': 400, 'not-found': 404, 'invalid-state': 409 }[error.code], message: error.message, code: error.code };
   if (error instanceof JobConflictError) return { status: 409, message: error.message, code: 'job-conflict' };
   if (error instanceof WorkspaceError) {
     const status = { 'not-found': 404, exists: 409, 'invalid-input': 400, 'invalid-state': 409, 'validation-failed': 422, blocked: 422, unauthorized: 403 }[error.code];
@@ -991,6 +1404,10 @@ export function mapError(error: unknown): { status: number; message: string; cod
     const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, limit: 422 }[error.code];
     return { status, message: error.message, code: error.code };
   }
+  if (error instanceof LibraryError) {
+    const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, limit: 422, duplicate: 409 }[error.code];
+    return { status, message: error.message, code: `library-${error.code}` };
+  }
   if (error instanceof ReportError) {
     const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409 }[error.code];
     return { status, message: error.message, code: `report-${error.code}` };
@@ -999,8 +1416,17 @@ export function mapError(error: unknown): { status: number; message: string; cod
   if (error instanceof SnapshotError) return { status: 409, message: error.message, code: 'resource-snapshot' };
   if (error instanceof SuiteSourceError) return { status: SUITE_ERROR_STATUS[error.code], message: error.message, code: `suite-${error.code}` };
   if (error instanceof DocumentSourceError) return { status: DOCUMENT_ERROR_STATUS[error.code], message: error.message, code: `document-${error.code}` };
+  if (error instanceof PipelineStoreError) {
+    const status = { 'invalid-input': 400, 'not-found': 404, isolation: 409, busy: 409, 'invalid-state': 409, 'invalid-output': 422, 'upstream-incomplete': 409, 'upstream-missing': 422, 'upstream-corrupt': 422, 'upstream-stale': 409, 'run-corrupt': 422 }[error.code];
+    return { status, message: error.message, code: `run-${error.code}` };
+  }
+  if (error instanceof AnswerError) return { status: 400, message: error.message, code: 'invalid-answers' };
   if (error instanceof InputError) return { status: 400, message: error.message, code: 'invalid-input' };
   if (error instanceof RunLoadError) return { status: 404, message: error.message, code: 'run' };
+  if (error instanceof AdoTargetError) {
+    const status = { 'not-found': 404, 'invalid-input': 400, 'invalid-state': 409, 'not-selected': 409, locked: 409, changed: 409, confirmation: 422, drift: 409, unavailable: 503 }[error.code];
+    return { status, message: error.message, code: `ado-target-${error.code}` };
+  }
   if (error instanceof StoreError) return { status: 400, message: error.message, code: 'store' };
   if (error instanceof TestManagementError) return { status: 422, message: error.message, code: error.code };
   if (error instanceof AdoApiError) return { status: 502, message: `Azure DevOps request failed: ${error.message}`, code: error.kind };

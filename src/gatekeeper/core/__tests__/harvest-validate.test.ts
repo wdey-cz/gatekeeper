@@ -13,10 +13,10 @@ import type { ClaudeRunOutcome } from '../runtime/claude';
 import { Dossier } from '../schemas/dossier';
 import { validateAnalysis } from '../validation/analysis';
 import { call, syntheticToolCalls, validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
 const limits: Limits = { maxDepth: 2, maxWorkItems: 100, maxSearchCandidates: 30, maxCommentItems: 10, maxCandidateSuites: 2, maxExistingCases: 50 };
-const harvest = (calls = syntheticToolCalls()) => harvestDossier(calls, { rootId: 1001, limits, target: TEST_TARGET, retrievedAt: '2026-01-01T00:00:00.000Z' });
+const harvest = (calls = syntheticToolCalls()) => harvestDossier(calls, { rootId: 1001, limits, target: TEST_TARGET, plan: TEST_PLAN, retrievedAt: '2026-01-01T00:00:00.000Z' });
 const byId = (d: ReturnType<typeof harvest>, id: number) => d.items.find((i) => i.id === id);
 
 describe('harvestDossier', () => {
@@ -95,7 +95,7 @@ describe('harvestDossier', () => {
   });
 
   it('warns when the work item limit is exceeded', () => {
-    const small = harvestDossier(syntheticToolCalls(), { rootId: 1001, limits: { ...limits, maxWorkItems: 5 }, target: TEST_TARGET, retrievedAt: 'x' });
+    const small = harvestDossier(syntheticToolCalls(), { rootId: 1001, limits: { ...limits, maxWorkItems: 5 }, target: TEST_TARGET, plan: TEST_PLAN, retrievedAt: 'x' });
     assert.ok(small.retrievalWarnings.some((w) => /above the configured limit/.test(w)));
   });
 
@@ -295,6 +295,48 @@ describe('prompt and rendering', () => {
   });
 });
 
+describe('harvestDossier without a test plan', () => {
+  const noPlan = (calls = syntheticToolCalls()) => harvestDossier(calls, { rootId: 1001, limits, target: TEST_TARGET, retrievedAt: '2026-01-01T00:00:00.000Z' });
+
+  it('records no plan, suite or suite case, whatever test plan calls the session made', () => {
+    const d = noPlan();
+    assert.equal(Dossier.safeParse(d).success, true);
+    assert.equal(d.testPlan, null);
+    assert.deepEqual(d.suites, []);
+    assert.deepEqual(d.suiteCases, []);
+    assert.ok(d.toolCalls.some((t) => t.name.endsWith('__testplan')), 'the calls themselves stay in the record');
+    assert.ok(d.retrievalWarnings.some((w) => /No test plan is selected.*not searched; \d+ test plan tool call\(s\) in the session were ignored/.test(w)));
+    assert.ok(!d.retrievalWarnings.some((w) => /configured plan|ADO_PLAN/.test(w)));
+  });
+
+  it('keeps Test Case items linked to the story as existing coverage, without any suite membership', () => {
+    const d = noPlan();
+    assert.deepEqual(d.existingCoverage.map((c) => [c.testCaseId, c.linkedToRoot, c.suites.length]), [[1004, true, 0]]);
+  });
+
+  it('is complete when everything else was retrieved, with the plan fields recorded as they were', () => {
+    const c = noPlan().completeness;
+    assert.equal(c.testPlanFound, false);
+    assert.equal(c.suitesListed, false);
+    assert.equal(c.complete, true);
+  });
+
+  it('does not hide a real incompleteness, and a plan that was asked for but not found is still incomplete', () => {
+    const rootOnly = syntheticToolCalls().filter((t) => !JSON.stringify(t.input).includes('list_comments'));
+    assert.equal(noPlan(rootOnly).completeness.complete, false);
+    const asked = harvestDossier(syntheticToolCalls(), { rootId: 1001, limits, target: TEST_TARGET, plan: { planId: 777, planName: 'Missing Plan' }, retrievedAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(asked.completeness.testPlanFound, false);
+    assert.equal(asked.completeness.complete, false);
+  });
+
+  it('a plan-bearing harvest is unchanged', () => {
+    const d = harvest();
+    assert.equal(d.testPlan?.planId, TEST_PLAN.planId);
+    assert.equal(d.completeness.complete, true);
+    assert.ok(d.suites.length > 0 && d.suiteCases.length > 0);
+  });
+});
+
 describe('analyzeStory pipeline with an injected runtime', () => {
   const config = () => ({ ...loadConfig(TEST_TARGET_ENV, process.cwd()), artifactRoot: mkdtempSync(path.join(os.tmpdir(), 'sm1-pipe-')) });
   const outcome = (structured: unknown, ok = true): ClaudeRunOutcome => ({
@@ -306,7 +348,7 @@ describe('analyzeStory pipeline with an injected runtime', () => {
 
   it('produces a complete run with all artifacts and a manifest', async () => {
     const cfg = config();
-    const result = await analyzeStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, { run: async () => outcome(validAnalysis()), executable: 'unused' });
+    const result = await analyzeStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, cfg, { run: async () => outcome(validAnalysis()), executable: 'unused', plan: TEST_PLAN });
     assert.equal(result.status, 'complete', result.issues.map((i) => i.message).join('; '));
     assert.ok(result.artifactDir && existsSync(result.artifactDir));
     assert.deepEqual(readdirSync(result.artifactDir!).sort(), ['analysis.json', 'analysis.md', 'discovery.json', 'manifest.json']);
@@ -320,9 +362,9 @@ describe('analyzeStory pipeline with an injected runtime', () => {
   it('marks invalid analyses and runtime failures without labelling them complete', async () => {
     const bad = validAnalysis();
     (bad.scenarios as unknown[]).pop();
-    const invalid = await analyzeStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, config(), { run: async () => outcome(bad), executable: 'unused' });
+    const invalid = await analyzeStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, config(), { run: async () => outcome(bad), executable: 'unused', plan: TEST_PLAN });
     assert.equal(invalid.status, 'invalid');
-    const failed = await analyzeStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, config(), { run: async () => outcome(null, false), executable: 'unused' });
+    const failed = await analyzeStory({ storyId: 1001, source: 'id', project: TEST_TARGET.project }, config(), { run: async () => outcome(null, false), executable: 'unused', plan: TEST_PLAN });
     assert.equal(failed.status, 'failed');
     assert.match(failed.report, /connector-unavailable/);
     const manifest = JSON.parse(readFileSync(path.join(failed.artifactDir!, 'manifest.json'), 'utf8'));

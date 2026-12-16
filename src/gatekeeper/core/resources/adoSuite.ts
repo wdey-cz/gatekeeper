@@ -1,6 +1,6 @@
 import { AdoApiError, type AdoClient, type WorkItemModel } from '../../../utils/ado/adoClient';
 import { isStaticSuite, resolveSuite, TestManagementError, type SuiteNode, type TestManagementService } from '../../../utils/ado/testManagement';
-import type { AdoTarget } from '../../../utils/ado/testManagementConfig';
+import type { AdoTarget, PlannedTarget } from '../../../utils/ado/testManagementConfig';
 import { normalizeHtml } from '../ado/html';
 import { parseTestSteps } from '../ado/steps';
 import { hashOf } from '../publish/store';
@@ -112,11 +112,13 @@ export function suiteContentProblems(content: Pick<AdoSuiteContent, 'source' | '
   return out;
 }
 
-/** The recorded source must be the currently configured destination; otherwise the resource is not used. */
+/**
+ * The recorded source must be in the configured organization and project; otherwise the resource is not used.
+ * The test plan is not configured, so the plan the suite was retrieved from is provenance, not a condition.
+ */
 export function suiteIdentityProblem(source: AdoSuiteSource, target: AdoTarget): string | null {
-  const same = source.organization.toLowerCase() === target.organization.toLowerCase() && source.project.toLowerCase() === target.project.toLowerCase()
-    && source.planId === target.planId && source.planName === target.planName;
-  return same ? null : `It was retrieved from test plan ${source.planId} of ${source.organization}/${source.project}, which is not the configured test plan; it is not used.`;
+  const same = source.organization.toLowerCase() === target.organization.toLowerCase() && source.project.toLowerCase() === target.project.toLowerCase();
+  return same ? null : `It was retrieved from ${source.organization}/${source.project}, which is not the configured Azure DevOps project; it is not used.`;
 }
 
 export function suiteSnapshotSource(content: AdoSuiteContent): SnapshotEntry['source'] {
@@ -187,14 +189,14 @@ export class SuiteProvider {
   private readonly now: () => Date;
   constructor(private readonly deps: SuiteProviderDeps) { this.now = deps.now ?? (() => new Date()); }
 
-  /** The configured destination, identically named by both configuration views (otherwise ambiguous). */
-  private destination(): AdoTarget {
+  /** The destination: the framework target's organization and project, which the plan-bound configuration must name identically. */
+  private destination(): PlannedTarget {
     const c = this.deps.configured;
     const t = this.deps.target;
-    if (c.organization.toLowerCase() !== t.organization.toLowerCase() || c.project.toLowerCase() !== t.project.toLowerCase() || c.planId !== t.planId || c.expectedPlanName !== t.planName) {
+    if (c.organization.toLowerCase() !== t.organization.toLowerCase() || c.project.toLowerCase() !== t.project.toLowerCase()) {
       throw new SuiteSourceError('outside-plan', 'The configured Azure DevOps destination is ambiguous (the Workspace and framework settings differ). Nothing was retrieved.');
     }
-    return t;
+    return { organization: t.organization, project: t.project, planId: c.planId, planName: c.expectedPlanName };
   }
 
   private async suite(suiteId: number): Promise<{ node: SuiteNode; source: AdoSuiteSource }> {

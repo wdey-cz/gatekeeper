@@ -1,5 +1,5 @@
 ﻿import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { buildChildEnv } from '../runtime/childEnv';
@@ -26,13 +26,56 @@ export interface BrowserServerOptions {
   /** Channels the project's trusted policy permits (default: SM1, msedge only). */
   permittedChannels?: readonly string[];
   profileDir: string;
+  /**
+   * Attach to a browser the trusted orchestrator already started (its loopback debugging address, `http://127.0.0.1:<port>`) instead of launching one.
+   * Then no profile folder is passed to the server and the browser is never closed by it. Used so sign-in and the tests share one browser.
+   */
+  cdpEndpoint?: string;
+  /**
+   * Only with `cdpEndpoint`: every client that connects gets its own fresh browser context, disposed with the client. The context is owned by the
+   * client, so a test runner that attaches to the same browser only borrows it and cannot destroy it.
+   */
+  isolated?: boolean;
   outputDir: string;
   headless: boolean;
   navigationTimeoutMs: number;
   actionTimeoutMs: number;
+  /** Extra Playwright MCP capabilities. Story runs ask for 'vision' only, for the gateway's own text-selection tool; no session sees these tools. */
+  capabilities?: readonly 'vision'[];
   /** Spawn override for tests: [command, ...prefixArgs]. */
   command?: { executable: string; prefixArgs: string[] };
   env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Automated sign-in (AGENTS.md, "Automated sign-in policy"): keeps Edge from offering to save the automation account's password into
+ * the persistent profile. Sets exactly two Chromium preferences in `<profile>/Default/Preferences` and nothing else (cookies and the
+ * authenticated session are untouched): `credentials_enable_service` and `profile.password_manager_enabled` become false. Called before
+ * the browser starts (the profile lock is held), because a running browser rewrites the file. A missing file is created with only these
+ * keys; an unreadable or non-object file is left alone and reported, never overwritten. Whether Edge honours these keys in the installed
+ * version has NOT been verified live.
+ */
+export function disablePasswordSaving(profileDir: string): 'set' | 'already-set' | 'unreadable' {
+  const dir = path.join(profileDir, 'Default');
+  const file = path.join(dir, 'Preferences');
+  let prefs: Record<string, unknown> = {};
+  if (existsSync(file)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 'unreadable';
+      prefs = parsed as Record<string, unknown>;
+    } catch { return 'unreadable'; }
+  }
+  const profile = typeof prefs.profile === 'object' && prefs.profile !== null && !Array.isArray(prefs.profile) ? prefs.profile as Record<string, unknown> : null;
+  if (prefs.profile !== undefined && !profile) return 'unreadable';
+  if (prefs.credentials_enable_service === false && profile?.password_manager_enabled === false) return 'already-set';
+  prefs.credentials_enable_service = false;
+  prefs.profile = { ...(profile ?? {}), password_manager_enabled: false };
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.gatekeeper-tmp`;
+  writeFileSync(tmp, JSON.stringify(prefs));
+  renameSync(tmp, file);
+  return 'set';
 }
 
 export function playwrightMcpArgs(opts: BrowserServerOptions, port: number): string[] {
@@ -41,12 +84,14 @@ export function playwrightMcpArgs(opts: BrowserServerOptions, port: number): str
   // only a channel their trusted policy permits (Milestone R.4).
   const permitted = opts.permittedChannels ?? ['msedge'];
   if (!permitted.includes(opts.browser)) throw new Error(opts.permittedChannels ? `Unsupported browser "${opts.browser}": the project policy permits ${permitted.join(', ')} only.` : `Unsupported browser "${opts.browser}": SM1 uses Microsoft Edge (msedge) only.`);
+  const cdpEndpoint = opts.cdpEndpoint;
+  if (opts.isolated && cdpEndpoint === undefined) throw new Error('An isolated browser context needs the run browser (a loopback debugging address).');
+  if (cdpEndpoint !== undefined && !/^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(cdpEndpoint)) throw new Error('The browser debugging address must be a local loopback address (http://127.0.0.1:<port>).');
   return [
     '--port', String(port),
     '--host', '127.0.0.1',
     '--shared-browser-context',
-    '--browser', opts.browser,
-    '--user-data-dir', opts.profileDir,
+    ...(cdpEndpoint ? ['--cdp-endpoint', cdpEndpoint, ...(opts.isolated ? ['--isolated'] : [])] : ['--browser', opts.browser, '--user-data-dir', opts.profileDir]),
     '--output-dir', opts.outputDir,
     // Page content reaches a client only when a snapshot is explicitly requested; no images at all.
     '--snapshot-mode', 'none',
@@ -60,6 +105,7 @@ export function playwrightMcpArgs(opts: BrowserServerOptions, port: number): str
     '--timeout-action', String(opts.actionTimeoutMs),
     '--viewport-size', '1366x768',
     ...(opts.headless ? ['--headless'] : []),
+    ...(opts.capabilities?.length ? ['--caps', opts.capabilities.join(',')] : []),
   ];
 }
 
@@ -104,7 +150,7 @@ export function lockProfile(profileDir: string): () => void {
   return () => { try { if (readFileSync(lock, 'utf8').trim() === String(process.pid)) rmSync(lock); } catch { /* gone */ } };
 }
 
-function killTree(pid: number | undefined): void {
+export function killTree(pid: number | undefined): void {
   if (pid === undefined) return;
   if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
   else { try { process.kill(pid, 'SIGTERM'); } catch { /* exited */ } }
@@ -130,7 +176,10 @@ export interface RunningBrowserServer {
 
 /** Starts Playwright MCP as a local Streamable HTTP server and waits until it accepts MCP sessions. */
 export async function startBrowserServer(opts: BrowserServerOptions, readyTimeoutMs = 120_000): Promise<RunningBrowserServer> {
-  mkdirSync(opts.profileDir, { recursive: true });
+  if (!opts.cdpEndpoint) {
+    mkdirSync(opts.profileDir, { recursive: true });
+    disablePasswordSaving(opts.profileDir);
+  }
   mkdirSync(opts.outputDir, { recursive: true });
   const port = await freePort();
   const cmd = opts.command ?? resolveNpx();

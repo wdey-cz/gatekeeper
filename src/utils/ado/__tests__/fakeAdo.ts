@@ -71,6 +71,12 @@ export class FakeAdo {
     add(506, 'Compass', 'staticTestSuite', 501);
   }
 
+  /** The Test Case type's fields as the fake project defines them (only the title is required unless a test changes it). */
+  testCaseTypeFields: Array<{ referenceName: string; name?: string; alwaysRequired?: boolean; defaultValue?: unknown; allowedValues?: unknown[] }> = [
+    { referenceName: 'System.Title', name: 'Title', alwaysRequired: true },
+    { referenceName: 'System.State', name: 'State', alwaysRequired: true, defaultValue: 'Design' },
+  ];
+
   /** Overrides the next `times` matching requests. Return 'pass' to fall through to normal handling. */
   on(method: string, path: RegExp, hook: Hook, times = 1): this {
     this.hooks.push({ method, path, hook, times });
@@ -126,6 +132,7 @@ export class FakeAdo {
       const body = req.body as { name: string; suiteType: string; parentSuite: { id: number }; inheritDefaultConfigurations: boolean; defaultConfigurations?: Array<{ id: number }> };
       return json(200, this.createSuite(body));
     }
+    if (method === 'GET' && /^wit\/workitemtypes\/Test(?:%20| )Case\/fields$/i.test(path)) return json(200, { value: this.testCaseTypeFields, count: this.testCaseTypeFields.length });
     if (method === 'GET' && path === 'testplan/configurations') return json(200, { value: this.configs, count: this.configs.length });
     if (method === 'GET' && (m = path.match(/^testplan\/Plans\/(\d+)\/Suites\/(\d+)\/TestCase$/))) {
       return json(200, { value: this.caseList(Number(m[2])) });

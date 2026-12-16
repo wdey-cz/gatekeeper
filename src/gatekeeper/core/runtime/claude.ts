@@ -48,16 +48,34 @@ export interface ClaudeRunRequest {
   publish?: PublishSessionSpec;
   /** Required for toolProfile 'browser': the local Playwright MCP server, its tools and the guard hook. */
   browser?: BrowserSessionSpec;
+  /** Required for toolProfile 'planner-agent': the named agent, its Playwright Test MCP server, tools and guard hook. */
+  plannerAgent?: PlannerAgentSessionSpec;
   /**
    * Trusted job-stage metadata, set by the orchestrator that builds this request (Milestone R.3). Used
    * for progress reporting only; it never changes tools, permissions, guards or the environment.
    */
   session?: SessionDescriptor;
+  /**
+   * Multi-turn session (planner agent batches): one process, several user turns. `prompt` is the first turn; after each turn's result event
+   * `next` decides the following one. Input is `--input-format stream-json`, there is no `--json-schema` (so no structured output is required),
+   * and every turn's result must be a success. One session, one process, one MCP server and browser across all turns.
+   */
+  conversation?: ClaudeConversation;
   /** Cancels the session (process tree terminated; failure kind "cancelled"). */
   signal?: AbortSignal;
   /** Progress for local UIs: session start, each tool call name, and the result. Never includes tool content. */
   onProgress?: (event: ClaudeProgress) => void;
 }
+
+/** What to do after a turn finished: send the next user message, end the session, or abort it with a reason (a failed turn). */
+export type ConversationStep = { message: string } | { done: true } | { abort: string };
+export interface ClaudeConversation {
+  /** Called after each turn's result event with that result and the 0-based turn index. Must be synchronous and must not throw. */
+  next: (result: ResultInfo, turn: number) => ConversationStep;
+}
+
+/** One stream-json input line (a user turn), newline terminated. */
+export const userTurn = (text: string): string => `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })}\n`;
 
 export interface ClaudeProgress {
   kind: 'started' | 'init' | 'tool' | 'finished';
@@ -68,11 +86,32 @@ export interface ClaudeProgress {
  * 'ado-read': read-only ADO tools. 'none': no tools at all. 'ado-publish': only the listed MCP write
  * tools, which are deliberately NOT pre-approved; each call needs an explicit "allow" from the guard hook.
  */
-export type ToolProfile = 'ado-read' | 'none' | 'ado-publish' | 'browser';
+export type ToolProfile = 'ado-read' | 'none' | 'ado-publish' | 'browser' | 'planner-agent';
 
 /** MCP server name used for the local Playwright server in browser sessions. */
 export const BROWSER_SERVER_NAME = 'playwright';
 export const BROWSER_TOOL_PREFIX = `mcp__${BROWSER_SERVER_NAME}__`;
+
+/** The standalone Planner agent session: one named agent, Playwright Test MCP only (no gateway, no ADO). */
+export const PLANNER_SERVER_NAME = 'playwright-test';
+export const PLANNER_TOOL_PREFIX = `mcp__${PLANNER_SERVER_NAME}__`;
+
+export interface PlannerAgentSessionSpec {
+  /** The named agent to run as the main session (`--agent`). */
+  agent: string;
+  /** --mcp-config JSON naming exactly one server, PLANNER_SERVER_NAME. */
+  mcpConfigJson: string;
+  /** Built-in tools the agent may use (for example Read, Write). */
+  builtinTools: string[];
+  /** Full MCP tool names the agent may use; each call still needs an "allow" from the guard hook. */
+  tools: string[];
+  /** Full MCP tool names that must not be exposed at all. */
+  disallowedTools: string[];
+  /** --settings JSON that registers the PreToolUse guard hook. */
+  settingsJson: string;
+  /** Non-secret guard variables (policy path and SHA-256). */
+  env: Record<string, string>;
+}
 
 /**
  * Browser discovery session: only the local Playwright MCP server (no claude.ai connectors, no built-in
@@ -111,6 +150,8 @@ export interface ClaudeRunOutcome {
   process: Pick<RunProcessResult, 'exitCode' | 'signal' | 'timedOut' | 'durationMs'>;
   stderrTail: string;
   args: string[];
+  /** Model responses in this session as the stream showed them (null when it showed none). Absent on outcomes built by hand. */
+  llmCalls?: number | null;
 }
 
 // Credential names refused for any Claude process are in childEnv.ts (NEVER_FORWARDED, CREDENTIAL_NAME).
@@ -142,11 +183,27 @@ export function buildClaudeArgs(request: ClaudeRunRequest): string[] {
       '--disallowedTools', [...ALL_ADO_TOOLS, ...spec.disallowedTools].join(','),
       '--settings', spec.settingsJson,
     ];
+  } else if (profile === 'planner-agent') {
+    const spec = request.plannerAgent;
+    if (!spec || !/^[a-z][a-z0-9-]{1,60}$/.test(spec.agent) || spec.tools.length === 0) throw new Error('toolProfile planner-agent requires plannerAgent.agent, tools, mcpConfigJson and settingsJson.');
+    for (const t of [...spec.tools, ...spec.disallowedTools]) if (!t.startsWith(PLANNER_TOOL_PREFIX)) throw new Error(`Not a planner tool: ${t}`);
+    const servers = Object.entries((JSON.parse(spec.mcpConfigJson) as { mcpServers?: Record<string, unknown> }).mcpServers ?? {});
+    if (servers.length !== 1 || servers[0][0] !== PLANNER_SERVER_NAME) throw new Error('The planner agent session must configure exactly the Playwright Test MCP server.');
+    // The named agent is the main session (no orchestrator, no subagent). MCP tools are exposed but not pre-approved: under dontAsk each call
+    // runs only when the PreToolUse guard returns "allow" (fail closed). No claude.ai connector, so no ADO tool, is loaded.
+    tools = [
+      '--agent', spec.agent,
+      '--strict-mcp-config', '--mcp-config', spec.mcpConfigJson,
+      '--tools', ['ToolSearch', ...spec.builtinTools].join(','), '--allowedTools', 'ToolSearch',
+      '--disallowedTools', [...ALL_ADO_TOOLS, ...spec.disallowedTools].join(','),
+      '--settings', spec.settingsJson,
+    ];
   } else {
     tools = ['--tools', 'ToolSearch', '--allowedTools', ALLOWED_READ_TOOLS.join(','), '--disallowedTools', DISALLOWED_TOOLS.join(',')];
   }
   return [
     '-p',
+    ...(request.conversation ? ['--input-format', 'stream-json'] : []),
     '--output-format', 'stream-json',
     '--verbose',
     '--setting-sources', 'project',
@@ -156,7 +213,7 @@ export function buildClaudeArgs(request: ClaudeRunRequest): string[] {
     '--permission-prompts', 'none',
     '--no-session-persistence',
     '--max-budget-usd', String(request.maxBudgetUsd),
-    '--json-schema', JSON.stringify(request.jsonSchema),
+    ...(request.conversation ? [] : ['--json-schema', JSON.stringify(request.jsonSchema)]),
     '--append-system-prompt', request.appendSystemPrompt,
   ];
 }
@@ -168,7 +225,7 @@ export function buildClaudeArgs(request: ClaudeRunRequest): string[] {
  * settings, URLs, reviewer lists, unrelated credentials and guard values found in the parent
  * environment, is dropped. The session descriptor plays no part: it is not an authorization input.
  */
-export function buildClaudeEnv(request: Pick<ClaudeRunRequest, 'baseEnv' | 'maxMcpOutputTokens' | 'toolProfile' | 'maxOutputTokens' | 'publish' | 'browser'>): NodeJS.ProcessEnv {
+export function buildClaudeEnv(request: Pick<ClaudeRunRequest, 'baseEnv' | 'maxMcpOutputTokens' | 'toolProfile' | 'maxOutputTokens' | 'publish' | 'browser' | 'plannerAgent'>): NodeJS.ProcessEnv {
   const profile = request.toolProfile ?? 'ado-read';
   const set: Record<string, string> = {};
   if (profile !== 'none') {
@@ -178,11 +235,11 @@ export function buildClaudeEnv(request: Pick<ClaudeRunRequest, 'baseEnv' | 'maxM
     set.MAX_MCP_OUTPUT_TOKENS = String(request.maxMcpOutputTokens);
   }
   if (request.maxOutputTokens !== undefined) set.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(request.maxOutputTokens);
-  const handoff = profile === 'ado-publish' ? request.publish?.env : profile === 'browser' ? request.browser?.env : undefined;
+  const handoff = profile === 'ado-publish' ? request.publish?.env : profile === 'browser' ? request.browser?.env : profile === 'planner-agent' ? request.plannerAgent?.env : undefined;
   return buildChildEnv(profile, request.baseEnv ?? process.env, set, handoff ?? {});
 }
 
-function classify(proc: RunProcessResult, collector: StreamCollector): RuntimeFailure | null {
+function classify(proc: RunProcessResult, collector: StreamCollector, requireStructured = true): RuntimeFailure | null {
   if (proc.spawnError) return { kind: 'spawn-error', message: proc.spawnError };
   if (proc.timedOut) return { kind: 'timeout', message: `Claude CLI did not finish within the time limit (${proc.durationMs} ms); process tree terminated.` };
   if (proc.aborted === CANCELLED) return { kind: 'cancelled', message: 'The Claude session was cancelled by the user; the process tree was terminated.' };
@@ -210,7 +267,7 @@ function classify(proc: RunProcessResult, collector: StreamCollector): RuntimeFa
     return { kind: 'agent-error', message: `Agent run failed: ${result.subtype ?? 'unknown'}${status}. ${result.resultText ?? ''}`.trim() };
   }
   if (proc.exitCode !== 0) return { kind: 'cli-exit', message: `Claude CLI exited with code ${proc.exitCode}.` };
-  if (result.structuredOutput === null || result.structuredOutput === undefined) {
+  if (requireStructured && (result.structuredOutput === null || result.structuredOutput === undefined)) {
     return { kind: 'missing-structured-output', message: 'The agent finished without structured output.' };
   }
   return null;
@@ -221,25 +278,32 @@ export async function runClaude(request: ClaudeRunRequest): Promise<ClaudeRunOut
   const profile = request.toolProfile ?? 'ado-read';
   const publishTools = profile === 'ado-publish' ? (request.publish?.tools ?? []) : [];
   const browserTools = profile === 'browser' ? (request.browser?.tools ?? []) : [];
+  const plannerTools = profile === 'planner-agent' ? [...(request.plannerAgent?.builtinTools ?? []), ...(request.plannerAgent?.tools ?? [])] : [];
   const collector = new StreamCollector({
-    allowedTools: profile === 'ado-read' ? ALLOWED_READ_TOOLS : profile === 'ado-publish' ? ['ToolSearch', ...publishTools] : profile === 'browser' ? ['ToolSearch', ...browserTools] : [],
+    allowedTools: profile === 'ado-read' ? ALLOWED_READ_TOOLS : profile === 'ado-publish' ? ['ToolSearch', ...publishTools] : profile === 'browser' ? ['ToolSearch', ...browserTools] : profile === 'planner-agent' ? ['ToolSearch', ...plannerTools] : [],
     requireAdoConnector: profile === 'ado-read' || profile === 'ado-publish',
-    requireServer: profile === 'browser' ? BROWSER_SERVER_NAME : undefined,
-    forbidToolPrefixes: profile === 'browser' ? ['mcp__claude_ai_'] : undefined,
+    requireServer: profile === 'browser' ? BROWSER_SERVER_NAME : profile === 'planner-agent' ? PLANNER_SERVER_NAME : undefined,
+    forbidToolPrefixes: profile === 'browser' || profile === 'planner-agent' ? ['mcp__claude_ai_'] : undefined,
+    ...(profile === 'planner-agent' && request.plannerAgent ? { withheldTools: request.plannerAgent.disallowedTools } : {}),
     forbidAnyTools: profile === 'none',
     permittedWriteTools: publishTools,
     claudeConfigDir: request.claudeConfigDir,
   });
   const args = buildClaudeArgs(request);
   request.onProgress?.({ kind: 'started', detail: `Claude session (${profile}, model ${request.model})` });
+  const conversation = request.conversation;
+  let turnInput: { write: (text: string) => void; end: () => void } | null = null;
+  let seenResult = collector.result;
+  let turn = 0;
   const proc = await runProcess({
     command: request.executable,
     args: [...(request.executablePrefixArgs ?? []), ...args],
     cwd: request.cwd,
     env: buildClaudeEnv(request),
-    stdin: request.prompt,
+    stdin: conversation ? userTurn(request.prompt) : request.prompt,
     timeoutMs: request.timeoutMs,
     signal: request.signal,
+    ...(conversation ? { onStart: (io: { write: (text: string) => void; end: () => void }) => { turnInput = io; } } : {}),
     onStdoutLine: (line) => {
       const calls = collector.toolCalls.length;
       const hadInit = collector.init !== null;
@@ -248,16 +312,25 @@ export async function runClaude(request: ClaudeRunRequest): Promise<ClaudeRunOut
         if (!hadInit && collector.init) request.onProgress({ kind: 'init', detail: `model ${collector.init.model ?? 'unknown'}` });
         for (const c of collector.toolCalls.slice(calls)) request.onProgress({ kind: 'tool', detail: c.name });
       }
-      return reason;
+      if (reason) return reason;
+      if (conversation && turnInput && collector.result !== seenResult && collector.result) {
+        // A turn finished: the caller decides the next one. A turn that is not a success ends the whole session.
+        seenResult = collector.result;
+        const step = conversation.next(collector.result, turn++);
+        if ('abort' in step) return step.abort;
+        if ('done' in step) turnInput.end(); else turnInput.write(userTurn(step.message));
+      }
+      return undefined;
     },
   });
   request.onProgress?.({ kind: 'finished', detail: `exit ${proc.exitCode ?? 'none'} after ${Math.round(proc.durationMs / 1000)} s` });
-  const failure = classify(proc, collector);
+  const failure = classify(proc, collector, !conversation);
   return {
     ok: failure === null,
     failure,
     init: collector.init,
     result: collector.result,
+    llmCalls: collector.llmCalls,
     toolCalls: collector.toolCalls,
     process: { exitCode: proc.exitCode, signal: proc.signal, timedOut: proc.timedOut, durationMs: proc.durationMs },
     stderrTail: proc.stderr.slice(-2000),

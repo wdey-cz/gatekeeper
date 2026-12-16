@@ -1,4 +1,5 @@
 import type { CaseStep, TestCase } from '../schemas/testDesign';
+import { assumptionAnswerText, type AssumptionNote } from '../review/derive';
 import { legacyPublicationMarker } from './identity';
 
 const escapeHtml = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -31,8 +32,21 @@ export interface Provenance {
   publicationId: string;
 }
 
-/** HTML description: objective, preconditions, test data, blockers, assumptions and provenance. */
-export function buildDescriptionHtml(c: TestCase, p: Provenance): string {
+/**
+ * The case's assumptions and their answers as description HTML: each dependency as written, then its recorded answer, "Unanswered." or
+ * "No matching analysis assumption.". Shared by publication and the import export. Empty when the case has no dependency.
+ */
+export function assumptionsHtml(notes: readonly AssumptionNote[]): string {
+  if (notes.length === 0) return '';
+  const lines = (s: string): string => escapeHtml(s).replace(/\r?\n/g, '<br>');
+  return `<p><b>Assumptions and clarifications:</b></p><ul>${notes.map((n) => `<li><b>Assumption:</b> ${lines(n.text)}<br><b>Answer:</b> ${lines(assumptionAnswerText(n))}</li>`).join('')}</ul>`;
+}
+
+/**
+ * HTML description: objective, preconditions, test data, blockers, assumptions and provenance. With `notes` (the case's assumption
+ * dependencies and their Review answers) the assumptions are written with their answers; without, as the historical plain list.
+ */
+export function buildDescriptionHtml(c: TestCase, p: Provenance, notes?: readonly AssumptionNote[]): string {
   const list = (items: string[]): string => (items.length ? `<ul>${items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>` : '<p>None.</p>');
   const parts = [
     `<p><b>Objective:</b> ${escapeHtml(c.objective)}</p>`,
@@ -40,7 +54,8 @@ export function buildDescriptionHtml(c: TestCase, p: Provenance): string {
     '<p><b>Test data:</b></p>', list(c.testData.map((d) => `${d.name}: ${d.description}${d.value !== null ? ` (value: ${d.value})` : ' (to be prepared)'}`)),
   ];
   if (c.blockers.length) parts.push('<p><b>Blockers:</b></p>', list(c.blockers));
-  if (c.assumptionDependencies.length) parts.push('<p><b>Depends on assumptions:</b></p>', list(c.assumptionDependencies));
+  if (notes) parts.push(assumptionsHtml(notes));
+  else if (c.assumptionDependencies.length) parts.push('<p><b>Depends on assumptions:</b></p>', list(c.assumptionDependencies));
   parts.push(`<p><i>Created by ${escapeHtml(p.author ?? 'SM1')} from story #${p.storyId} (generation run ${escapeHtml(p.generationRunId)}, ${escapeHtml(p.localCaseId)} revision ${p.caseRevision}, content ${p.contentHash.slice(0, 12)}; publication ${escapeHtml(p.publicationId)}). Approved by a human reviewer before publication.</i></p>`);
   return `<div>${parts.join('')}</div>`;
 }

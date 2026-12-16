@@ -4,7 +4,6 @@
 // and a fake PDF renderer. No live ADO, no Claude, no browser, no real identifiers.
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { buildCoverageMatrix } from '../../generate/coverage';
 import type { Attempt, CaseResult } from '../../execution/results';
 import type { PdfRenderer } from '../../report/pdf';
 import { attempt, caseResult, rpSetup, type RpEnv } from './resultPublication';
@@ -12,18 +11,8 @@ import { sha, STORY, RUN_A } from './publishFakes';
 
 export { STORY, RUN_A };
 
-/** Rewrites coverage.json with a real CoverageMatrix of the synthetic run and re-pins its manifest hash. */
-export function writeRecordedCoverage(env: RpEnv): void {
-  const dir = path.join(env.config.artifactRoot, String(STORY), RUN_A);
-  const read = (f: string) => JSON.parse(readFileSync(path.join(dir, f), 'utf8'));
-  const matrix = buildCoverageMatrix(read('discovery.json'), read('analysis.json').analysis, read('test-cases.json').testDesign, read('review.json').review);
-  // A real run records analysis.json as { valid, analysis, issues }; the shared fixture omits `valid`.
-  const texts: Record<string, string> = { 'coverage.json': JSON.stringify(matrix, null, 2), 'analysis.json': JSON.stringify({ valid: true, issues: [], ...read('analysis.json') }, null, 2) };
-  for (const [name, text] of Object.entries(texts)) writeFileSync(path.join(dir, name), text);
-  const manifest = read('manifest.json');
-  manifest.files = manifest.files.map((f: { name: string; sha256: string }) => (texts[f.name] ? { ...f, sha256: sha(texts[f.name]) } : f));
-  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
-}
+/** Kept for the tests that call it: the synthetic run (`writeRun`) already stores a real coverage matrix in its test generation output. */
+export function writeRecordedCoverage(_env: RpEnv): void { /* nothing to do: coverage is recorded with the run */ }
 
 function detailed(c: CaseResult, n: number, attemptId: string): CaseResult {
   const ev = `EV-${attemptId.slice(1)}-${String(n).padStart(4, '0')}`;

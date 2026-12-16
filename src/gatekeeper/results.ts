@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from './core/config';
-import { InputError, parseStoryInput } from './core/input';
+import { AdoProjectError, resolveStoryForCommand } from './core/adoTargets';
+import { InputError } from './core/input';
 import { ExecutionEngine } from './core/execution/engine';
 import { ATTEMPT_ID, OUTCOMES, type Attempt, type ExecutionResults } from './core/execution/results';
 import { EXECUTION_ID } from './core/execution/schema';
@@ -106,8 +107,13 @@ export async function runResultsCli(argv: readonly string[], deps: ResultsDeps):
     return RESULTS_EXIT.failure;
   }
   let storyId: number;
-  try { storyId = parseStoryInput([args.story], config.target).storyId; } catch (e) {
-    if (!(e instanceof InputError)) throw e;
+  try {
+    // Several configured projects: a bare ID is accepted only when the story's stored runs record its project.
+    const resolved = resolveStoryForCommand([args.story], config, 'existing', repoRoot, deps.env ?? process.env);
+    storyId = resolved.input.storyId;
+    config = resolved.config;
+  } catch (e) {
+    if (!(e instanceof InputError) && !(e instanceof AdoProjectError)) throw e;
     io.err(`gatekeeper results: ${e.message}\nUsage: ${RESULTS_USAGE}\n`);
     return RESULTS_EXIT.usage;
   }

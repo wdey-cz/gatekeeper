@@ -75,6 +75,10 @@ function decideExecution(policy: Policy, tool: string, input: Record<string, unk
       if (tool === 'browser_click' && ((input.button !== undefined && input.button !== 'left') || (Array.isArray(input.modifiers) && input.modifiers.length))) return { decision: 'deny', reason: 'only plain left clicks are allowed' };
       return typeof input.target === 'string' && input.target ? { decision: 'allow', reason: `${tool.slice(8)} (the gateway inspects the target)` } : { decision: 'deny', reason: 'a target reference is required' };
     }
+    case 'browser_select_text':
+      // The gateway's own tool (execution stories only): it finds the exact text, drags the mouse and verifies the selection. The tool must be in the
+      // run's allowed list (checked before this), and the call needs its target and the text.
+      return typeof input.target === 'string' && input.target && typeof input.text === 'string' && input.text ? { decision: 'allow', reason: 'text selection (the gateway finds, drags and verifies it)' } : { decision: 'deny', reason: 'a target reference and the exact text are required' };
     case 'browser_take_screenshot':
       return { decision: 'allow', reason: 'screenshot stored by the gateway as evidence' };
     case 'browser_navigate':

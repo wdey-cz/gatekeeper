@@ -13,6 +13,11 @@ import { KNOWLEDGE_PATH, PROJECT_ID } from '../../projects/schema';
 
 export const RESOURCE_SCHEMA_VERSION = '1.0';
 export const RESOURCE_SNAPSHOT_SCHEMA_VERSION = '1.0';
+/** Reference library runs (GateKeeper V2 Stage 3) record their snapshot as 1.1: additive entry kinds and scopes. */
+export const LIBRARY_SNAPSHOT_SCHEMA_VERSION = '1.1';
+/** A snapshot that holds a chunked (large) document is recorded as 1.2: additive `chunked` entries and an optional `retrieval` record. */
+export const CHUNKED_SNAPSHOT_SCHEMA_VERSION = '1.2';
+export const SNAPSHOT_SCHEMA_VERSIONS = [RESOURCE_SNAPSHOT_SCHEMA_VERSION, LIBRARY_SNAPSHOT_SCHEMA_VERSION, CHUNKED_SNAPSHOT_SCHEMA_VERSION] as const;
 export const RESOURCE_ID = /^SR-\d{4}$/;
 const Hex = z.string().regex(/^[0-9a-f]{64}$/);
 const Actor = z.string().regex(/^[\w .@'-]{1,100}$/);
@@ -151,9 +156,26 @@ export const DOCUMENT_LIMITS = {
   /** XLSX non-empty cells across all worksheets. */
   maxCells: 50_000,
   maxNameChars: 200,
+  /**
+   * Library and run-only documents longer than maxResourceChars are accepted whole, up to this many characters of document
+   * text, and are given to sessions as chunks (outline plus relevant chunks), or whole in large-context mode. Never truncated:
+   * a longer document is refused.
+   */
+  maxChunkedChars: 500_000,
+  /** ZIP uploads: files read from one archive (a .zip upload holds folders of JSON and text files). */
+  maxZipFiles: 1_000,
 } as const;
 
-export const DOCUMENT_FORMATS = ['txt', 'markdown', 'pdf', 'docx', 'xlsx'] as const;
+/**
+ * Large-context mode (GATEKEEPER_LARGE_CONTEXT=true, for a 1M-token model): analysis, design and review receive library and
+ * run-only documents whole up to `wholeChars` (rendered), and each stage may receive up to `stageChars` of reference text.
+ * Execution sessions receive the parts of the run's documents their approved cases refer to, up to `executionChars`.
+ * Without it, documents above maxResourceChars are chunked as before and the stage budget is maxStageChars.
+ */
+export const LARGE_CONTEXT_LIMITS = { wholeChars: 510_000, stageChars: 600_000, executionChars: 150_000 } as const;
+export const EXECUTION_REFERENCE_CHARS = 48_000;
+
+export const DOCUMENT_FORMATS = ['txt', 'markdown', 'pdf', 'docx', 'xlsx', 'json', 'zip'] as const;
 export type DocumentFormat = (typeof DOCUMENT_FORMATS)[number];
 
 /** A local upload: only a sanitized display name and the original file's hash are kept (never a path or the file). */
@@ -193,7 +215,7 @@ export const ExternalDocumentContent = z.object({
   }).strict(),
   source: DocumentSource,
   /** The whole normalized document text. */
-  text: z.string().min(1).max(DOCUMENT_LIMITS.maxResourceChars),
+  text: z.string().min(1).max(DOCUMENT_LIMITS.maxChunkedChars),
   /** Reading limitations (for example: images not interpreted, formulas not evaluated). */
   notes: z.array(z.string().max(300)).max(20),
   complete: z.literal(true),
@@ -298,24 +320,58 @@ export const SnapshotSource = z.discriminatedUnion('kind', [
   }).strict(),
   /** R.8B-B3: the recorded document provenance (never a live reference). */
   z.object({ kind: z.literal('external-document'), format: z.enum(DOCUMENT_FORMATS), name: z.string(), reader: z.string(), source: DocumentSource }).strict(),
+  /** Stage 3: a reference-library link. Shown to sessions as a reference only; it is never fetched. */
+  z.object({ kind: z.literal('reference-link'), key: z.string(), url: z.string() }).strict(),
 ]);
 
+/** Snapshot entries can come from the per-story store (SR-nnnn), the project library or a run-only attachment. */
+export const SNAPSHOT_RESOURCE_ID = /^(SR|LNK|INS|DOC|SUITE|TMP)-\d{4}$/;
+export const SnapshotType = z.enum([...RESOURCE_TYPES, 'reference-link']);
+export const SnapshotScope = z.enum(['library', 'run-only']);
+export type SnapshotScope = z.infer<typeof SnapshotScope>;
+const SnapshotBinding = ReviewBinding.extend({ resourceId: z.string().regex(SNAPSHOT_RESOURCE_ID) }).strict();
+
 /** One frozen resource: exactly the text a session received, with its revision and review binding. */
+/** A large document's chunk map (chunker-1): consecutive, hashed spans of the document body inside `text`. */
+export const SnapshotChunked = z.object({
+  version: z.literal('chunker-1'),
+  bodyStart: z.number().int().nonnegative(),
+  bodyChars: z.number().int().positive(),
+  chunks: z.array(z.object({ index: z.number().int().nonnegative(), start: z.number().int().nonnegative(), end: z.number().int().positive(), label: z.string().max(100), sha256: Hex }).strict()).min(2).max(400),
+}).strict();
+export type SnapshotChunked = z.infer<typeof SnapshotChunked>;
+
+/** What the generation, repair and review sessions received of the run's chunked documents (recorded once, shared by all three). */
+export const SnapshotRetrieval = z.object({
+  version: z.literal('bm25-1'),
+  stage: z.literal('generation'),
+  querySha256: Hex,
+  budgetChars: z.number().int().positive(),
+  usedChars: z.number().int().nonnegative(),
+  selected: z.array(z.object({ resourceId: z.string().regex(SNAPSHOT_RESOURCE_ID), revision: z.number().int().positive(), chunks: z.array(z.number().int().nonnegative()).max(400) }).strict()),
+  omitted: z.array(z.object({ resourceId: z.string().regex(SNAPSHOT_RESOURCE_ID), revision: z.number().int().positive(), chunks: z.array(z.number().int().nonnegative()).max(400) }).strict()),
+}).strict();
+export type SnapshotRetrieval = z.infer<typeof SnapshotRetrieval>;
+
 export const SnapshotEntry = z.object({
-  resourceId: z.string().regex(RESOURCE_ID),
+  resourceId: z.string().regex(SNAPSHOT_RESOURCE_ID),
   revision: z.number().int().positive(),
-  type: ResourceType,
+  type: SnapshotType,
   title: z.string(),
   stages: Stages,
   contentSha256: Hex,
   source: SnapshotSource,
-  review: z.object({ by: Actor, at: z.string(), binding: ReviewBinding }).strict(),
+  /** Absent for per-story resources (the historical shape). Present for library and run-only entries. */
+  scope: SnapshotScope.optional(),
+  review: z.object({ by: Actor, at: z.string(), binding: SnapshotBinding }).strict(),
   text: z.string(),
   chars: z.number().int().nonnegative(),
+  /** Present only for a large document: `text` then holds the whole document and this maps its chunks. */
+  chunked: SnapshotChunked.optional(),
 }).strict();
 export type SnapshotEntry = z.infer<typeof SnapshotEntry>;
 
-export const SnapshotExclusion = z.object({ resourceId: z.string().regex(RESOURCE_ID), revision: z.number().int().positive(), reason: z.string() }).strict();
+export const SnapshotExclusion = z.object({ resourceId: z.string().regex(SNAPSHOT_RESOURCE_ID), revision: z.number().int().positive(), reason: z.string() }).strict();
 export type SnapshotExclusion = z.infer<typeof SnapshotExclusion>;
 
 /**
@@ -323,7 +379,7 @@ export type SnapshotExclusion = z.infer<typeof SnapshotExclusion>;
  * when at least one selected resource applied to the run; listed (and hashed) in the run manifest.
  */
 export const ResourceSnapshot = z.object({
-  schemaVersion: z.literal(RESOURCE_SNAPSHOT_SCHEMA_VERSION),
+  schemaVersion: z.enum(SNAPSHOT_SCHEMA_VERSIONS),
   kind: z.literal('supplementary-resource-snapshot'),
   project: z.string().regex(PROJECT_ID),
   storyId: z.number().int().positive(),
@@ -336,17 +392,21 @@ export const ResourceSnapshot = z.object({
   excluded: z.array(SnapshotExclusion),
   /** hashOf(resources): the identity of the evidence. */
   digest: Hex,
+  /** Present only when the run held chunked documents and reached generation (1.2). Not part of the digest. */
+  retrieval: SnapshotRetrieval.optional(),
 }).strict();
 export type ResourceSnapshot = z.infer<typeof ResourceSnapshot>;
 
 /** The manifest summary of a run's snapshot (absent: the run used no supplementary resources). */
 export const ManifestResources = z.object({
   file: z.literal('resources-snapshot.json'),
-  schemaVersion: z.literal(RESOURCE_SNAPSHOT_SCHEMA_VERSION),
+  schemaVersion: z.enum(SNAPSHOT_SCHEMA_VERSIONS),
   digest: Hex,
   resources: z.number().int().nonnegative(),
   excluded: z.number().int().nonnegative(),
   byStage: z.record(z.string(), z.number().int().nonnegative()),
+  /** Stage 3 source marker: entries from the project library and from run-only attachments. Absent for per-story runs. */
+  scopes: z.object({ library: z.number().int().nonnegative(), runOnly: z.number().int().nonnegative() }).strict().optional(),
 }).strict();
 export type ManifestResources = z.infer<typeof ManifestResources>;
 
@@ -355,10 +415,19 @@ export type ManifestResources = z.infer<typeof ManifestResources>;
  * generation run's snapshot plus the accepted planning resources selected when the plan was created.
  * Frozen for the plan's lifetime (regeneration reuses it); bound into every new approval.
  */
+/** Stage 4: what the planner received of the large documents that were added for planning (chosen against the selected cases). */
+export const PlanRetrieval = SnapshotRetrieval.extend({ stage: z.literal('execution-planning') }).strict();
+export type PlanRetrieval = z.infer<typeof PlanRetrieval>;
+
 export const PlanResourceContext = z.object({
   schemaVersion: z.literal(RESOURCE_SNAPSHOT_SCHEMA_VERSION),
   inherited: z.object({ runSnapshotDigest: Hex, resources: z.array(SnapshotEntry) }).strict().nullable(),
-  additional: z.object({ collectionRevision: z.number().int().positive().nullable(), resources: z.array(SnapshotEntry), excluded: z.array(SnapshotExclusion) }).strict().nullable(),
+  additional: z.object({
+    collectionRevision: z.number().int().positive().nullable(), resources: z.array(SnapshotEntry), excluded: z.array(SnapshotExclusion),
+    /** Stage 4 (absent on earlier plans): the project library's collection revision and the retrieval record of added large documents. */
+    libraryCollectionRevision: z.number().int().positive().nullable().optional(),
+    retrieval: PlanRetrieval.optional(),
+  }).strict().nullable(),
   /** hashOf({ inherited resources, additional resources }). */
   digest: Hex,
 }).strict();

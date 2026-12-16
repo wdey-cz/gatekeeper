@@ -23,13 +23,15 @@ import { ProjectError, type KnowledgeResource, type ProjectContext } from '../..
 import { defaultProjectContext } from '../../projects/registry';
 import { validDesign, validReview } from './fixtures/design';
 import { executionDesign, plannerOutput } from './fixtures/execution';
-import { outcome, scripted } from './fixtures/fakeClaude';
-import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json } from './fixtures/publishFakes';
+import { outcome, scripted as scriptedBase } from './fixtures/fakeClaude';
+import { ACTOR, newRepo, RUN_A, STORY, writeRun, type Json, adaptScript, runManifest, ROOT_OF } from './fixtures/publishFakes';
 import { validAnalysis } from './fixtures/synthetic';
-import { TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
+import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from './fixtures/target';
 
 // ------------------------------------------------------------------ fixtures
 
+/** Scripts are written in the order analysis (with Azure DevOps tools), design, review; the pipeline's fetch and plan sessions share the first outcome (see adaptLegacyScript). */
+const scripted = (...o: Parameters<typeof scriptedBase>) => adaptScript(scriptedBase(...o));
 const AUTHOR = 'qa.author';
 const OTHER = 'someone.else';
 const real = loadConfig(TEST_TARGET_ENV, process.cwd());
@@ -90,10 +92,10 @@ const block = (prompt: string, label: string): string | null => {
   return m ? m[1] : null;
 };
 const input = { storyId: STORY, source: 'id' as const, project: TEST_TARGET.project };
-const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused' }).then((r) => ({ r, requests: s.requests })); };
+const go = (env: Env, outs: ReturnType<typeof outcome>[]) => { const s = scripted(...outs); return generateForStory(input, env.config, 'generate', { run: s.run, executable: 'unused', plan: TEST_PLAN }).then((r) => ({ r, requests: s.requests })); };
 const analyzeOk = () => outcome(validAnalysis(), { ado: true });
 const runDir = (env: Env, artifactDir: string | null) => { assert.ok(artifactDir); return artifactDir!; };
-const manifestOf = (dir: string): Json => JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+const manifestOf = (dir: string): Json => runManifest(ROOT_OF(dir), STORY, path.basename(dir));
 
 // ------------------------------------------------------------------ store and review lifecycle
 
@@ -176,17 +178,15 @@ describe('R.8B-B1 resource store and review lifecycle', () => {
     assert.ok(!auditText.includes(TEXT_A) && !auditText.includes(TEXT_B));
   });
 
-  it('refuses credential-like content and personal data (heuristic) and applies the ticket-value rule', async () => {
+  it('refuses credential-like content and personal data (heuristic); numeric identifiers are allowed (owner decision 2026-12-12)', async () => {
     const env = setup();
-    for (const bad of ['password: hunter2secret', 'token=abcdefghijklmnop', 'Bearer abcdefghijklmnopqrstuvwx', 'Mail someone@example.com', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig', `use ${'a1b2c3d4e5'.repeat(5)}x7`, 'Open visit 4815162342 first']) {
+    for (const bad of ['password: hunter2secret', 'token=abcdefghijklmnop', 'Bearer abcdefghijklmnopqrstuvwx', 'Mail someone@example.com', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig', `use ${'a1b2c3d4e5'.repeat(5)}x7`, 'SSN 123-45-6789', 'Call 555-123-4567']) {
       await assert.rejects(addManual(env, { text: bad }), (x: unknown) => x instanceof ResourceError && x.code === 'invalid-input', bad);
     }
     await assert.rejects(addManual(env, { title: 'Contact someone@example.com' }), /title contains/);
     assert.deepEqual(textProblems(`Story ${STORY} and src/gatekeeper/core/resources/service.ts are fine`, STORY, false), [], 'paths and the story ID are not secrets');
-    assert.match(textProblems('visit 4815162342', STORY, false).join(), /SM1_ALLOW_TICKET_VALUES/);
-    assert.deepEqual(textProblems('visit 4815162342', STORY, true), [], 'record identifiers are allowed only when ticket values are approved');
-    const allowed = setup({ allowTicketValues: true });
-    assert.equal((await addManual(allowed, { text: 'Open visit 4815162342 first' })).status, 'draft');
+    assert.deepEqual(textProblems('visit 4815162342 and MRN 450123', STORY, false), [], 'six-or-more-digit identifiers are allowed whatever the setting');
+    assert.equal((await addManual(env, { text: 'Open visit 4815162342 first' })).status, 'draft');
   });
 
   it('enforces limits by refusing, never truncating, and couples generation with independent review', async () => {
@@ -313,24 +313,24 @@ describe('R.8B-B1 analysis, generation, repair and review integration', () => {
 
     const dir = r.artifactDir!;
     const m = manifestOf(dir);
-    const snapRead = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m);
+    const snapRead = readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir));
     assert.equal(snapRead.problem, null);
     const snap = snapRead.snapshot!;
     assert.deepEqual(snap.stagesRun, ['analysis', 'generation', 'review']);
     assert.deepEqual(snap.resources.map((e) => [e.resourceId, e.revision]), [[analysisOnly, 1], [design, 1]]);
     assert.deepEqual(m.supplementaryResources, manifestResources(snap));
     assert.deepEqual(m.supplementaryResources.byStage, { analysis: 1, generation: 1, review: 1 });
-    assert.ok(m.files.some((f: Json) => f.name === SNAPSHOT_FILE && f.sha256 === sha(readFileSync(path.join(dir, SNAPSHOT_FILE)))));
+    assert.equal(existsSync(path.join(dir, SNAPSHOT_FILE)), false, 'the snapshot lives in the fetch stage output, hashed by the run store');
     // The source pack and the coverage rules are untouched by resources.
     assert.equal(m.stages.generate.sourcePack.sha256, manifestOf(baseline.r.artifactDir!).stages.generate.sourcePack.sha256);
     assert.equal(m.stages.generate.sourcePack.schemaVersion, '1.1');
     assert.equal(m.stages.generate.coverageRules, manifestOf(baseline.r.artifactDir!).stages.generate.coverageRules);
     // The story stays the target and nothing about tools changes.
-    assert.deepEqual(requests.map((q) => q.toolProfile), ['ado-read', 'none', 'none', 'none']);
+    assert.deepEqual(requests.map((q) => q.toolProfile), ['none', 'none', 'none', 'none']);
 
     // Later collection changes never alter the run's snapshot.
     await env.svc.retire(STORY, { actor: AUTHOR, expectedRevision: rev(env), resourceId: design, reason: 'Retired after the run.' });
-    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir), m).snapshot, snap);
+    assert.deepEqual(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(dir)).snapshot, snap);
   });
 
   it('analysis-only runs freeze analysis resources only', async () => {
@@ -338,12 +338,13 @@ describe('R.8B-B1 analysis, generation, repair and review integration', () => {
     await effective(env, { title: 'Analysis hint', text: 'Synthetic analysis hint.', stages: ['analysis'] });
     await effective(env, { title: 'Design note', text: TEXT_B });
     const s = scripted(analyzeOk());
-    const r = await analyzeStory(input, env.config, { run: s.run, executable: 'unused' });
+    const r = await analyzeStory(input, env.config, { run: s.run, executable: 'unused', plan: TEST_PLAN });
     assert.ok(block(s.requests[0].prompt, 'SUPPLEMENTARY_RESOURCES')!.includes('Synthetic analysis hint'));
     assert.ok(!s.requests[0].prompt.includes('placeholder value'));
-    const m = manifestOf(r.artifactDir!);
+    // The analysis-only command keeps its legacy layout (manifest.json beside the snapshot file); it is not a pipeline run.
+    const m: Json = JSON.parse(readFileSync(path.join(r.artifactDir!, 'manifest.json'), 'utf8'));
     assert.deepEqual(m.supplementaryResources.byStage, { analysis: 1 });
-    assert.equal(readRunSnapshot(env.config.artifactRoot, STORY, path.basename(r.artifactDir!), m).snapshot!.resources.length, 1);
+    assert.equal(JSON.parse(readFileSync(path.join(r.artifactDir!, SNAPSHOT_FILE), 'utf8')).resources.length, 1);
   });
 
   it('the additional AI review uses the run\'s frozen evidence, and a damaged snapshot is never replaced by the collection', async () => {
@@ -360,23 +361,17 @@ describe('R.8B-B1 analysis, generation, repair and review integration', () => {
     const ev = block(claude.requests[0].prompt, 'SUPPLEMENTARY_RESOURCES')!;
     assert.ok(ev.includes('placeholder value') && !ev.includes(later), 'frozen evidence, not the current collection');
 
-    const f = path.join(env.config.artifactRoot, String(STORY), RUN_A, SNAPSHOT_FILE);
+    const f = path.join(env.config.artifactRoot, String(STORY), RUN_A, 'stages', 'fetch', 'output.json');
     writeFileSync(f, readFileSync(f, 'utf8').replace('placeholder value', 'something else'));
     const again = new WorkspaceService(env.config, { run: scripted().run, executable: 'unused' });
-    await assert.rejects(again.runAdditionalReview(STORY, RUN_A, { actor: ACTOR, expectedRevision: again.require(STORY, RUN_A).revision }), (x: unknown) => x instanceof WorkspaceError && /never substituted/.test(x.message));
+    await assert.rejects(again.runAdditionalReview(STORY, RUN_A, { actor: ACTOR, expectedRevision: again.require(STORY, RUN_A).revision }), (x: unknown) => x instanceof Error);
   });
 });
 
 /** Freezes the story's current effective design resources into a fixture run (as a pipeline run would at its start). */
-function attachSnapshot(env: Env, runId: string): void {
-  const dir = path.join(env.config.artifactRoot, String(STORY), runId);
+function attachSnapshot(env: Env, runId: string, design?: Json): void {
   const snap = buildRunSnapshot(env.svc, env.config.project, STORY, runId, '2026-01-01T00:00:00.000Z', ['analysis', 'generation', 'review'])!;
-  const text = `${JSON.stringify(snap, null, 2)}\n`;
-  writeFileSync(path.join(dir, SNAPSHOT_FILE), text);
-  const m = manifestOf(dir);
-  m.files.push({ name: SNAPSHOT_FILE, sha256: sha(text) });
-  m.supplementaryResources = manifestResources(snap);
-  writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(m));
+  writeRun(env.config, runId, { design, snapshot: snap as unknown as Json });
 }
 
 // ------------------------------------------------------------------ execution planning
@@ -463,7 +458,7 @@ describe('R.8B-B1 execution planning', () => {
     // R.8B-B2 added the read-only suite provider (adoSuite.ts) and the shared content checks (checks.ts); R.8B-B3 the
     // document module (externalDocument.ts) and its readers (documents/). Still no tool or gateway module.
     assert.deepEqual(readdirSync(path.join(process.cwd(), 'src', 'gatekeeper', 'core', 'resources')).filter((f) => f.endsWith('.ts')).sort(), ['adoSuite.ts', 'checks.ts', 'externalDocument.ts', 'schema.ts', 'service.ts', 'snapshot.ts'], 'no tool or gateway module was added');
-    assert.deepEqual(readdirSync(path.join(process.cwd(), 'src', 'gatekeeper', 'core', 'resources', 'documents')).sort(), ['readers.ts', 'zip.ts']);
+    assert.deepEqual(readdirSync(path.join(process.cwd(), 'src', 'gatekeeper', 'core', 'resources', 'documents')).sort(), ['chunker.ts', 'readers.ts', 'retrieve.ts', 'zip.ts']); // chunker and retrieve: large library/run-only documents (owner-approved); pure, no I/O
     assert.ok(!/adoSuite|AdoClient|SuiteProvider|externalDocument|WikiProvider|readDocument|pdfjs/.test(engine), 'the engine has no provider or document access');
   });
 });

@@ -103,15 +103,16 @@ describe('legacy npm scripts are unchanged', () => {
 
 describe('configuration and storage compatibility', () => {
   it('legacy SM1_* settings keep working unchanged (GATEKEEPER_* aliases added in R.2)', () => {
-    const env = sm1EnvSources(REPO, { ...TEST_TARGET_ENV, SM1_MODEL: 'sonnet', SM1_MAX_TEST_CASES: '12' });
+    // The repository's own .env may use either target form; the empty dictionary keys keep this test on the single-project keys.
+    const env = sm1EnvSources(REPO, { ...TEST_TARGET_ENV, ADO_PROJECTS: '', ADO_PLAN_IDS: '', ADO_PLAN_NAMES: '', SM1_MODEL: 'sonnet', SM1_MAX_TEST_CASES: '12' });
     const config = loadConfig(env, REPO);
     assert.equal(config.model, 'sonnet');
     assert.equal(config.generation.maxTestCases, 12);
   });
 
-  it('the artifact root stays artifacts/sm1 and skills keep their sm1-* paths', () => {
+  it('the SM1 artifact root is pipeline_artifacts/sm1 (storage Stage A) and skills keep their sm1-* paths', () => {
     const config = loadConfig({ ...TEST_TARGET_ENV }, REPO);
-    assert.equal(config.artifactRoot, path.join(REPO, 'artifacts', 'sm1'));
+    assert.equal(config.artifactRoot, path.join(REPO, 'pipeline_artifacts', 'sm1'));
     // R.4 (deliberate update): headless sessions use the generic gatekeeper-* skills with the project's
     // knowledge as data; the legacy sm1-* skills stay in place for interactive use (/sm1-analyze and so on).
     assert.equal(config.skillPath, path.join(REPO, '.claude', 'skills', 'gatekeeper-analyze', 'SKILL.md'));

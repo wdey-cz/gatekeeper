@@ -1,5 +1,5 @@
 import { AdoApiError, mapWithConcurrency, type AdoClient, type SuiteModel, type TestPointModel } from './adoClient';
-import type { TestManagementConfig } from './testManagementConfig';
+import type { AdoConnectionConfig, TestManagementConfig } from './testManagementConfig';
 
 /**
  * Reusable Azure DevOps test management operations (suite creation, case assignment, test point
@@ -283,6 +283,65 @@ export function resolveSuite(h: SuiteHierarchy, ref: number | string): SuiteNode
   if (matches.length === 0) throw new TestManagementError('not-found', `No suite in plan ${h.plan.id} has the path "${ref}". Use the complete path from the root suite, separated by "${PATH_SEPARATOR.trim()}".`);
   if (matches.length > 1) throw new TestManagementError('invalid-input', `Path "${ref}" is ambiguous: suites ${matches.map((m) => m.id).join(', ')}. Use a suite ID.`);
   return matches[0];
+}
+
+/** What Azure DevOps reports for a plan and, optionally, one suite of it (read-only; nothing is stored). */
+export interface PlanSuiteInspection {
+  organization: string;
+  project: string;
+  plan: PlanInfo;
+  /** The requested suite, or null when only the plan was inspected. */
+  suite: { id: number; name: string; path: string; suiteType: string | null; parentId: number | null; isRoot: boolean } | null;
+  /**
+   * Every suite of the plan, in hierarchy order, when a suite was requested (the hierarchy was read to resolve it). Empty when only the
+   * plan was inspected, which reads no suites. Display only; nothing is derived from it.
+   */
+  suites: Array<{ id: number; name: string; parentId: number | null; suiteType: string | null; depth: number }>;
+  warnings: string[];
+}
+
+/**
+ * Reads a test plan and, when asked, one suite, from the connection's own project, and nothing else.
+ *
+ * - The plan is read through the project-scoped client, so a plan of another project is "not found".
+ * - The suite must be listed in that plan's own hierarchy (it is never fetched by ID alone) and must be static.
+ * - The plan name is whatever Azure DevOps reports; there is no expected name here. Showing it to a person for
+ *   confirmation is the caller's job.
+ * Strictly read-only: no write is possible through this function.
+ */
+export async function inspectPlanAndSuite(
+  client: Pick<AdoClient, 'getPlan' | 'listPlanSuites'>,
+  connection: Pick<AdoConnectionConfig, 'organization' | 'project'>,
+  planId: number,
+  suiteId?: number,
+): Promise<PlanSuiteInspection> {
+  if (!Number.isSafeInteger(planId) || planId <= 0) throw new TestManagementError('invalid-input', 'The test plan ID must be a positive integer.');
+  if (suiteId !== undefined && (!Number.isSafeInteger(suiteId) || suiteId <= 0)) throw new TestManagementError('invalid-input', 'The test suite ID must be a positive integer.');
+  let model;
+  try {
+    model = await client.getPlan(planId);
+  } catch (error) {
+    if (error instanceof AdoApiError && error.kind === 'not-found') {
+      throw new TestManagementError('not-found', `Test plan ${planId} was not found in ${connection.organization}/${connection.project}.`);
+    }
+    throw error;
+  }
+  if (model.id !== planId) throw new TestManagementError('plan-mismatch', `Azure DevOps returned plan ${model.id} for the requested plan ${planId}. Refusing to continue.`);
+  const plan: PlanInfo = { id: model.id, name: model.name, state: model.state ?? null, rootSuiteId: model.rootSuite?.id ?? null };
+  if (suiteId === undefined) return { organization: connection.organization, project: connection.project, plan, suite: null, suites: [], warnings: [] };
+  const hierarchy = buildHierarchy(plan, await client.listPlanSuites(plan.id));
+  const node = resolveSuite(hierarchy, suiteId);
+  if (!isStaticSuite(node.suiteType)) {
+    throw new TestManagementError('unsupported-suite-type', `Suite ${node.id} is a ${node.suiteType ?? 'unknown'} suite; only a static suite can be a publishing destination.`);
+  }
+  return {
+    organization: connection.organization,
+    project: connection.project,
+    plan,
+    suite: { id: node.id, name: node.name, path: node.path, suiteType: node.suiteType, parentId: node.parentId, isRoot: node.id === plan.rootSuiteId },
+    suites: hierarchy.suites.map((s) => ({ id: s.id, name: s.name, parentId: s.parentId, suiteType: s.suiteType, depth: s.depth })),
+    warnings: hierarchy.warnings,
+  };
 }
 
 export class TestManagementService {

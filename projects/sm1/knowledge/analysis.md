@@ -16,4 +16,4 @@ Authoritative for new Gatekeeper sessions of project SM1 (Milestone R.4). These 
 ## Test data conventions
 
 - SM1 test data is described with placeholders such as `<test patient with an XML clinical document>` or `<devtest visit with an application/xml document>`.
-- Concrete record identifiers stated in tickets (visit, patient, chart, encounter, document or account IDs) follow `SM1_ALLOW_TICKET_VALUES`; without it, use a descriptive placeholder and say that the ticket names an example.
+- Identifiers stated in tickets or supplementary resources (visit, patient, MRN, chart, encounter, appointment, document, account or work item IDs and other test data identifiers) may be used at any length: keep their exact values and never replace them with placeholders. Personal data (names, dates of birth, e-mail addresses, phone numbers, SSN-like numbers) and credentials are never copied.

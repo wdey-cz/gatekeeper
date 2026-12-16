@@ -9,7 +9,7 @@ import { TestManagementService } from '../../../../utils/ado/testManagement';
 import type { TestManagementConfig } from '../../../../utils/ado/testManagementConfig';
 import { loadConfig, type Sm1Config } from '../../config';
 import { ExecutionEngine } from '../../execution/engine';
-import { ResultPublicationService } from '../../execution/resultPublication';
+import { ResultPublicationService, type ResultPublicationDeps } from '../../execution/resultPublication';
 import type { Attempt, CaseResult, Outcome } from '../../execution/results';
 import { ExecutionPlanService, type ExecutionKey } from '../../execution/service';
 import { Registry, RegistryStore, type RegistryEntry } from '../../publish/registry';
@@ -87,16 +87,16 @@ export interface RpEnv {
   tmConfig: TestManagementConfig;
   client: AdoClient;
   tm: TestManagementService;
-  svc: (o?: { allowWrites?: boolean; tmConfig?: Partial<TestManagementConfig>; ado?: false }) => ResultPublicationService;
+  svc: (o?: { allowWrites?: boolean; tmConfig?: Partial<TestManagementConfig>; ado?: false; extra?: Partial<ResultPublicationDeps> }) => ResultPublicationService;
   writeAttempts: (attempts: Attempt[], key?: ExecutionKey) => void;
   writeRegistry: (entries: RegistryEntry[]) => void;
 }
 
 /** A synthetic story with an approved workspace, one execution plan and no attempts yet. */
-export async function rpSetup(env: Record<string, string> = {}): Promise<RpEnv> {
+export async function rpSetup(env: Record<string, string> = {}, runOpts: { mutateDossier?: (d: Record<string, any>) => void } = {}): Promise<RpEnv> {
   const repo = newRepo({ ...RP_ENV, ...env });
   const config: Sm1Config = { ...repo.config, execution: real.execution };
-  writeRun(config, RUN_A, { design: executionDesign() });
+  writeRun(config, RUN_A, { design: executionDesign(), mutateDossier: runOpts.mutateDossier });
   const ws = new WorkspaceService(config);
   await ws.init(STORY, RUN_A, ACTOR);
   for (const id of ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']) {
@@ -115,10 +115,10 @@ export async function rpSetup(env: Record<string, string> = {}): Promise<RpEnv> 
   const client = new AdoClient({ organization: 'ExampleOrg', project: 'ExampleProject', pat: FAKE_PAT }, { fetch: fake.fetch as typeof fetch, sleep: async () => {} });
   const tm = new TestManagementService(client, tmConfig);
   let clock = Date.parse('2026-02-01T00:00:00.000Z');
-  const svc = (o: { allowWrites?: boolean; tmConfig?: Partial<TestManagementConfig>; ado?: false } = {}) => {
+  const svc = (o: { allowWrites?: boolean; tmConfig?: Partial<TestManagementConfig>; ado?: false; extra?: Partial<ResultPublicationDeps> } = {}) => {
     const cfg = { ...tmConfig, ...o.tmConfig, allowWrites: o.allowWrites ?? true };
     const t = new TestManagementService(client, cfg);
-    return new ResultPublicationService({ config, plans, engine, registry, workspaces: ws, ado: o.ado === false ? undefined : () => ({ tmConfig: cfg, client, tm: t }), now: () => new Date((clock += 1000)) });
+    return new ResultPublicationService({ config, plans, engine, registry, workspaces: ws, ado: o.ado === false ? undefined : () => ({ tmConfig: cfg, client, tm: t }), now: () => new Date((clock += 1000)), ...o.extra });
   };
   const writeAttempts = (attempts: Attempt[], k: ExecutionKey = key) => {
     for (const a of attempts) a.relationships.executionId = k.executionId;

@@ -35,7 +35,7 @@ describe('gatekeeper report: generation', () => {
     const { o, io: cio } = io();
     const code = await runReportCli([String(STORY), '--run', RUN_A, '--execution', e.key.executionId, '--attempt', 'X002'], { repoRoot: e.root, io: cio, config: e.config, render: fakeRenderer(), now: NOW });
     assert.equal(code, REPORT_EXIT.ok, o.err);
-    assert.match(o.out, /PDF {6}artifacts\/sm1\/1001\/20260101T000000Z-aaaaaa\/reports\/Gatekeeper-1001-aaaaaa-X002-20261209-203000\.pdf/);
+    assert.match(o.out, /PDF {6}pipeline_artifacts\/sm1\/1001\/20260101T000000Z-aaaaaa\/reports\/Gatekeeper-1001-aaaaaa-X002-20261209-203000\.pdf/);
     assert.match(o.out, /SHA-256 {2}[0-9a-f]{64}/);
     assert.ok(!o.out.includes(e.root));
     assert.ok(existsSync(path.join(e.config.artifactRoot, String(STORY), RUN_A, 'reports', 'Gatekeeper-1001-aaaaaa-X002-20261209-203000.json')));
@@ -48,7 +48,7 @@ describe('gatekeeper report: generation', () => {
     const j = JSON.parse(r.o.out);
     assert.equal(j.generationRunId, RUN_A);
     assert.equal(j.executionId, null, 'an execution is included only when named');
-    assert.equal(j.file, `artifacts/sm1/${STORY}/${RUN_A}/reports/Gatekeeper-1001-aaaaaa-20261209-203000.pdf`);
+    assert.equal(j.file, `pipeline_artifacts/sm1/${STORY}/${RUN_A}/reports/Gatekeeper-1001-aaaaaa-20261209-203000.pdf`);
     assert.equal(JSON.parse(readFileSync(path.join(e.root, ...j.record.split('/')), 'utf8')).sha256, j.sha256);
 
     writeRun(e.config, RUN_B);

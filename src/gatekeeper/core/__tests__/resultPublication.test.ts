@@ -173,9 +173,43 @@ describe('result publication: test point and configuration mapping', () => {
 
   it('refuses when the test management configuration differs from the framework target', async () => {
     const e = await only(() => {});
-    await assert.rejects(e.svc({ tmConfig: { planId: 501 } }).preview(e.key, 'X001'), code('blocked'));
-    await assert.rejects(e.svc({ tmConfig: { expectedPlanName: 'Other plan' } }).preview(e.key, 'X001'), code('blocked'));
+    await assert.rejects(e.svc({ tmConfig: { project: 'OtherProject' } }).preview(e.key, 'X001'), code('blocked'));
+    await assert.rejects(e.svc({ tmConfig: { organization: 'OtherOrg' } }).preview(e.key, 'X001'), code('blocked'));
     await assert.rejects(e.svc({ ado: false }).preview(e.key, 'X001'), code('blocked'));
+    assert.equal(e.fake.requests.length, 0);
+  });
+});
+
+describe('result publication: destination from the run selection', () => {
+  const selected = (e: RpEnv, over: Partial<{ organization: string; project: string; planId: number; planName: string }> = {}) =>
+    () => ({ organization: 'ExampleOrg', project: 'ExampleProject', planId: 500, planName: 'Example Test Plan', ...over });
+
+  it('records the destination named by the selection and checks it live before reading any point', async () => {
+    const e = await standard();
+    const verified: string[] = [];
+    const s = e.svc({ extra: { destination: selected(e), verify: async (k) => { verified.push(k.runId); } } });
+    const p = await s.preview(e.key, 'X002');
+    assert.deepEqual(p.preview.destination, { organization: 'ExampleOrg', project: 'ExampleProject', planId: 500, planName: 'Example Test Plan' });
+    assert.deepEqual(verified, [e.key.runId]);
+  });
+
+  it('refuses when the live check finds drift, before any outcome is read or written', async () => {
+    const e = await standard();
+    const s = e.svc({ extra: { destination: selected(e), verify: async () => { throw new ResultPublicationError('blocked', 'The selected plan changed in Azure DevOps.'); } } });
+    await assert.rejects(s.preview(e.key, 'X002'), code('blocked'));
+    assert.equal(e.fake.requests.length, 0);
+    await assert.rejects(s.apply(e.key, { attemptId: 'X002', previewSha256: 'a'.repeat(64), actor: ACTOR }), (error: unknown) => error instanceof ResultPublicationError);
+    assert.equal(e.fake.patches().length, 0);
+  });
+
+  it('blocks when the run has no selected destination, and when the selection does not match the bound plan', async () => {
+    const e = await standard();
+    const none = e.svc({ extra: { destination: () => { throw new ResultPublicationError('blocked', 'No Azure DevOps test plan and suite are selected for this run.'); } } });
+    await assert.rejects(none.preview(e.key, 'X002'), code('blocked'));
+    const other = e.svc({ extra: { destination: selected(e, { planId: 501 }) } });
+    await assert.rejects(other.preview(e.key, 'X002'), code('blocked'));
+    const named = e.svc({ extra: { destination: selected(e, { planName: 'Another Plan' }) } });
+    await assert.rejects(named.preview(e.key, 'X002'), code('blocked'));
     assert.equal(e.fake.requests.length, 0);
   });
 });

@@ -12,8 +12,7 @@ export function OverviewTab() {
     <div className="stack" data-testid="overview">
       <div className="toolbar">
         <button onClick={() => void startJob('/api/jobs/analyze', { input: storyInput })} disabled={Boolean(storyJob)} data-testid="start-analysis">Start new analysis</button>
-        <button className="secondary" onClick={() => void startJob('/api/jobs/generate', { input: storyInput })} disabled={Boolean(storyJob)} data-testid="start-generation">Analyze and generate test cases</button>
-        <span className="muted small">Each start runs Claude sessions (subscription usage). Opening an existing run does not.</span>
+        <span className="muted small">Analysis only: creates a run without test cases (uses Claude subscription). To generate test cases, use the Generate Test Cases tab. Opening an existing run does not start Claude.</span>
       </div>
       {activeJob && activeJob.storyId === storyId && <JobPanel job={activeJob} />}
 

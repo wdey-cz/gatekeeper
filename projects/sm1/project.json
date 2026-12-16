@@ -14,11 +14,15 @@
       "knowledge": {
         "patientLevelContentOnLanding": true,
         "sensitiveViews": ["Clinical Work Queue", "Completed Reviews", "Start Review", "Review actions"],
-        "unsafeControls": ["Start Review", "Review actions", "Report Issue", "Admin settings"],
+        "unsafeControls": ["Start Review", "Review actions", "Report Issue", "Admin settings", "Exit Review", "Prep Complete", "Reset owner", "Seed data and Reset All Data (Admin settings)", "Create review (Debug Reviews)"],
         "observations": [
           "The landing page /orion/queue lists pending reviews with synthetic patient-level fields (names, record numbers, visit IDs, ages); the owner confirmed Devtest and QAstage data is synthetic. Owner e-mail addresses may be employees: they are redacted.",
-          "Client-side routes: /orion/system-health, /orion/admin-config (Roles, Groups, Permissions as plain buttons). \"Back to App\" is history-back.",
-          "Per-item buttons embed a person's name; use row-scoped locators. The account button name is the user's email."
+          "Client-side routes: /orion/system-health (redirects the discovery account to /orion/unauthorized), /orion/admin-config (Roles, Groups, Permissions as plain buttons), /orion/evidence-engine?reviewId=<id> (chart), /orion/research-mode-v2?reviewId=<id> (Research Mode), /orion/debug/reviews (synthetic review creation and the completed-review DP1 change explorer). \"Back to App\" is history-back.",
+          "Per-item buttons embed a person's name; use row-scoped locators. The account button name is the user's email.",
+          "Locating a visit (observed in the Devtest qualification 4B.2.1C): type the plain Visit ID into the work queue searchbox named \"Search by Visit ID or patient name\" and submit; check that exactly the expected row matched. A Visit ID is not a URL or route and never builds one.",
+          "Opening a review (observed once): the row-scoped \"Start Review\" control opened the chart at /orion/evidence-engine?reviewId=... . The reviewId is assigned by the application and is not the Visit ID. Opening a chart can assign a reviewer (a data change). The chart header did not show the Visit ID. Condition cards, the supporting evidence modal and highlight editing have not been observed.",
+          "Queue search: Visit ID matches are exact, patient name matches are partial. Start Review calls POST /orion/api/reviews/<id>/start and opens the chart; opening the chart or Research Mode by URL does not call start but Research Mode posts .../open. GET /orion/api/reviews/<id>/context is read-only (readOnly, reviewMode, ownedByCurrentActor).",
+          "A chart shows Race and Ethnicity in the banner and in Research Mode (Expand Demographics); GET /orion/api/patients/<patient id> returns race as a flat string. Labs show eGFR, eGFR aa and eGFR non-aa series; completed reviews expose DP1 1.4.0 through the Debug Reviews change explorer (GET /orion/api/debug/reviews/<id>)."
         ]
       }
     },
@@ -60,7 +64,7 @@
   "artifacts": { "namespace": "sm1" },
   "knowledge": {
     "analysis": ["knowledge/analysis.md"],
-    "execution": ["knowledge/playwright.md"]
+    "execution": ["knowledge/playwright.md", "knowledge/orion-discovery.md"]
   },
   "automation": { "pageObjectRoots": ["src/pages"], "stepDefinitionRoots": ["src/steps"] },
   "capabilities": ["analyze", "generate", "review", "publish", "execution-plan", "execute", "browser-check"]

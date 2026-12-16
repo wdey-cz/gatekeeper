@@ -1,6 +1,7 @@
 import { analyzeStory } from './analyze';
 import { loadConfig, frameworkEnvSources } from './config';
-import { InputError, resolveStoryInput, STORY_ENV } from './input';
+import { AdoProjectError, resolveStoryForCommand } from './adoTargets';
+import { InputError, STORY_ENV } from './input';
 import { generateForStory, type PipelineCommand } from './pipeline';
 import { ExecutableNotFoundError } from './runtime/executable';
 import { SkillError } from './prompt';
@@ -59,8 +60,8 @@ export async function runGatekeeperCli(argv: readonly string[], deps: Gatekeeper
   let input;
   let config;
   try {
-    config = loadConfig(frameworkEnvSources(repoRoot, env), repoRoot, deps.project);
-    input = resolveStoryInput(rest, config.target, repoRoot, env);
+    // Several configured projects: creating a run needs the story's full URL, and the project comes from it.
+    ({ input, config } = resolveStoryForCommand(rest, loadConfig(frameworkEnvSources(repoRoot, env), repoRoot, deps.project), 'create', repoRoot, env));
   } catch (error) {
     if (!(error instanceof InputError) && !(error instanceof Error)) throw error;
     err(`${error.message}\n${USAGE}\n`);
@@ -78,10 +79,16 @@ export async function runGatekeeperCli(argv: readonly string[], deps: Gatekeeper
     if (result.resources) out(`\nSupplementary resources: ${result.resources.resources} accepted resource(s) frozen in ${result.resources.file} (digest ${result.resources.digest.slice(0, 12)})${result.resources.excluded ? `; ${result.resources.excluded} selected resource(s) excluded (see the snapshot)` : ''}.\n`);
     const reasons = 'statusReasons' in result && result.statusReasons.length ? ` (${result.statusReasons.join('; ')})` : '';
     out(`\nResult: ${result.status.toUpperCase()}${reasons}${result.artifactDir ? ` | artifacts: ${result.artifactDir}` : ''}\n`);
-    return EXIT[result.status];
+    // A run that waits for answers is not finished: exit code 3 (incomplete), like any run that needs a person.
+    if (result.status === 'needs_input') out(`This run is waiting for answers to its questions. Answer them in the Workspace (Generate), then retry the run.\n`);
+    return EXIT[result.status === 'needs_input' ? 'incomplete' : result.status];
   } catch (error) {
     if (error instanceof ExecutableNotFoundError || error instanceof SkillError) {
       err(`${error.message}\nInterim fallback: run ${FALLBACK[cmd]} ${input.storyId} in Claude Code (VS Code).\n`);
+      return EXIT.failed;
+    }
+    if (error instanceof AdoProjectError) {
+      err(`${error.message}\n`);
       return EXIT.failed;
     }
     if (error instanceof ResourceError) {

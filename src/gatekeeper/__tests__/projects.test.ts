@@ -36,7 +36,7 @@ import { PLAYWRIGHT_MCP_VARIABLES } from '../core/runtime/childEnv';
 import { validDesign } from '../core/__tests__/fixtures/design';
 import { act, check, pcase, plannerOutput, readAction } from '../core/__tests__/fixtures/execution';
 import { outcome, scripted } from '../core/__tests__/fixtures/fakeClaude';
-import { ACTOR, FakeWriter, PublishFake, RUN_A, STORY, writeRun, type Json } from '../core/__tests__/fixtures/publishFakes';
+import { ACTOR, adoTargetsOf, FakeWriter, PublishFake, RUN_A, selectTarget, STORY, writeRun, type Json } from '../core/__tests__/fixtures/publishFakes';
 import { TEST_ENVIRONMENTS } from '../core/__tests__/fixtures/environments';
 import { TEST_TARGET, TEST_TARGET_ENV } from '../core/__tests__/fixtures/target';
 import { SANDBOX_DIR, SANDBOX_POLICY, sandboxContext, sandboxRegistry, SM1_PROFILE_DIR, TEST_POLICIES } from './fixtures/sandbox/policy';
@@ -169,6 +169,11 @@ describe('R.4 project profiles and trusted policies', () => {
     assert.throws(() => createPolicyRegistry([{ ...SM1_POLICY, publicationIdentity: 'namespaced-v1' } as TrustedProjectPolicy]), /legacy namespace keeps/);
     assert.throws(() => createPolicyRegistry([p({ unsupportedEnvironments: ['integration'] })]), /also listed as unsupported/);
     assert.throws(() => createPolicyRegistry([p({ dataPolicy: { ...SANDBOX_POLICY.dataPolicy, syntheticEnvironments: ['staging'] } })]), /synthetic environment is not a policy environment/);
+    // The supplied-data declaration is a subset of the synthetic environments and carries the owner's statement; SM1 declares Devtest only.
+    assert.throws(() => createPolicyRegistry([p({ dataPolicy: { ...SANDBOX_POLICY.dataPolicy, suppliedDataSyntheticEnvironments: ['production'], suppliedDataConfirmation: 'x' } })]), /not a synthetic environment/);
+    assert.throws(() => createPolicyRegistry([p({ dataPolicy: { ...SANDBOX_POLICY.dataPolicy, suppliedDataSyntheticEnvironments: [SANDBOX_POLICY.dataPolicy.syntheticEnvironments[0]] } })]), /no owner statement/);
+    assert.deepEqual([...(SM1_POLICY.dataPolicy.suppliedDataSyntheticEnvironments ?? [])], ['devtest']);
+    assert.deepEqual([...(SANDBOX_POLICY.dataPolicy.suppliedDataSyntheticEnvironments ?? [])], [], 'no other project inherits the declaration');
     assert.throws(() => createPolicyRegistry([p({ environmentChoices: [{ key: 'staging', label: 'S', liveValidated: false, selectable: true, note: '' }] })]), /selectable but not a policy environment/);
   });
 
@@ -187,12 +192,13 @@ describe('R.4 project profiles and trusted policies', () => {
 describe('R.4 project-scoped configuration', () => {
   const root = () => mkdtempSync(path.join(os.tmpdir(), 'gk-r4-cfg-'));
 
-  it('artifact roots: SM1 keeps artifacts/sm1 and its override; other projects are isolated and cannot be moved', () => {
+  it('artifact roots: SM1 uses pipeline_artifacts/sm1 and its override; other projects are isolated and cannot be moved', () => {
     const r = root();
-    assert.equal(resolveArtifactRoot({}, r, sm1()), path.join(r, 'artifacts', 'sm1'));
+    assert.equal(resolveArtifactRoot({}, r, sm1()), path.join(r, 'pipeline_artifacts', 'sm1'));
     assert.equal(resolveArtifactRoot({ SM1_ARTIFACT_ROOT: 'artifacts/custom' }, r, sm1()), path.join(r, 'artifacts', 'custom'));
-    assert.throws(() => resolveArtifactRoot({ SM1_ARTIFACT_ROOT: 'artifacts/projects/sandbox' }, r, sm1()), /must not point into artifacts\/projects/);
-    assert.equal(resolveArtifactRoot({}, r, sandboxContext()), path.join(r, 'artifacts', 'projects', 'sandbox'));
+    assert.equal(resolveArtifactRoot({ SM1_ARTIFACT_ROOT: 'pipeline_artifacts/sm1/custom' }, r, sm1()), path.join(r, 'pipeline_artifacts', 'sm1', 'custom'));
+    for (const bad of ['pipeline_artifacts/sandbox', 'pipeline_artifacts/sandbox/x', 'pipeline_artifacts']) assert.throws(() => resolveArtifactRoot({ SM1_ARTIFACT_ROOT: bad }, r, sm1()), /must not point at pipeline_artifacts\/ itself or into another project's root/, bad);
+    assert.equal(resolveArtifactRoot({}, r, sandboxContext()), path.join(r, 'pipeline_artifacts', 'sandbox'));
     assert.throws(() => resolveArtifactRoot({ SM1_ARTIFACT_ROOT: 'artifacts/sm1' }, r, sandboxContext()), /historical SM1 artifacts only/);
   });
 
@@ -200,7 +206,7 @@ describe('R.4 project-scoped configuration', () => {
     const r = root();
     const c = loadConfig({ ...TEST_TARGET_ENV }, r, sandboxContext());
     assert.equal(c.project.id, 'sandbox');
-    assert.equal(c.artifactRoot, path.join(r, 'artifacts', 'projects', 'sandbox'));
+    assert.equal(c.artifactRoot, path.join(r, 'pipeline_artifacts', 'sandbox'));
     assert.equal(c.publish.defaultLinkRel, 'Microsoft.VSTS.Common.TestedBy-Reverse');
     assert.equal(c.execution.playwrightDocPath, path.join(SANDBOX_DIR, 'knowledge', 'browser.md'));
     assert.match(c.skillPath, /gatekeeper-analyze/);
@@ -331,7 +337,7 @@ async function sandbox(project: ProjectContext = sandboxContext(), env: Record<s
   const config0 = loadConfig({ ...TEST_TARGET_ENV, SM1_AUTHORIZED_REVIEWERS: ACTOR, SM1_TIMEOUT_MS: '60000', ...env }, root, project);
   const config: Sm1Config = { ...config0, execution: loadConfig(TEST_TARGET_ENV, REPO, project).execution };
   writeRun(config, RUN_A, { design: sandboxDesign(), mutateDossier: (d) => { for (const i of d.items as Json[]) if (i.id === STORY) i.product = 'Catalog'; } });
-  tagManifest(config, project.id);
+  tagRun(config, project.id);
   const ws = new WorkspaceService(config);
   await ws.init(STORY, RUN_A, ACTOR);
   for (const id of ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005']) {
@@ -344,10 +350,11 @@ async function sandbox(project: ProjectContext = sandboxContext(), env: Record<s
   return { root, config, ws, registry, svc: (claude) => new ExecutionPlanService(config, ws, registry, { run: claude?.run ?? scripted().run, executable: 'unused' }) };
 }
 
-function tagManifest(config: Sm1Config, project: string): void {
-  const f = path.join(config.artifactRoot, String(STORY), RUN_A, 'manifest.json');
+/** The stored run record names its Gatekeeper project (run.json); the sandbox project's runs carry its ID. */
+function tagRun(config: Sm1Config, project: string): void {
+  const f = path.join(config.artifactRoot, String(STORY), RUN_A, 'run.json');
   const m = JSON.parse(readFileSync(f, 'utf8')) as Json;
-  if (project === 'sm1') delete m.gatekeeperProject; else m.gatekeeperProject = project;
+  m.gatekeeperProject = project;
   writeFileSync(f, JSON.stringify(m, null, 2));
 }
 
@@ -356,7 +363,7 @@ const block = (prompt: string, label: string): string => prompt.split(`<<<SM1_${
 describe('R.4 sandbox project through the real services (fake Claude, fake ADO)', () => {
   it('plans in the sandbox: project-bound plan, Chromium, sandbox data policy, sandbox-only prompt context', async () => {
     const s = await sandbox();
-    assert.equal(s.config.artifactRoot, path.join(s.root, 'artifacts', 'projects', 'sandbox'));
+    assert.equal(s.config.artifactRoot, path.join(s.root, 'pipeline_artifacts', 'sandbox'));
     const claude = scripted(outcome(plannerOutput(sandboxCases(), { environment: 'integration' })));
     const r = await s.svc(claude).generate({ storyId: STORY, runId: RUN_A, environment: 'integration', actor: ACTOR });
     const plan = r.plan;
@@ -441,7 +448,9 @@ describe('R.4 sandbox project through the real services (fake Claude, fake ADO)'
     const tmConfig: TestManagementConfig = { organization: 'ExampleOrg', project: 'ExampleProject', planId: 500, expectedPlanName: 'Example Test Plan', pat: 'synthetic-not-a-pat', allowWrites: false };
     const client = new AdoClient({ organization: 'ExampleOrg', project: 'ExampleProject', pat: 'synthetic-not-a-pat' }, { fetch: fake.fetch as typeof fetch, sleep: async () => {} });
     const tm = new TestManagementService(client, tmConfig);
-    const planner = new PublicationPlanner({ config: s.config, tmConfig, client, tm, workspaces: s.ws, registry: s.registry });
+    const adoTargets = adoTargetsOf(s.config, client, s.ws, s.registry);
+    await selectTarget(adoTargets, RUN_A);
+    const planner = new PublicationPlanner({ config: s.config, tmConfig, adoTargets, client, tm, workspaces: s.ws, registry: s.registry });
     const plan = await planner.build({ storyId: STORY, runId: RUN_A, request: {}, actor: ACTOR });
     assert.equal(plan.project, 'sandbox');
     assert.ok(plan.cases.length > 0);
@@ -457,7 +466,7 @@ describe('R.4 sandbox project through the real services (fake Claude, fake ADO)'
       }
     }
     assert.equal(fake.writes().filter((w) => w.path !== 'wit/wiql').length, 0, 'planning writes nothing to ADO');
-    const sm1Planner = new PublicationPlanner({ config: { ...s.config, project: sm1() } as Sm1Config, tmConfig, client, tm, workspaces: s.ws, registry: s.registry });
+    const sm1Planner = new PublicationPlanner({ config: { ...s.config, project: sm1() } as Sm1Config, tmConfig, adoTargets, client, tm, workspaces: s.ws, registry: s.registry });
     assert.throws(() => sm1Planner.readPlan(STORY, plan.publicationId), (e: unknown) => e instanceof PublicationError && /belongs to project "sandbox"/.test(e.message));
     void FakeWriter;
   });

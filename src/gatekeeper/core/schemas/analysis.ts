@@ -70,6 +70,18 @@ export const RelatedContext = z.object({
   summary: z.string(),
 });
 
+/**
+ * A question for the person who wrote or owns the story, asked only when the answer is needed to design correct test cases and
+ * the sources do not give it. Plain language: it is shown to a QA engineer on the Generate page.
+ */
+export const ClarificationQuestion = z.object({
+  questionId: z.string().regex(/^Q-\d{2}$/),
+  question: z.string().min(1).max(300).describe('One short question in everyday QA language; no ticket jargon, IDs or technical terms'),
+  why: z.string().min(1).max(300).describe('Why the answer is needed, in one short sentence'),
+  relatedIds: z.array(z.string()).describe('The REQ-nnn or SCN-nn IDs it relates to (shown only to the backend)'),
+});
+export type ClarificationQuestion = z.infer<typeof ClarificationQuestion>;
+
 /** Structured output contract the runtime agent returns through --json-schema. */
 export const Analysis = z.object({
   schemaVersion: z.literal(ANALYSIS_SCHEMA_VERSION),
@@ -95,6 +107,9 @@ export const Analysis = z.object({
   suiteCandidates: z.array(SuiteCandidateAssessment),
   summary: z.string().min(1),
   retrievalNotes: z.array(z.string()),
+  /** At most eight questions; empty when nothing blocks sound test design. Absent in analyses made before clarification existed. */
+  // Optional with no default, so an analysis without questions (every earlier one) parses to exactly what it was.
+  questions: z.array(ClarificationQuestion).max(8).optional(),
 });
 export type Analysis = z.infer<typeof Analysis>;
 

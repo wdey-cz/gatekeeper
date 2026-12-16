@@ -55,7 +55,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_TIMEOUT_MS', 'SM1_TIMEOUT_MS', 'general', F, '900000', 'Time limit of one Claude session'),
   a('GATEKEEPER_MAX_BUDGET_USD', 'SM1_MAX_BUDGET_USD', 'general', F, '5', 'Budget cap of one analysis session'),
   a('GATEKEEPER_MAX_MCP_OUTPUT_TOKENS', 'SM1_MAX_MCP_OUTPUT_TOKENS', 'general', F, '100000', 'Largest MCP tool response passed to a session'),
-  a('GATEKEEPER_ARTIFACT_ROOT', 'SM1_ARTIFACT_ROOT', 'general', F, 'artifacts/sm1', 'Artifact folder; must be inside the repository', { security: true }),
+  a('GATEKEEPER_ARTIFACT_ROOT', 'SM1_ARTIFACT_ROOT', 'general', F, 'pipeline_artifacts/sm1', 'Artifact folder; must be inside the repository', { security: true }),
   a('GATEKEEPER_CLAUDE_PATH', 'SM1_CLAUDE_PATH', 'general', ['framework', 'browser'], 'claude on PATH', 'Claude CLI executable', { security: true }),
   a('GATEKEEPER_AUTHORIZED_REVIEWERS', 'SM1_AUTHORIZED_REVIEWERS', 'general', F, 'empty (strict approvals refused)', 'OS user names allowed to approve', { security: true }),
   // analysis
@@ -73,7 +73,8 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_MAX_OUTPUT_TOKENS', 'SM1_MAX_OUTPUT_TOKENS', 'generation', F, '64000', 'Output token limit of generation sessions'),
   a('GATEKEEPER_MAX_SOURCE_FIELD_CHARS', 'SM1_MAX_SOURCE_FIELD_CHARS', 'generation', F, '20000', 'Characters kept per source field'),
   a('GATEKEEPER_MAX_SOURCE_PACK_CHARS', 'SM1_MAX_SOURCE_PACK_CHARS', 'generation', F, '400000', 'Characters of the whole source pack'),
-  a('GATEKEEPER_ALLOW_TICKET_VALUES', 'SM1_ALLOW_TICKET_VALUES', 'generation', F, 'false', 'Whether ticket record identifiers may be copied into cases', { security: true }),
+  a('GATEKEEPER_LARGE_CONTEXT', 'SM1_LARGE_CONTEXT', 'generation', F, 'false', 'For a 1M-token model: reference documents reach analysis, design and review whole (up to 510,000 characters; 600,000 per stage), and execution receives the parts its cases refer to (up to 150,000)'),
+  a('GATEKEEPER_ALLOW_TICKET_VALUES', 'SM1_ALLOW_TICKET_VALUES', 'generation', F, 'false', 'Whether execution sessions may receive test data values taken from ADO tickets (data source 3); identifiers are never refused for their length', { security: true }),
   // publication
   a('GATEKEEPER_PUBLISH_MODEL', 'SM1_PUBLISH_MODEL', 'publication', F, 'sonnet', 'Model of the guarded publication session'),
   a('GATEKEEPER_PUBLISH_MAX_BUDGET_USD', 'SM1_PUBLISH_MAX_BUDGET_USD', 'publication', F, '2', 'Budget cap of the publication session'),
@@ -95,6 +96,11 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_PLAYWRIGHT_MCP_VERSION', 'SM1_PLAYWRIGHT_MCP_VERSION', 'browser', B, '0.0.86', 'Pinned @playwright/mcp version (never "latest")'),
   // workspace
   a('GATEKEEPER_UI_PORT', 'SM1_UI_PORT', 'workspace', ['workspace'], '5174', 'Local Workspace port (next ports tried when busy)'),
+  a('GATEKEEPER_UI', 'SM1_UI', 'workspace', ['workspace'], 'v1', 'Workspace frontend served by the same server: v1 (default) or v2 (resource management)'),
+  a('GATEKEEPER_PLANNER_AGENT', 'SM1_PLANNER_AGENT', 'workspace', ['workspace'], 'off', 'Playwright workflow Save Plan: on launches the standalone Planner agent (Playwright Test MCP, guarded by hooks, outside the ExecutionGateway); off (default) uses the gateway-fronted planner', { security: true }),
+  a('GATEKEEPER_GENERATOR_AGENT', 'SM1_GENERATOR_AGENT', 'workspace', ['workspace'], 'off', 'Playwright workflow Generate: on launches the standalone Generator agent (Playwright Test MCP, guarded by hooks, outside the ExecutionGateway; it writes the tests, it does not run them); off (default) uses the tool-less generator session', { security: true }),
+  a('GATEKEEPER_HEALER_AGENT', 'SM1_HEALER_AGENT', 'workspace', ['workspace'], 'off', 'Playwright workflow Execute tab, Heal and run again: on launches the standalone Healer agent (Playwright Test MCP, guarded by hooks, outside the ExecutionGateway; it repairs failed spec files, it does not run them); off (default) hides the button', { security: true }),
+  a('GATEKEEPER_PLAYWRIGHT_VISION', 'SM1_PLAYWRIGHT_VISION', 'workspace', ['workspace'], 'off', 'Planner and Generator agents: on allows the bounded coordinate (vision) tools of Playwright Test MCP (mouse move, a short same-line drag, wheel; never click, down or up) and requires the repository patch; off (default) withholds them', { security: true }),
 ]);
 
 /**
@@ -104,7 +110,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
 export const UNALIASED_VARIABLES: Readonly<Record<string, ConfigCategory>> = Object.freeze({
   SM1_GUARD_AUTH_FILE: 'internal', SM1_GUARD_AUTH_SHA256: 'internal', SM1_BROWSER_GUARD_POLICY: 'internal', SM1_BROWSER_GUARD_SHA256: 'internal',
   SM1_E2E_PORT: 'test', SM1_E2E_WRITES: 'test',
-  ADO_ORG: 'integration', ADO_PROJECT: 'integration', ADO_PLAN_ID: 'integration', ADO_PLAN_NAME: 'integration', ADO_ALLOW_WRITES: 'integration', ADO_STORY: 'integration',
+  ADO_ORG: 'integration', ADO_PROJECT: 'integration', ADO_PLAN_ID: 'integration', ADO_PLAN_NAME: 'integration', ADO_PROJECTS: 'integration', ADO_PLAN_IDS: 'integration', ADO_PLAN_NAMES: 'integration', ADO_ALLOW_WRITES: 'integration', ADO_STORY: 'integration',
   ADO_PAT: 'secret', SSO_EMAIL: 'secret', SSO_EMAIL_ALTERNATE: 'secret',
   DEVTEST_ORION: 'project', DEVTEST_COMPASS: 'project', QASTAGE_ORION: 'project', QASTAGE_COMPASS: 'project',
   MAX_MCP_OUTPUT_TOKENS: 'integration', CLAUDE_CODE_MAX_OUTPUT_TOKENS: 'integration', MCP_CONNECTION_NONBLOCKING: 'integration', CLAUDE_CONFIG_DIR: 'integration',

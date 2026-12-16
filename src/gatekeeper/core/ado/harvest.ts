@@ -205,8 +205,13 @@ function itemsOf(data: unknown): Json[] {
 export interface HarvestOptions {
   rootId: number;
   limits: Limits;
-  /** Configured organization, project and plan (ADO_ORG, ADO_PROJECT, ADO_PLAN_ID, ADO_PLAN_NAME). */
+  /** Configured organization and project (ADO_ORG, ADO_PROJECT or ADO_PROJECTS). */
   target: AdoTarget;
+  /**
+   * A test plan whose suites and cases may count as existing coverage. Absent (the normal case: no plan is
+   * configured) means plan-dependent coverage is not searched: listings are ignored and no plan is recorded.
+   */
+  plan?: { planId: number; planName: string };
   retrievedAt: string;
   /** Milestone R.4: the project's work item field names (SM1: Custom.Product, Custom.FunctionalArea, the default). */
   fields?: WorkItemFieldNames;
@@ -218,11 +223,14 @@ const SM1_FIELDS: WorkItemFieldNames = { product: 'Custom.Product', functionalAr
 /** Builds the dossier deterministically from raw MCP tool results captured in the transcript. */
 export function harvestDossier(toolCalls: readonly ToolCall[], options: HarvestOptions): Dossier {
   const warnings: string[] = [];
-  const { planId: targetPlanId, planName: targetPlanName } = options.target;
+  // Without a plan nothing matches below (-1 is never a plan ID), so every plan listing is dropped.
+  const targetPlanId = options.plan?.planId ?? -1;
+  const targetPlanName = options.plan?.planName ?? '';
   const scope: StoryScope = options.target;
   // Listings from any other plan are not existing coverage for this target; they are dropped and counted.
   const foreignPlans = new Map<number, number>();
   const foreign = (planId: number): boolean => {
+    if (!options.plan) return true;
     if (planId === targetPlanId) return false;
     foreignPlans.set(planId, (foreignPlans.get(planId) ?? 0) + 1);
     return true;
@@ -278,6 +286,9 @@ export function harvestDossier(toolCalls: readonly ToolCall[], options: HarvestO
     } else if (tool === 'wit_work_item' && parsed.action === 'list_comments') {
       const workItemId = int(input.workItemId);
       if (workItemId !== null) commentsByItem.set(workItemId, commentsFrom(parsed.data, workItemId));
+    } else if (tool === 'testplan' && !options.plan) {
+      // No plan is selected: plan listings are not evidence of existing coverage (counted once below).
+      foreignPlans.set(-1, (foreignPlans.get(-1) ?? 0) + 1);
     } else if (tool === 'testplan' && parsed.action === 'list_plans') {
       const listed = itemsOf(parsed.data);
       const match = listed.find((p) => int(p.id) === targetPlanId);
@@ -339,8 +350,14 @@ export function harvestDossier(toolCalls: readonly ToolCall[], options: HarvestO
     plan = { planId: evidence.planId, rootSuiteId: rootSuite?.suiteId ?? null, name: targetPlanName };
     warnings.push(`Test plan ${evidence.planId} was confirmed by exact name from ${evidence.source}, not from list_plans.`);
   }
-  for (const [planId, count] of foreignPlans) {
-    warnings.push(`Ignored ${count} suite or case listing(s) from test plan ${planId}; only the configured plan ${targetPlanId} counts as existing coverage.`);
+  if (!options.plan) {
+    let ignored = 0;
+    for (const count of foreignPlans.values()) ignored += count;
+    warnings.push(`No test plan is selected, so plan-dependent existing coverage (suites and their cases) was not searched${ignored > 0 ? `; ${ignored} test plan tool call(s) in the session were ignored` : ''}. Test Case items linked to the story are still listed.`);
+  } else {
+    for (const [planId, count] of foreignPlans) {
+      warnings.push(`Ignored ${count} suite or case listing(s) from test plan ${planId}; only the configured plan ${targetPlanId} counts as existing coverage.`);
+    }
   }
 
   for (const [id, comments] of commentsByItem) {
@@ -498,8 +515,10 @@ export function harvestDossier(toolCalls: readonly ToolCall[], options: HarvestO
     omittedIds: omitted.sort((a, b) => a.id - b.id),
     complete: false,
   };
+  // The plan and its suites count toward completeness only when a plan was asked for. Without one they are not
+  // searched at all (testPlanFound and suitesListed stay false, as recorded), so their absence is not an incompleteness.
   completeness.complete = completeness.rootFetched && completeness.rootCommentsComplete && completeness.directLinksComplete
-    && completeness.ancestorsComplete && completeness.testPlanFound && completeness.suitesListed;
+    && completeness.ancestorsComplete && (!options.plan || (completeness.testPlanFound && completeness.suitesListed));
   if (!root || root.retrievalStatus !== 'full') warnings.push('Root work item was not fetched with relations.');
   if (root && root.commentCount !== null && root.comments.length < root.commentCount) {
     warnings.push(`Root reports ${root.commentCount} comments but ${root.comments.length} were retrieved.`);

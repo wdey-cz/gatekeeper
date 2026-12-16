@@ -3,9 +3,12 @@ import { get, post, runUrl, type AuditEntry, type Finding, type WorkspaceView } 
 import { useApp, JobPanel } from '../App';
 import { Badge, Empty, ErrorBox, fmtTime, Notice, Section, Spinner, Status, Text, useAction, useLoad } from '../components';
 import { useWorkspace } from './GenerateTab';
+import { auditLabel, DecisionBadge, decisionCounts, decisionOf } from './ReviewDecision';
 
 const SEV = { major: 'bad', minor: 'warn', info: 'info' } as const;
 const unresolved = (f: Finding) => f.resolution === null || f.resolution.kind === 'pending-ai-review';
+/** The recorded resolution kind never changes; only its display name does. */
+const kindLabel = (k: string): string => (k === 'excluded-from-publication' ? 'rejected the affected cases' : k);
 
 export function ReviewTab() {
   const { storyId, runId, startJob, activeJob, jobs, bump, version, settings } = useApp();
@@ -17,7 +20,7 @@ export function ReviewTab() {
 
   if (ws.loading && !ws.data) return <Spinner />;
   if (ws.error) return <ErrorBox error={ws.error} />;
-  if (!view) return <Empty>No review workspace for this run. Create it in the Generate tab.</Empty>;
+  if (!view) return <Empty>No review workspace for this run. Create it in the Generate Test Cases tab.</Empty>;
 
   const findings = view.workspace.findings.filter((f) => showResolved || unresolved(f));
   const global = findings.filter((f) => f.global);
@@ -50,13 +53,14 @@ export function ReviewTab() {
           <tbody>{view.workspace.reviews.map((r) => <tr key={r.reviewId}><td className="mono">{r.reviewId}</td><td>{fmtTime(r.at)}</td><td>{r.by}</td><td><Status value={r.status} /></td><td>{r.findings}</td><td>{r.reviewedRevision}</td></tr>)}</tbody></table>
       </Section>
 
-      <Section title="Approval status" testId="approval-status">
-        <table className="table compact"><thead><tr><th>Case</th><th>State</th><th>Revision</th><th>Approved by</th><th>Approved at</th><th>Blocked by</th></tr></thead>
-          <tbody>{view.workspace.cases.map((c) => <tr key={c.localCaseId}><td className="mono">{c.localCaseId}</td><td><Status value={c.state} /></td><td>{c.revision}</td><td>{c.approval?.by ?? '—'}</td><td>{fmtTime(c.approval?.at)}</td><td>{(view.blocking[c.localCaseId] ?? []).join(', ') || (view.evaluation.readiness[c.localCaseId]?.ready || c.state === 'Approved' ? '—' : view.evaluation.readiness[c.localCaseId]?.reasons.join('; '))}</td></tr>)}</tbody></table>
+      <Section title="Review decisions" count={(() => { const n = decisionCounts(view.workspace.cases); return `${n.approved} approved · ${n.rejected} rejected · ${n.undecided} not yet decided`; })()} testId="approval-status">
+        <p className="muted small">Each case is approved or rejected by a reviewer. A case nobody has decided on has no decision yet. Approve or reject cases in the Generate Test Cases tab.</p>
+        <table className="table compact"><thead><tr><th>Case</th><th>Decision</th><th>Revision</th><th>Decided by</th><th>Decided at</th><th>Reason or note</th><th>Blocked by</th></tr></thead>
+          <tbody>{view.workspace.cases.map((c) => <tr key={c.localCaseId}><td className="mono">{c.localCaseId}</td><td data-testid={`review-decision-${c.localCaseId}`}><DecisionBadge wc={c} /></td><td>{c.revision}</td><td>{c.exclusion?.by ?? c.approval?.by ?? '—'}</td><td>{fmtTime(c.exclusion?.at ?? c.approval?.at)}</td><td className="small">{c.exclusion?.reason ?? c.approval?.note ?? '—'}</td><td>{decisionOf(c) !== null ? '—' : (view.blocking[c.localCaseId] ?? []).join(', ') || (view.evaluation.readiness[c.localCaseId]?.ready ? '—' : view.evaluation.readiness[c.localCaseId]?.reasons.join('; '))}</td></tr>)}</tbody></table>
       </Section>
-      <Section title="Approval history" count={approvals.length} defaultOpen={false} testId="approval-history">
+      <Section title="Decision history" count={approvals.length} defaultOpen={false} testId="approval-history">
         {audit.data && !audit.data.chainValid && <Notice tone="bad">The audit hash chain does not verify. The audit file may have been modified outside the workspace service.</Notice>}
-        <ol className="log">{approvals.map((e) => <li key={e.seq}><span className="muted">{fmtTime(e.at)}</span> {e.action} · {String(e.details.localCaseId ?? e.details.findingId ?? '')} · {e.actor}{typeof e.details.reason === 'string' ? ` — ${e.details.reason}` : ''}</li>)}</ol>
+        <ol className="log">{approvals.map((e) => <li key={e.seq}><span className="muted">{fmtTime(e.at)}</span> {auditLabel(e.action)} · {String(e.details.localCaseId ?? e.details.findingId ?? '')} · {e.actor}{typeof e.details.reason === 'string' ? ` — ${e.details.reason}` : ''}</li>)}</ol>
       </Section>
     </div>
   );
@@ -69,7 +73,7 @@ function FindingCard({ f, view, onDone }: { f: Finding; view: WorkspaceView; onD
   const act = useAction();
   const kinds = f.global
     ? [['accepted', 'Accept (authorized reviewer)'], ['dismissed', 'Dismiss'], ['pending-ai-review', 'Request additional AI review']]
-    : [['resolved-by-edit', 'Resolved by edit'], ['dismissed', 'Dismiss'], ['excluded-from-publication', 'Exclude affected cases'], ['pending-ai-review', 'Request additional AI review']];
+    : [['resolved-by-edit', 'Resolved by edit'], ['dismissed', 'Dismiss'], ['excluded-from-publication', 'Reject affected cases'], ['pending-ai-review', 'Request additional AI review']];
   const resolve = () => act.run(async () => {
     const v = await post<WorkspaceView>(`${runUrl(storyId!, runId!)}/workspace/findings/${f.findingId}/resolve`, { expectedRevision: view.workspace.revision, kind, rationale });
     setKind(''); setRationale(''); onDone(v);
@@ -80,12 +84,12 @@ function FindingCard({ f, view, onDone }: { f: Finding; view: WorkspaceView; onD
       <div className="item-head">
         <code>{f.findingId}</code> <Badge tone={SEV[f.severity]}>{f.severity}</Badge> <Badge>{f.kind}</Badge>
         {f.testCaseIds.length > 0 && <span className="small">cases {f.testCaseIds.join(', ')}</span>}
-        {open ? <Badge tone="warn">{f.resolution ? 'pending AI review' : 'unresolved'}</Badge> : <Badge tone="ok">{f.resolution!.kind}</Badge>}
+        {open ? <Badge tone="warn">{f.resolution ? 'pending AI review' : 'unresolved'}</Badge> : <Badge tone="ok">{kindLabel(f.resolution!.kind)}</Badge>}
       </div>
       <Text value={f.description} />
       {f.correction && <div className="muted small">Proposed correction: {f.correction}</div>}
-      {f.resolution && <div className="muted small">{f.resolution.kind} by {f.resolution.by} at {fmtTime(f.resolution.at)}: {f.resolution.rationale}</div>}
-      {f.resolutionHistory.length > 1 && <details><summary className="small">History ({f.resolutionHistory.length})</summary><ul className="small">{f.resolutionHistory.map((r, i) => <li key={i}>{r.kind} by {r.by} at {fmtTime(r.at)}: {r.rationale}</li>)}</ul></details>}
+      {f.resolution && <div className="muted small">{kindLabel(f.resolution.kind)} by {f.resolution.by} at {fmtTime(f.resolution.at)}: {f.resolution.rationale}</div>}
+      {f.resolutionHistory.length > 1 && <details><summary className="small">History ({f.resolutionHistory.length})</summary><ul className="small">{f.resolutionHistory.map((r, i) => <li key={i}>{kindLabel(r.kind)} by {r.by} at {fmtTime(r.at)}: {r.rationale}</li>)}</ul></details>}
       <div className="row">
         <select value={kind} onChange={(e) => setKind(e.target.value)} aria-label={`Resolution for ${f.findingId}`}>
           <option value="">{open ? 'Resolve…' : 'Change resolution…'}</option>

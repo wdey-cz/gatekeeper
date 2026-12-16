@@ -86,6 +86,9 @@ export const SM1_POLICY: TrustedProjectPolicy = Object.freeze({
     version: DATA_POLICY_VERSION,
     confirmation: DATA_POLICY_CONFIRMATION,
     syntheticEnvironments: DATA_POLICY.syntheticEnvironments,
+    // Owner decision, 2026-12-13, SM1 Devtest only (not QAstage, production or another project). Kept outside DATA_POLICY so its fingerprint is unchanged.
+    suppliedDataSyntheticEnvironments: Object.freeze(['devtest']),
+    suppliedDataConfirmation: 'Project owner decision (2026-12-13): All data supplied or proposed for testing in the Devtest environment is synthetic. This includes patient, member, provider, account, visit and clinical data, including values supplied manually by users. Per-test-case or per-data-item synthetic-data confirmation is not required in Devtest.',
     record: DATA_POLICY,
     sensitiveContext: PATIENT_CONTEXT,
     ticketValuesSetting: 'SM1_ALLOW_TICKET_VALUES',
@@ -100,7 +103,8 @@ export const SM1_POLICY: TrustedProjectPolicy = Object.freeze({
   publicationIdentity: 'sm1-legacy',
   legacy: Object.freeze({
     untaggedRecords: true,
-    artifactRoot: 'artifacts/sm1',
+    // Since the Stage A storage change (owner-approved 2026-12-13) the run and story data of SM1 live in pipeline_artifacts/sm1.
+    artifactRoot: 'pipeline_artifacts/sm1',
     artifactRootOverride: true,
     profileRoot: Object.freeze(['sm1-aification', 'playwright-profiles']),
     profileOverride: true,

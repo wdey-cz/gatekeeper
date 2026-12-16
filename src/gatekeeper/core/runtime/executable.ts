@@ -42,7 +42,14 @@ export function resolveClaudeExecutable(
       if (existsSync(bin) && isFile(bin)) return bin;
     }
   }
+  // The official native installer's default location (~/.local/bin), used when it was not added to PATH. Only the
+  // user's own profile folder is consulted; an explicit SM1_CLAUDE_PATH / GATEKEEPER_CLAUDE_PATH always wins.
+  const home = platform === 'win32' ? env.USERPROFILE : env.HOME;
+  if (home && path.isAbsolute(home)) {
+    const native = platform === 'win32' ? path.win32.join(home, '.local', 'bin', 'claude.exe') : path.posix.join(home, '.local', 'bin', 'claude');
+    if (isFile(native)) return native;
+  }
   throw new ExecutableNotFoundError(
-    'Claude CLI executable not found on PATH. Install the official Claude Code CLI or set SM1_CLAUDE_PATH.',
+    'Claude CLI executable not found on PATH or in ~/.local/bin. Install the official Claude Code CLI or set GATEKEEPER_CLAUDE_PATH (legacy SM1_CLAUDE_PATH).',
   );
 }

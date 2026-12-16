@@ -108,3 +108,20 @@ export const majorFinding: Json = {
   findingId: 'RV-02', kind: 'unsupported-expected-result', severity: 'major', testCaseIds: ['TC-004'], targetIds: ['REQ-002'], existingTestCaseIds: [],
   sourceRefs: [], description: 'TC-004 expected result is not supported by comment 501.', correction: null,
 };
+
+/**
+ * Assumptions answered from Requirement coverage: the analysis states three assumptions (one no case depends on, one shared by TC-001 and
+ * TC-004, one only TC-001 repeats with other spacing and case), and TC-005 keeps a dependency that matches none. Synthetic only.
+ */
+export const ASSUMPTION_REACHABLE = 'The widget page is reachable for a signed-in user.';
+export const ASSUMPTION_RENDER = 'Widgets render within two seconds.';
+export function assumptionRunOptions(base: Json = validDesign()): { design: Json; mutateAnalysis: (a: Json) => void } {
+  const design = JSON.parse(JSON.stringify(base)) as { testCases: Array<Json & { localCaseId: string }> };
+  const tc = (id: string) => design.testCases.find((c) => c.localCaseId === id)!;
+  tc('TC-001').assumptionDependencies = [ASSUMPTION_REACHABLE, '  widgets RENDER   within two seconds. '];
+  tc('TC-004').assumptionDependencies = [ASSUMPTION_REACHABLE];
+  return {
+    design: design as unknown as Json,
+    mutateAnalysis: (a) => { (a.assumptions as unknown[]).push({ text: ASSUMPTION_REACHABLE, classification: 'assumed', sourceRefs: [] }, { text: ASSUMPTION_RENDER, classification: 'assumed', sourceRefs: [] }); },
+  };
+}

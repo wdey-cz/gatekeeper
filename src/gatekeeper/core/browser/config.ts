@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { inspect } from 'node:util';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel, withSetting } from '../../env';
 import type { ProjectContext } from '../../projects/context';
 import { defaultProjectContext } from '../../projects/registry';
@@ -7,7 +8,7 @@ import { EnvironmentError, environmentOf, validateAppUrl, type EnvironmentKey, t
 
 /** The only .env keys the browser check reads; everything else in the file (the PAT included) is dropped at once. */
 export const BROWSER_ENV_KEYS = [
-  'SM1_EXECUTION_ENV', 'DEVTEST_ORION', 'DEVTEST_COMPASS', 'QASTAGE_ORION', 'QASTAGE_COMPASS', 'SSO_EMAIL', 'SM1_BROWSER_HEADLESS', 'SM1_BROWSER_TIMEOUT_MS',
+  'SM1_EXECUTION_ENV', 'DEVTEST_ORION', 'DEVTEST_COMPASS', 'QASTAGE_ORION', 'QASTAGE_COMPASS', 'SSO_EMAIL', 'SSO_PASSWORD', 'SSO_AUTO_SIGNIN', 'SM1_BROWSER_HEADLESS', 'SM1_BROWSER_TIMEOUT_MS',
   'SM1_BROWSER_CHANNEL', 'SM1_BROWSER_PROFILE_DIR', 'SM1_BROWSER_AUTH_WAIT_MS', 'SM1_BROWSER_PREFILL_SSO_EMAIL',
   'SM1_BROWSER_MODEL', 'SM1_BROWSER_MAX_BUDGET_USD', 'SM1_BROWSER_SESSION_TIMEOUT_MS', 'SM1_BROWSER_MAX_TOOL_CALLS',
   'SM1_PLAYWRIGHT_MCP_VERSION', 'SM1_CLAUDE_PATH',
@@ -57,6 +58,14 @@ export interface BrowserCheckConfig {
   identityProviderHosts: string[];
   ssoEmail: string | null;
   prefillSsoEmail: boolean;
+  /**
+   * Automated sign-in (policy "Automated sign-in policy", owner decision 2026-12-13): the dedicated test account, only when SSO_AUTO_SIGNIN=true, both
+   * SSO_EMAIL and SSO_PASSWORD are set and the environment is one whose supplied data the trusted policy declares synthetic. Otherwise null (off).
+   * It is held in an object that never serializes its password; only the trusted sign-in checkpoint reads it.
+   */
+  autoSignIn: SignInCredentials | null;
+  /** Names only (never values) of what keeps automated sign-in from being on; empty when it is on. Execution refuses to start while it is not empty. */
+  autoSignInProblems: string[];
   headless: boolean;
   timeoutMs: number;
   authWaitMs: number;
@@ -74,7 +83,30 @@ export interface BrowserCheckConfig {
   artifactRoot: string;
 }
 
+/**
+ * The dedicated automation test account. The password is a private field: it is not enumerable, JSON.stringify and string conversion give a fixed
+ * placeholder, and `inspect` is redacted, so logging or serializing a configuration cannot reveal it. `reveal()` is for the trusted sign-in
+ * checkpoint (browser/auth.ts) only; nothing else may call it.
+ */
+export class SignInCredentials {
+  readonly #password: string;
+  constructor(readonly loginId: string, password: string) { this.#password = password; Object.freeze(this); }
+  reveal(): string { return this.#password; }
+  toJSON(): { configured: true } { return { configured: true }; }
+  toString(): string { return '<sign-in credentials>'; }
+  [inspect.custom](): string { return 'SignInCredentials { <redacted> }'; }
+}
+
 export class BrowserConfigError extends Error {}
+
+/**
+ * Execution has one authentication mode: the trusted checkpoint signs in with the dedicated test account (AGENTS.md, "Automated sign-in policy").
+ * There is no manual fallback, so execution starts only when it is configured. The message names the missing settings, never a value.
+ */
+export function requireAutoSignIn(config: Pick<BrowserCheckConfig, 'autoSignIn' | 'autoSignInProblems'>): SignInCredentials {
+  if (config.autoSignIn) return config.autoSignIn;
+  throw new BrowserConfigError(`Automated sign-in is required for execution and is not configured: ${config.autoSignInProblems.join('; ') || 'unknown reason'}. Set SSO_AUTO_SIGNIN=true, SSO_EMAIL and SSO_PASSWORD in .env. Nothing was started and no manual sign-in is offered.`);
+}
 
 /** Playwright MCP package version used when SM1_PLAYWRIGHT_MCP_VERSION is not set (exact, never "latest"). */
 export const DEFAULT_PLAYWRIGHT_MCP_VERSION = '0.0.86';
@@ -152,6 +184,21 @@ export function loadEnvironmentBrowserConfig(environmentKey: string, source: Rec
   }
   const email = source.SSO_EMAIL?.trim() || null;
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BrowserConfigError('SSO_EMAIL is not a valid email address.');
+  // Automated sign-in is off unless explicitly enabled; missing credentials or an environment without the synthetic declaration also mean off.
+  const password = source.SSO_PASSWORD ?? '';
+  let autoSignIn: SignInCredentials | null = null;
+  const autoSignInProblems: string[] = [];
+  if (!bool(source, 'SSO_AUTO_SIGNIN', false)) autoSignInProblems.push('SSO_AUTO_SIGNIN must be true');
+  if (!email) autoSignInProblems.push('SSO_EMAIL (the login ID) is not set');
+  if (!password) autoSignInProblems.push('SSO_PASSWORD is not set');
+  if (bool(source, 'SSO_AUTO_SIGNIN', false)) {
+    // eslint-disable-next-line no-control-regex
+    if (password && (password.length > 256 || /[\u0000-\u001f\u007f]/.test(password))) throw new BrowserConfigError('SSO_PASSWORD is not usable (control characters or longer than 256 characters).');
+    const dp = project.policy.dataPolicy;
+    const declared = (dp.suppliedDataSyntheticEnvironments ?? []).includes(env.key) && dp.syntheticEnvironments.includes(env.key);
+    if (!declared) autoSignInProblems.push(`${env.key} is not declared synthetic for supplied data by the project policy`);
+    if (email && password && declared) autoSignIn = new SignInCredentials(email, password);
+  }
   const version = (source.SM1_PLAYWRIGHT_MCP_VERSION ?? DEFAULT_PLAYWRIGHT_MCP_VERSION).trim();
   if (!/^\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?$/.test(version)) throw invalid(source, 'SM1_PLAYWRIGHT_MCP_VERSION', (name) => `${name} must be an exact version such as 0.0.86 (not "latest").`);
   // Microsoft Edge is mandatory (Milestone 4B.1): the Devtest SSO requires a trusted-device check that
@@ -181,6 +228,8 @@ export function loadEnvironmentBrowserConfig(environmentKey: string, source: Rec
     identityProviderHosts: [...env.identityProviderHosts],
     ssoEmail: email,
     prefillSsoEmail: bool(source, 'SM1_BROWSER_PREFILL_SSO_EMAIL', true),
+    autoSignIn,
+    autoSignInProblems,
     headless: bool(source, 'SM1_BROWSER_HEADLESS', false),
     timeoutMs: num(source, 'SM1_BROWSER_TIMEOUT_MS', 60_000, 5_000, 300_000),
     authWaitMs: num(source, 'SM1_BROWSER_AUTH_WAIT_MS', 300_000, 30_000, 900_000),

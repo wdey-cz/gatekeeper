@@ -9,9 +9,10 @@ import { describe, it } from 'node:test';
 import { loadConfig, type Sm1Config } from '../config';
 import type { BrowserSessionResult } from '../browser/agent';
 import { loadEnvironmentBrowserConfig, type BrowserCheckConfig } from '../browser/config';
-import { controlEffect, EXECUTION_TOOL_NAMES, ExecutionGateway, scrubCredentials, serveGateway } from '../browser/gateway';
+import { containsToken, controlEffect, EXECUTION_TOOL_NAMES, ExecutionGateway, ownershipTokens, recordContextText, scrubCredentials, serveGateway } from '../browser/gateway';
 import { decide } from '../browser/guard/browserGuard';
 import { McpHttpClient, type McpCallResult } from '../browser/mcpClient';
+import { IDP_PATTERNS } from '../browser/observe';
 import { executeCli, exitFor, parseExecuteArgs } from '../execution/cli';
 import { ExecutionEngine, type EngineDeps } from '../execution/engine';
 import { ExecutionError, ExecutionPlanService, type ExecutionView } from '../execution/service';
@@ -35,9 +36,9 @@ const real = loadConfig(TEST_TARGET_ENV, process.cwd());
 class ExecBrowser {
   url = 'about:blank';
   signedIn = true;
-  /** Polls of the sign-in page until the person completes it (Infinity: never). */
-  signInAfter = 2;
-  idpPolls = 0;
+  /** Whether typing the test account's password on the sign-in page signs in (false: the page stays, as for a rejected password). */
+  signInWorks = true;
+  passwordTyped = 0;
   private resume = COMPASS;
   outputDir = '';
   clicks: string[] = [];
@@ -47,14 +48,13 @@ class ExecBrowser {
     e1: '- link "Locations" [ref=e1]', e2: '- button "Save" [ref=e2]', e3: '- searchbox "Search locations" [ref=e3]', e4: '- button "Delete" [ref=e4]',
     e5: '- textbox "Password" [ref=e5]', e6: '- table "Locations" [ref=e6]', e7: '- button "Sign out" [ref=e7]',
   };
-  expire(): void { this.signedIn = false; this.resume = this.url; this.url = IDP; this.idpPolls = 0; }
+  expire(): void { this.signedIn = false; this.resume = this.url; this.url = IDP; }
   private page(): string { return `### Page\n- Page URL: ${this.url}\n- Page Title: ${this.url.includes('idp') ? 'Sign in' : 'App'}`; }
   call(name: string, args: Record<string, unknown>): McpCallResult {
     const ok = (t: string, isError = false): McpCallResult => ({ isError, content: [{ type: 'text', text: t }], text: t });
     switch (name) {
       case 'browser_navigate': if (this.signedIn) this.url = String(args.url); else { this.resume = String(args.url); this.url = IDP; } return ok(this.page());
       case 'browser_tabs':
-        if (this.url.includes('idp') && ++this.idpPolls >= this.signInAfter) { this.signedIn = true; this.url = this.resume; }
         return ok(`### Result\n- 0: (current) [App](${this.url})`);
       case 'browser_snapshot': {
         if (args.target !== undefined) { const el = this.elements[String(args.target)]; return el ? ok(`${el}\n${this.page()}`) : ok(`Error: Ref ${String(args.target)} not found in the current page snapshot. Try capturing new snapshot.`, true); }
@@ -64,8 +64,10 @@ class ExecBrowser {
         if (this.timeoutRefs.has(String(args.target))) return ok('TimeoutError: Timeout 10000ms exceeded.', true);
         this.clicks.push(String(args.target));
         return ok(this.page());
-      case 'browser_type': this.typed.push(String(args.text)); return ok(this.page());
-      case 'browser_find': return ok('No matches found.');
+      case 'browser_type':
+        if (this.url.includes('idp')) { this.passwordTyped += 1; if (this.signInWorks) { this.signedIn = true; this.url = this.resume; } return ok(this.page()); }
+        this.typed.push(String(args.text)); return ok(this.page());
+      case 'browser_find': return this.url.includes('idp') && args.regex === IDP_PATTERNS.passwordField ? ok('Found 1 match\n- textbox "Password" [ref=e11]') : ok('No matches found.');
       case 'browser_console_messages': return ok('Total messages: 0 (Errors: 0, Warnings: 0)');
       case 'browser_take_screenshot': mkdirSync(this.outputDir, { recursive: true }); writeFileSync(path.join(this.outputDir, String(args.filename)), Buffer.from([0x89, 0x50, 0x4e, 0x47])); return ok('Took the viewport screenshot.');
       default: return ok(this.page());
@@ -116,7 +118,7 @@ async function setup(cases: Json[] = plannerCases(), env: Record<string, string>
   const r = await svc.generate({ storyId: STORY, runId: RUN_A, environment: 'devtest', actor: ACTOR });
   const key = { storyId: STORY, runId: RUN_A, executionId: r.executionId };
   const profile = mkdtempSync(path.join(os.tmpdir(), 'sm1-exec-profile-'));
-  const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: COMPASS, SSO_EMAIL: 'qa.account@example.org', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, repo.root, TEST_ENVIRONMENTS);
+  const bcfg = loadEnvironmentBrowserConfig('devtest', { DEVTEST_ORION: ORION, DEVTEST_COMPASS: COMPASS, SSO_EMAIL: 'qa.account@example.org', SSO_PASSWORD: 'Zq7!synthetic-pass-9', SSO_AUTO_SIGNIN: 'true', SM1_BROWSER_PROFILE_DIR: profile, SM1_BROWSER_AUTH_WAIT_MS: '30000' }, repo.root, TEST_ENVIRONMENTS);
   return { config, ws, svc, bcfg, root: repo.root, key, view: svc.read(key) };
 }
 
@@ -276,7 +278,7 @@ describe('execution engine', () => {
     assert.equal(exitFor(a), 3);
   });
 
-  it('pauses for an expired sign-in, resumes after the person signs in, and blocks the case when authentication is not restored', async () => {
+  it('signs in automatically when the session expired mid-case, never asks a person, and blocks the case (one attempt) when authentication is not restored', async () => {
     const e = await setup();
     await approveReadOnly(e, ['TC-001', 'TC-004']);
     const browser = new ExecBrowser();
@@ -284,13 +286,13 @@ describe('execution engine', () => {
       'TC-001': async (c, b) => {
         b.expire();
         const r = await c.callTool('browser_snapshot', { sm1ActionId: 'TC-001-A02', depth: 2 });
-        assert.match(r.text, /restored by the person/);
+        assert.match(r.text, /restored automatically/);
         assert.doesNotMatch(r.text, /secret-state|Sign in/, 'sign-in page content is withheld');
         const s = await c.callTool('browser_snapshot', { sm1ActionId: 'TC-001-A02', target: 'e6' });
         return report('TC-001', { assertions: [verified('TC-001-V01', evidenceOf(s))] });
       },
       'TC-004': async (c, b) => {
-        b.signInAfter = Infinity;
+        b.signInWorks = false;
         b.expire();
         const r = await c.callTool('browser_snapshot', { sm1ActionId: 'TC-004-A02', depth: 2 });
         assert.match(r.text, /could not be restored/);
@@ -302,9 +304,10 @@ describe('execution engine', () => {
     assert.equal(a.cases[0].session?.authInterruptions, 1);
     assert.equal(a.cases[1].outcome, 'Blocked');
     assert.match(a.cases[1].reasons[0], /Authentication could not be restored.*not a product defect/);
-    assert.ok(a.auth.some((x) => x.outcome === 'timeout'));
-    assert.ok(a.usage.authWaitMs > 0);
-    assert.equal(a.blockers.filter((b) => b.startsWith('ACTION:')).length, 0, 'the sign-in prompt is cleared afterwards');
+    assert.ok(a.auth.some((x) => x.autoSignIn === 'blocked' && x.autoSignInReason === 'rejected'), 'a password that did not sign in blocks without a second attempt');
+    assert.ok(a.auth.every((x) => x.manualStep === false), 'no manual sign-in step is ever recorded');
+    assert.equal(browser.passwordTyped, 2, 'one automated attempt per case: TC-001 and TC-004');
+    assert.equal(a.blockers.filter((b) => b.startsWith('ACTION:')).length, 0, 'no sign-in prompt for a person');
   });
 
   it('refuses stale references, never replays an uncertain write, blocks dependent cases and refuses an automatic retry', async () => {
@@ -373,12 +376,17 @@ describe('execution engine', () => {
     const busy = await engineFor(e, new ExecBrowser(), {}, { deps: { lockProfile: () => { throw new Error('in use by process 42'); } } }).engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001'] });
     assert.equal(busy.status, 'blocked');
     assert.match(busy.cases[0].reasons[0], /profile in use/);
+    // Automated sign-in is mandatory: without it nothing starts, the reason names the settings (never a value) and no manual sign-in is offered.
+    const off = await engineFor(e, new ExecBrowser(), {}, { deps: { browserConfig: () => ({ ...e.bcfg, autoSignIn: null, autoSignInProblems: ['SSO_AUTO_SIGNIN must be true', 'SSO_PASSWORD is not set'] }) } }).engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001'] });
+    assert.equal(off.status, 'blocked');
+    assert.match(off.cases[0].reasons[0], /Automated sign-in is required.*SSO_AUTO_SIGNIN must be true; SSO_PASSWORD is not set.*no manual sign-in is offered/);
+    assert.equal(off.auth.length, 0, 'no browser sign-in was attempted or waited for');
     const pass = async (c: McpHttpClient, id: string) => { const s = await c.callTool('browser_snapshot', { sm1ActionId: `${id}-A02`, target: 'e6' }); return report(id, { assertions: [verified(`${id}-V01`, evidenceOf(s))] }); };
     const costly = await engineFor(e, new ExecBrowser(), { 'TC-001': (c) => pass(c, 'TC-001'), 'TC-004': (c) => pass(c, 'TC-004') }, { cost: 4.95 }).engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001', 'TC-004'] });
     assert.equal(costly.cases[0].outcome, 'Passed');
     assert.equal(costly.cases[1].outcome, 'NotExecuted');
     assert.match(costly.cases[1].reasons[0], /run budget/);
-    assert.deepEqual(engineFor(e, new ExecBrowser(), {}).engine.results(e.key).attempts.map((x) => x.attemptId), ['X001', 'X002', 'X003'], 'every attempt is kept');
+    assert.deepEqual(engineFor(e, new ExecBrowser(), {}).engine.results(e.key).attempts.map((x) => x.attemptId), ['X001', 'X002', 'X003', 'X004'], 'every attempt is kept');
   });
 });
 
@@ -538,6 +546,43 @@ describe('supplied test data values', () => {
     assert.equal(v.plan.cases.find((x) => x.localCaseId === 'TC-004')!.requiredData[0].value, '<chart url>');
   });
 
+  it('Devtest owner declaration: an unconfirmed supplied item can receive a value, which stays masked, gateway-only and unrecorded; credentials still cannot', async () => {
+    const cases = casesWithChart().map((c) => (c.localCaseId !== 'TC-004' ? c : { ...c, requiredData: [...(c.requiredData as Json[]), { name: 'Reviewer password', purpose: 'Sign in as the reviewer', source: 'to-be-provided', identifiability: 'likely', value: null }] }));
+    const e = await setup(cases);
+    // The password item keeps TC-004 blocked (credentials are never covered); plan the case without it for the supplied-value check.
+    assert.equal(e.view.evaluation.cases['TC-004'].status, 'Blocked');
+    assert.match(e.view.evaluation.cases['TC-004'].blockers.join(' '), /authentication material/);
+    const e2 = await setup(casesWithChart());
+    const entry = e2.view.plan.cases.find((x) => x.localCaseId === 'TC-004')!;
+    assert.ok(entry.requiredData.every((d) => d.confirmation === null), 'nobody confirmed anything');
+    assert.equal(entry.dataProtection.status, 'Cleared');
+    const v = await e2.svc.approveCase({ ...rev(e2.view, e2.key), localCaseId: 'TC-004', expectedEntryHash: e2.view.hashes['TC-004'].entryHash });
+    assert.equal(v.evaluation.cases['TC-004'].status, 'Approved');
+    const browser = new ExecBrowser();
+    const { engine, inputs } = engineFor(e2, browser, {
+      'TC-004': async (c) => {
+        const nav = await c.callTool('browser_navigate', { sm1ActionId: 'TC-004-A01', url: suppliedToken('Chart URL') });
+        assert.equal(browser.url, CHART, 'the gateway substituted the value');
+        assert.ok(!nav.text.includes('5549d692'), 'masked in the response');
+        const snap = await c.callTool('browser_snapshot', { sm1ActionId: 'TC-004-A02', target: 'e6' });
+        return report('TC-004', { assertions: [verified('TC-004-V01', evidenceOf(snap))] });
+      },
+    });
+    const a = await engine.execute({ ...e2.key, actor: ACTOR, caseIds: ['TC-004'], supplied: [{ name: 'Chart URL', value: CHART }] });
+    assert.equal(a.cases[0].outcome, 'Passed', JSON.stringify(a.cases[0].reasons));
+    const prompt = String(inputs[0].prompt);
+    assert.ok(prompt.includes('suppliedForThisAttempt') && !prompt.includes('5549d692'), 'the session sees only the token');
+    assert.ok(/"confirmedSynthetic":\s*true/.test(prompt) && !/"confirmedSynthetic":\s*false/.test(prompt), 'the environment declaration is what makes the item synthetic');
+    const dir = execDir(e2, e2.key);
+    for (const f of ['execution-results.json', 'execution-events.jsonl', 'audit.jsonl', 'execution-summary.md', 'execution-plan.json', 'execution-approvals.json']) {
+      assert.ok(!readFileSync(path.join(dir, f), 'utf8').includes('5549d692'), `${f} must not contain the value`);
+    }
+    assert.equal(a.suppliedData?.[0].masked, 'https://devtest.example.com/orion/evidence-engine?…');
+    // A credential item is never suppliable, even in Devtest.
+    const runnable = e.view.plan.cases.filter((x) => x.localCaseId === 'TC-004');
+    assert.throws(() => resolveSupplied([{ name: 'Reviewer password', value: 'abc12345' }], runnable, TEST_ENVIRONMENTS.devtest, TEST_ENVIRONMENTS, [], true), /not confirmed-synthetic test data/);
+  });
+
   it('accepts values only from an authorized reviewer, for confirmed items, on the approved routes, and never credentials', async () => {
     const { e } = await confirmedPlan();
     const { engine } = engineFor(e, new ExecBrowser(), {});
@@ -577,4 +622,350 @@ describe('supplied test data values', () => {
   });
 });
 
+describe('execution log (stage L1)', () => {
+  const logOf = (e: Env, key: Json) => JSON.parse(readFileSync(path.join(execDir(e, key), 'execution_log.json'), 'utf8'));
+
+  it('records every call before and after it runs, with before/after state for a data-changing action, and never the typed text or secrets', async () => {
+    const e = await setup();
+    let v = await approveReadOnly(e, ['TC-001']);
+    v = await approveWrites(e, v);
+    const browser = new ExecBrowser();
+    const { engine } = engineFor(e, browser, {
+      'TC-002': async (c) => {
+        await c.callTool('browser_navigate', { sm1ActionId: 'TC-002-A01', url: ORION });
+        await c.callTool('browser_type', { sm1ActionId: 'TC-002-A02', element: 'Search locations', target: 'e3', text: 'ab' });
+        await c.callTool('browser_click', { sm1ActionId: 'TC-002-A02', element: 'Save', target: 'e2' });
+        await c.callTool('browser_click', { sm1ActionId: 'TC-002-A99', element: 'Locations', target: 'e1' });
+        await c.callTool('browser_click', { sm1ActionId: 'TC-002-A02', element: 'old ref', target: 'e9' });
+        return report('TC-002');
+      },
+    });
+    await engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-002'] });
+    const file = path.join(execDir(e, e.key), 'execution_log.json');
+    const raw = readFileSync(file, 'utf8');
+    const doc = JSON.parse(raw);
+    assert.equal(doc.kind, 'gatekeeper-execution-log');
+    assert.equal(doc.executionId, e.key.executionId);
+    assert.equal(doc.project, 'sm1');
+    assert.ok(doc.entries.length >= 4);
+    assert.ok(doc.entries.every((x: Json) => x.status !== 'attempted'), 'every record is completed');
+    assert.deepEqual(doc.entries.map((x: Json) => x.seq), doc.entries.map((_: unknown, i: number) => i + 1));
+    const save = doc.entries.find((x: Json) => x.tool === 'browser_click' && x.target?.name === 'Save');
+    assert.equal(save.status, 'succeeded');
+    assert.equal(save.dataChange.classified, 'persistent');
+    assert.equal(save.before.capture, 'captured');
+    assert.equal(save.after.capture, 'captured');
+    assert.match(save.before.evidenceId, /^EV-/);
+    assert.equal(save.restoration.status, 'pending');
+    assert.equal(save.recordId, null, 'a record ID is never invented');
+    const denied = doc.entries.find((x: Json) => x.actionId === 'TC-002-A99');
+    assert.equal(denied.status, 'denied');
+    assert.equal(denied.dataChange.classified, 'none');
+    const typed = doc.entries.find((x: Json) => x.tool === 'browser_type');
+    assert.equal(typed.details.typed, true);
+    assert.ok(!JSON.stringify(typed.details).includes('"ab"'), 'the typed text is never recorded');
+    assert.ok(doc.entries.some((x: Json) => x.status === 'failed' || x.status === 'denied'), 'a stale reference is recorded');
+    assert.ok(!raw.includes('qa.person@example.org') && !raw.includes('eyJabcdefghij'), 'page content and credentials never reach the log');
+    // The log is separate from the existing events file, which keeps its own content.
+    assert.ok(existsSync(path.join(execDir(e, e.key), 'execution-events.jsonl')));
+    const view = engine.executionLog(e.key);
+    assert.equal(view.problem, null);
+    assert.equal(view.view!.cases.find((c) => c.localCaseId === 'TC-002')!.dataChanging, 1);
+    assert.equal(view.view!.outstanding.length, 1);
+    assert.equal(view.view!.allRestoredVerified, false);
+    // Restoration is reported separately from the test outcome.
+    assert.ok(!JSON.stringify(engine.results(e.key)).includes('restoration'), 'the test results carry no restoration status');
+  });
+
+  it('records read-only navigation as no data change and shows no outstanding changes', async () => {
+    const e = await setup();
+    await approveReadOnly(e, ['TC-001']);
+    const browser = new ExecBrowser();
+    const { engine } = engineFor(e, browser, {
+      'TC-001': async (c) => { const r = await c.callTool('browser_snapshot', { sm1ActionId: 'TC-001-A01' }); evidenceOf(r); return report('TC-001'); },
+    });
+    await engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001'] });
+    const log = engine.executionLog(e.key).view!;
+    assert.ok(log.entries.length >= 1);
+    assert.ok(log.entries.every((x) => x.dataChange.classified === 'none' && x.restoration.status === 'not_required'));
+    assert.equal(log.outstanding.length, 0);
+    assert.equal(log.cases[0].dataChanging, 0);
+  });
+
+  it('reports a damaged log and never repairs it, and never reads another execution’s log', async () => {
+    const e = await setup();
+    await approveReadOnly(e, ['TC-001']);
+    const { engine } = engineFor(e, new ExecBrowser(), { 'TC-001': async () => report('TC-001') });
+    assert.deepEqual(engine.executionLog(e.key), { view: null, problem: null }, 'no log before a run');
+    await engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001'] });
+    const file = path.join(execDir(e, e.key), 'execution_log.json');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.executionId = 'E20260101T000000Z-aaaaaa';
+    writeFileSync(file, JSON.stringify(doc));
+    const r = engine.executionLog(e.key);
+    assert.equal(r.view, null);
+    assert.match(r.problem ?? '', /./);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).executionId, 'E20260101T000000Z-aaaaaa', 'the log was left unchanged');
+  });
+});
+
+
+describe('Review test data in guided execution', () => {
+  const VALUE = 'MRN: SEED-881841619 Visit ID: 975179093';
+  const NAME = 'Review with AIEE-highlighted evidence';
+  const OTHER = 'Review with multi-sentence AIEE highlight';
+  const planCases = (): Json[] => plannerCases().map((c) => {
+    if (c.localCaseId === 'TC-001') return { ...c, requiredData: [{ name: NAME, purpose: 'The prepared review to open', source: 'to-be-provided', identifiability: 'possible', value: '<review>' }],
+      actions: [act({ kind: 'TransientInput', description: 'Search the queue for the prepared review', dataRefs: [NAME] }), readAction({ dependsOn: [1] })] };
+    if (c.localCaseId === 'TC-004') return { ...c, requiredData: [{ name: OTHER, purpose: 'A review with a long highlight', source: 'existing-environment-data', identifiability: 'possible', value: '<review>' }] };
+    return c;
+  });
+  const review = (o: { kind?: 'identifier' | 'secret'; value?: string | null; appliesTo?: string[]; unreadable?: boolean } = {}) => ({
+    executeInputs: () => ({ testData: [{ dataId: 'TD-002', name: NAME, kind: o.kind ?? 'identifier' }] }),
+    executionValues: (_s: number, _r: string, ids: readonly string[]) => ({
+      items: ids.includes('TD-002') && o.value !== null && !o.unreadable ? [{ dataId: 'TD-002', value: o.value ?? VALUE, appliesTo: o.appliesTo ?? ['TC-001', 'TC-002', 'TC-003', 'TC-004', 'TC-005'] }] : [], missing: [], unreadable: o.unreadable ? ['TD-002'] : [],
+    }),
+  });
+  const everyFile = (dir: string): string[] => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((d) => d.isFile()).map((d) => path.join(d.parentPath, d.name));
+  const agents: Record<string, Agent> = {
+    'TC-001': async (c, b) => {
+      const r = await c.callTool('browser_type', { sm1ActionId: 'TC-001-A01', element: 'Search locations', target: 'e3', text: suppliedToken(NAME) });
+      assert.ok(!r.text.includes('881841619') && !r.text.includes('975179093'), 'masked in the response');
+      assert.deepEqual(b.typed, [VALUE], 'the gateway typed the saved Review value');
+      const snap = await c.callTool('browser_snapshot', { sm1ActionId: 'TC-001-A02', target: 'e6' });
+      return report('TC-001', { assertions: [verified('TC-001-V01', evidenceOf(snap))] });
+    },
+    'TC-004': async () => report('TC-004'),
+  };
+
+  it('passes the composite MRN and Visit ID saved in Review to the agent only as a masked token, and reports the unmatched item', async () => {
+    const e = await setup(planCases());
+    await approveReadOnly(e, ['TC-001', 'TC-004']);
+    const { engine, inputs, lines } = engineFor(e, new ExecBrowser(), agents, { deps: { reviewData: review() } });
+    const a = await engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001', 'TC-004'] });
+    assert.equal(a.cases.find((x) => x.localCaseId === 'TC-001')!.outcome, 'Passed', JSON.stringify(a.cases[0].reasons));
+    const prompt = String(inputs.find((x) => x.name === 'execute-TC-001')!.prompt);
+    assert.ok(prompt.includes(`supplied:${NAME}`) && prompt.includes('suppliedForThisAttempt'), 'the agent sees the token');
+    assert.ok(!prompt.includes('881841619') && !prompt.includes('975179093'), 'never the value');
+    const dir = execDir(e, e.key);
+    for (const f of everyFile(dir)) assert.ok(!readFileSync(f, 'utf8').includes('975179093') && !readFileSync(f, 'utf8').includes('881841619'), `${path.relative(dir, f)} must not contain the value`);
+    const audit = readAudit(path.join(dir, 'audit.jsonl')).entries.find((x) => x.action === 'execution-started')!;
+    const d = audit.details as { suppliedData: Array<Record<string, unknown>>; reviewData: Array<Record<string, unknown>> };
+    assert.deepEqual([d.suppliedData[0].origin, d.suppliedData[0].reviewDataId], ['review', 'TD-002']);
+    assert.ok(d.reviewData.some((r) => r.localCaseId === 'TC-001' && r.state === 'supplied' && r.dataId === 'TD-002'));
+    assert.ok(d.reviewData.some((r) => r.localCaseId === 'TC-004' && r.state === 'environment-search'), 'the unmatched item is reported, not hidden');
+    assert.ok(lines.some((l) => /environment-search: TC-004 "Review with multi-sentence AIEE highlight"/.test(l)), 'and shown to the person running');
+    assert.equal(a.suppliedData?.[0].masked, 'MR…93');
+    assert.deepEqual(engine.reviewDataStatus(e.key)?.map((r) => [r.localCaseId, r.state]), [['TC-001', 'supplied'], ['TC-004', 'environment-search']]);
+  });
+
+  it('blocks a case whose Review value is a secret, unreadable or saved for other cases, and runs the others', async () => {
+    const scenarios: Array<[Parameters<typeof review>[0], RegExp]> = [[{ kind: 'secret' }, /secret/], [{ unreadable: true }, /cannot be read/], [{ appliesTo: ['TC-009'] }, /not saved for TC-001/]];
+    for (const [o, reason] of scenarios) {
+      const e = await setup(planCases());
+      await approveReadOnly(e, ['TC-001', 'TC-004']);
+      const { engine, inputs } = engineFor(e, new ExecBrowser(), agents, { deps: { reviewData: review(o) } });
+      const a = await engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001', 'TC-004'] });
+      const c1 = a.cases.find((x) => x.localCaseId === 'TC-001')!;
+      assert.equal(c1.outcome, 'Blocked');
+      assert.match(c1.reasons.join(' '), reason);
+      assert.deepEqual(inputs.map((x) => x.name), ['execute-TC-004'], 'the blocked case started no session');
+    }
+  });
+
+  it('refuses an invalid Review value before anything runs, without repeating it', async () => {
+    const e = await setup(planCases());
+    await approveReadOnly(e, ['TC-001']);
+    const bad = 'MRN: "SEED-881841619" <x>';
+    const { engine } = engineFor(e, new ExecBrowser(), agents, { deps: { reviewData: review({ value: bad }) } });
+    assert.throws(() => engine.checkSupplied(e.key, ACTOR, ['TC-001'], undefined), (err: Error) => /may contain only/.test(err.message) && !err.message.includes('881841619'));
+    await assert.rejects(engine.execute({ ...e.key, actor: ACTOR, caseIds: ['TC-001'] }), (err: Error) => /may contain only/.test(err.message) && !err.message.includes('881841619'));
+  });
+
+  it('lets an explicit value of the run take precedence, and needs a strict authorized reviewer to use Review values', async () => {
+    const e = await setup(planCases());
+    await approveReadOnly(e, ['TC-001']);
+    const { engine } = engineFor(e, new ExecBrowser(), { 'TC-001': async () => report('TC-001') }, { deps: { reviewData: review() } });
+    assert.throws(() => engine.checkSupplied(e.key, 'someone-else', ['TC-001'], undefined), /authorized reviewer|not authorized/i);
+    assert.deepEqual(engine.checkSupplied(e.key, ACTOR, ['TC-001'], undefined).map((x) => x.name), [NAME]);
+    assert.deepEqual(engine.reviewDataStatus(e.key, ['TC-001'])?.map((r) => r.state), ['supplied']);
+    assert.deepEqual(engine.checkSupplied(e.key, ACTOR, ['TC-001'], [{ name: NAME, value: 'OVERRIDE-1' }]).map((x) => [x.name, x.masked]), [[NAME, 'OV…-1']], 'the explicit value was used instead of Review and is masked');
+  });
+
+  it('uses no Review value without the Review dependency, and a Review that cannot be read is reported', async () => {
+    const e = await setup(planCases());
+    await approveReadOnly(e, ['TC-001']);
+    const none = engineFor(e, new ExecBrowser(), agents);
+    assert.deepEqual(none.engine.checkSupplied(e.key, ACTOR, ['TC-001'], undefined), []);
+    const broken = engineFor(e, new ExecBrowser(), agents, { deps: { reviewData: { executeInputs: () => { throw new Error('the review record cannot be read'); }, executionValues: () => ({ items: [], missing: [], unreadable: [] }) } } });
+    assert.equal(broken.engine.reviewDataStatus(e.key), null);
+    assert.throws(() => broken.engine.checkSupplied(e.key, ACTOR, ['TC-001'], undefined), /could not be read/);
+  });
+});
+
 function readdirOf(dir: string): string[] { return existsSync(dir) ? readdirSync(dir) : []; }
+
+// ------------------------------------------------------------------ Execute story mode: ownership of the supplied test data
+
+const STORY_PAGE = [
+  '### Page', `- Page URL: ${ORION}`, '- Page Title: App', '### Snapshot',
+  '- main [ref=e0]:',
+  '  - row "Registry entry SEED-1" [ref=e20]:',
+  '    - cell "Visit 975179093" [ref=e21]',
+  '    - button "Save" [ref=e22]',
+  '    - button "Delete" [ref=e23]',
+  '    - checkbox "Flag" [ref=e24]',
+  '    - textbox "Note" [ref=e25]',
+  '    - button "Add evidence" [ref=e26]',
+  '  - row "Registry entry 5555" [ref=e30]:',
+  '    - cell "Visit 123456789" [ref=e31]',
+  '    - button "Save" [ref=e32]',
+  '    - button "Delete" [ref=e33]',
+  '  - group "Details 975179093" [ref=e50]:',
+  '    - button "Save details" [ref=e51]',
+  '  - button "Save page" [ref=e40]',
+  '  - searchbox "Search" [ref=e41]',
+  '  - button "Open details" [ref=e42]',
+  '  - text: Visit 975179093 is mentioned elsewhere on the page',
+].join('\n');
+
+class StoryBrowser {
+  calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  page = STORY_PAGE;
+  /** Page shown after a click on the "Add evidence" control (a new record with a new identifier). */
+  afterAdd: string | null = null;
+  call(name: string, args: Record<string, unknown>): McpCallResult {
+    const ok = (t: string, isError = false): McpCallResult => ({ isError, content: [{ type: 'text', text: t }], text: t });
+    if (name === 'browser_tabs') return ok(`### Result\n- 0: (current) [App](${ORION})`);
+    if (name === 'browser_snapshot') {
+      if (args.target !== undefined) { const line = this.page.split('\n').find((l) => l.includes(`[ref=${String(args.target)}]`)); return line ? ok(`${line.trim()}\n### Page\n- Page URL: ${ORION}`) : ok('Error: Ref not found in the current page snapshot.', true); }
+      return ok(this.page);
+    }
+    this.calls.push({ name, args });
+    if (name === 'browser_click' && args.target === 'e26' && this.afterAdd) this.page = this.afterAdd;
+    return ok(`### Page\n- Page URL: ${ORION}\n- Page Title: App`);
+  }
+  performed(): string[] { return this.calls.map((c) => `${c.name}:${String(c.args.target ?? c.args.key ?? '')}`); }
+}
+
+function storyGateway(browser: StoryBrowser, supplied = [{ name: 'Visit', value: 'MRN: SEED-1 Visit ID: 975179093' }]) {
+  return new ExecutionGateway({ callTool: async (n, a = {}) => browser.call(n, a), listTools: async () => TOOL_LIST }, {
+    environment: TEST_ENVIRONMENTS.devtest, policy: TEST_ENVIRONMENTS, localCaseId: '-', actions: [], maxCalls: 100, snapshotMaxDepth: 6, literals: [], timeoutMs: 1000,
+    supplied, story: { steps: [{ order: 1, dataRefs: ['Visit'] }, { order: 2, dataRefs: [] }] },
+  }, { saveEvidence: () => 'EV-001-0001', onEvent: () => {}, authCheckpoint: async () => false, locateScreenshot: () => null });
+}
+
+describe('Execute story mode: the gateway allows writes only on records the supplied test data owns', () => {
+  const click = (gw: ExecutionGateway, ref: string, extra: Record<string, unknown> = {}) => gw.call('browser_click', { sm1ActionId: 'STEP-1', target: ref, ...extra });
+
+  it('ownership helpers: exact identifiers only, in the nearest record context only', () => {
+    assert.deepEqual(ownershipTokens('MRN: SEED-1 Visit ID: 975179093').sort(), ['975179093', 'MRN: SEED-1 Visit ID: 975179093', 'SEED-1'].sort());
+    assert.deepEqual(ownershipTokens('Active'), [], 'a short generic value identifies nothing');
+    assert.deepEqual(ownershipTokens('42'), []);
+    assert.ok(containsToken('Visit 975179093 here', '975179093'));
+    assert.ok(!containsToken('Visit 9751790931 here', '975179093'), 'not a part of a longer number');
+    assert.ok(!containsToken('seed-1', 'SEED-1'), 'case-sensitive, no similar names');
+    const ctx = recordContextText(STORY_PAGE, 'e22')!;
+    assert.match(ctx, /SEED-1/);
+    assert.doesNotMatch(ctx, /5555|elsewhere/);
+    assert.equal(recordContextText(STORY_PAGE, 'e40'), null, 'a control outside any record context has none');
+    assert.equal(recordContextText(STORY_PAGE, 'e51'), null, 'a plain group is not a record context');
+    assert.equal(recordContextText(STORY_PAGE, 'e999'), null);
+  });
+
+  it('allows create, edit, update and delete on the supplied record and refuses them on any other record', async () => {
+    const b = new StoryBrowser();
+    const gw = storyGateway(b);
+    for (const ref of ['e22', 'e23', 'e24']) assert.equal((await click(gw, ref)).isError, false, `owned ${ref}`);
+    for (const ref of ['e32', 'e33']) {
+      const r = await click(gw, ref);
+      assert.equal(r.isError, true, `other record ${ref}`);
+      assert.match(r.text, /ownership of the target record could not be established/);
+    }
+    assert.deepEqual(b.performed(), ['browser_click:e22', 'browser_click:e23', 'browser_click:e24'], 'nothing was clicked on the other record');
+  });
+
+  it('fails closed: a value elsewhere on the page, a plain group, a control with no record context, a missing target and a missing snapshot are not ownership', async () => {
+    const b = new StoryBrowser();
+    const gw = storyGateway(b);
+    for (const ref of ['e40', 'e51', 'e999']) assert.equal((await click(gw, ref)).isError, true, ref);
+    const none = storyGateway(new StoryBrowser(), []);
+    assert.equal((await click(none, 'e22')).isError, true, 'no supplied test data: nothing is owned');
+    const broken = new StoryBrowser();
+    const bg = storyGateway(broken);
+    const real = broken.call.bind(broken);
+    broken.call = (n, a) => (n === 'browser_snapshot' && a.target === undefined ? { isError: true, content: [], text: 'x' } : real(n, a));
+    assert.equal((await click(bg, 'e22')).isError, true, 'the page snapshot could not be taken');
+    assert.deepEqual(b.performed(), []);
+    assert.deepEqual(broken.performed(), []);
+  });
+
+  it('never matches similar or partial text', async () => {
+    const b = new StoryBrowser();
+    b.page = STORY_PAGE.replace('SEED-1', 'seed-1').replace('975179093', '9751790931');
+    assert.equal((await click(storyGateway(b), 'e22')).isError, true);
+    assert.deepEqual(b.performed(), []);
+  });
+
+  it('allows read-only actions on any data: navigation, display, search, typing and snapshots', async () => {
+    const b = new StoryBrowser();
+    const gw = storyGateway(b);
+    assert.equal((await click(gw, 'e42')).isError, false, 'a navigational control on a page with no supplied data');
+    assert.equal((await gw.call('browser_type', { sm1ActionId: 'STEP-2', target: 'e41', text: 'abc' })).isError, false, 'typing in a search box');
+    assert.equal((await gw.call('browser_type', { sm1ActionId: 'STEP-2', target: 'e41', text: 'abc', submit: true })).isError, false, 'a search that submits');
+    assert.equal((await gw.call('browser_snapshot', { sm1ActionId: 'STEP-2', depth: 3 })).isError, false);
+    assert.equal((await gw.call('browser_press_key', { sm1ActionId: 'STEP-2', key: 'ArrowDown' })).isError, false);
+  });
+
+  it('refuses Enter and a typed submit outside a search box on other data, and allows the submit on an owned record', async () => {
+    const b = new StoryBrowser();
+    b.page = STORY_PAGE.replace('    - textbox "Note" [ref=e25]', '    - textbox "Note" [ref=e25]').concat('\n  - textbox "Other note" [ref=e60]');
+    const gw = storyGateway(b);
+    assert.match((await gw.call('browser_press_key', { sm1ActionId: 'STEP-1', key: 'Enter' })).text, /Enter can submit a form/);
+    assert.equal((await gw.call('browser_type', { sm1ActionId: 'STEP-1', target: 'e60', text: 'x', submit: true })).isError, true, 'a submit with no owned record context');
+    assert.equal((await gw.call('browser_type', { sm1ActionId: 'STEP-1', target: 'e25', text: 'x', submit: true })).isError, false, 'a submit inside the supplied record');
+    assert.equal((await gw.call('browser_type', { sm1ActionId: 'STEP-1', target: 'e60', text: 'x' })).isError, false, 'typing without submitting is not a write');
+  });
+
+  it('a step number is only a label: an unknown step is refused, and a known one grants nothing on other data', async () => {
+    const gw = storyGateway(new StoryBrowser());
+    assert.match((await gw.call('browser_click', { sm1ActionId: 'STEP-99', target: 'e22' })).text, /must name a step of the execution story/);
+    assert.match((await gw.call('browser_click', { sm1ActionId: 'TC-001-A01', target: 'e22' })).text, /must name a step of the execution story/);
+    assert.match((await click(gw, 'e32')).text, /ownership of the target record/);
+  });
+
+  it('a record created in this execution is owned only when its new identifier is observed', async () => {
+    const b = new StoryBrowser();
+    b.afterAdd = STORY_PAGE.replace('    - button "Add evidence" [ref=e26]', '    - button "Add evidence" [ref=e26]\n  - row "Evidence EV-77001" [ref=e70]:\n    - button "Save evidence" [ref=e71]');
+    const gw = storyGateway(b);
+    assert.equal((await click(gw, 'e71')).isError, true, 'before creation the record is not known');
+    assert.equal((await click(gw, 'e26')).isError, false, 'adding inside the supplied record is allowed');
+    assert.equal((await click(gw, 'e71')).isError, false, 'the created record, with its observed identifier, is now owned');
+    // creation whose identifier is not observed leaves nothing owned
+    const c = new StoryBrowser();
+    c.afterAdd = STORY_PAGE.replace('    - button "Add evidence" [ref=e26]', '    - button "Add evidence" [ref=e26]\n  - row "Evidence entry" [ref=e70]:\n    - button "Save evidence" [ref=e71]');
+    const g2 = storyGateway(c);
+    assert.equal((await click(g2, 'e26')).isError, false);
+    assert.equal((await click(g2, 'e71')).isError, true, 'no identifier observed: later writes are refused');
+  });
+
+  it('keeps the unrelated protections: credentials, session controls, withheld tools and the e-mail check', async () => {
+    const b = new StoryBrowser();
+    b.page = STORY_PAGE.concat('\n  - button "Sign out" [ref=e80]\n  - textbox "Password" [ref=e81]');
+    const gw = storyGateway(b);
+    assert.match((await click(gw, 'e80')).text, /session controls/);
+    assert.match((await gw.call('browser_type', { sm1ActionId: 'STEP-1', target: 'e81', text: 'x' })).text, /credential fields/);
+    assert.match((await gw.call('browser_evaluate', { sm1ActionId: 'STEP-1', function: '1' })).text, /not available/);
+    assert.match((await gw.call('browser_navigate', { sm1ActionId: 'STEP-1', url: 'https://example.org/' })).text, /navigation is limited/);
+  });
+
+  it('the old plan mode is unchanged: no story option means an approved sm1ActionId is still required', async () => {
+    const b = new StoryBrowser();
+    const gw = new ExecutionGateway({ callTool: async (n, a = {}) => b.call(n, a), listTools: async () => TOOL_LIST }, {
+      environment: TEST_ENVIRONMENTS.devtest, policy: TEST_ENVIRONMENTS, localCaseId: 'TC-001', actions: [{ actionId: 'TC-001-A01', kind: 'Read', description: 'read', approved: true, destructiveApproved: false, isCleanup: false }], maxCalls: 10, snapshotMaxDepth: 6, literals: [], timeoutMs: 1000,
+    }, { saveEvidence: () => 'EV-001-0001', onEvent: () => {}, authCheckpoint: async () => false, locateScreenshot: () => null });
+    assert.match((await gw.call('browser_click', { sm1ActionId: 'STEP-1', target: 'e22' })).text, /must name an action of TC-001 in the approved plan/);
+    assert.match((await gw.call('browser_click', { sm1ActionId: 'TC-001-A01', target: 'e22' })).text, /may save or change application data|delete/);
+    assert.deepEqual(b.performed(), []);
+  });
+});

@@ -1,8 +1,12 @@
+import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel } from '../../env';
+import { GeneratorAgentRunner } from '../execute/generatorAgent';
+import { HealerAgentRunner } from '../execute/healerAgent';
+import { PlannerAgentRunner } from '../execute/plannerAgent';
 import { createApp } from './app';
 import { createSecrets } from './security';
 import { PRODUCT_NAME, SOURCE_REPO_ROOT } from '../../identity';
@@ -37,7 +41,7 @@ function newestMtime(dir: string): number {
 async function buildUiIfStale(uiRoot: string, distDir: string): Promise<void> {
   const index = path.join(distDir, 'index.html');
   if (existsSync(index) && statSync(index).mtimeMs >= newestMtime(uiRoot)) return;
-  console.log('Building the UI (ui/ changed since the last build)...');
+  console.log(`Building the UI (${path.basename(uiRoot)}/ changed since the last build)...`);
   const vite = await import('vite');
   await vite.build({ configFile: path.join(uiRoot, 'vite.config.mts'), root: uiRoot, logLevel: 'warn' });
 }
@@ -59,6 +63,64 @@ export function resolveUiPort(repoRoot: string, env: NodeJS.ProcessEnv = process
   return parsePort(view.SM1_UI_PORT, settingLabel(view, 'SM1_UI_PORT'));
 }
 
+export type UiVariant = 'v1' | 'v2';
+
+/** The built frontend folder of each variant. Both are served by this one server; there is no standalone frontend server. */
+export const UI_FOLDERS: Readonly<Record<UiVariant, string>> = Object.freeze({ v1: 'ui', v2: 'ui-v2' });
+
+/**
+ * Which frontend the Workspace serves, from GATEKEEPER_UI (legacy alias SM1_UI): unset, empty or `v1` serves `ui/`, `v2` serves
+ * `ui-v2/`. Anything else stops startup with a clear message. Selecting a frontend changes nothing else: the same API, session
+ * cookie, CSRF, Host and Origin checks and CSP apply to both.
+ */
+export function resolveUiVariant(repoRoot: string, env: NodeJS.ProcessEnv = process.env): UiVariant {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_UI;
+  if (raw === undefined || raw === '') return 'v1';
+  if (raw === 'v1' || raw === 'v2') return raw;
+  throw new Error(`${settingLabel(view, 'SM1_UI')} must be v1 or v2 (got "${raw.slice(0, 20)}").`);
+}
+
+/**
+ * Whether Save Plan launches the standalone Planner agent, from GATEKEEPER_PLANNER_AGENT (legacy alias SM1_PLANNER_AGENT): unset, empty or
+ * `off` keeps the gateway-fronted planner, `on` enables the agent. Anything else stops startup. The setting grants no permission by itself:
+ * the agent's own technical guards (hooks, generated seed, tool profile) apply whenever it runs.
+ */
+export function resolvePlannerAgent(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_PLANNER_AGENT;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_PLANNER_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
+/** Same switch for the Generator agent (`GATEKEEPER_GENERATOR_AGENT`, legacy `SM1_GENERATOR_AGENT`): on or off (default); anything else stops startup. */
+export function resolveGeneratorAgent(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_GENERATOR_AGENT;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_GENERATOR_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
+/** Same switch for the Healer agent (`GATEKEEPER_HEALER_AGENT`, legacy `SM1_HEALER_AGENT`): on or off (default); anything else stops startup. */
+export function resolveHealerAgent(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_HEALER_AGENT;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_HEALER_AGENT')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
+/** The shared switch for the Planner and Generator agents' coordinate tools (`GATEKEEPER_PLAYWRIGHT_VISION`, legacy `SM1_PLAYWRIGHT_VISION`): on or off (default); anything else stops startup. */
+export function resolvePlaywrightVision(repoRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const view = applyResolution<Record<string, string | undefined>>({}, resolveSettings(readConfigSources(repoRoot, env), aliasesIn('workspace')));
+  const raw = view.SM1_PLAYWRIGHT_VISION;
+  if (raw === undefined || raw === '' || raw === 'off') return false;
+  if (raw === 'on') return true;
+  throw new Error(`${settingLabel(view, 'SM1_PLAYWRIGHT_VISION')} must be on or off (got "${raw.slice(0, 20)}").`);
+}
+
 function listen(server: http.Server, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (error: NodeJS.ErrnoException) => { server.off('listening', onListening); reject(error); };
@@ -73,8 +135,24 @@ export interface WorkspaceOptions {
   /** Defaults to this file's repository. */
   repoRoot?: string;
   dev?: boolean;
+  /** Opens the one-time sign-in link in the default browser once the server listens (Windows; the Gatekeeper Launcher uses it). */
+  open?: boolean;
   /** Milestone R.4: the selected project (default: the registry's default project, SM1). */
   project?: import('../../projects/context').ProjectContext;
+}
+
+/**
+ * Opens a URL in the default browser on Windows (rundll32's URL handler, no shell, so nothing in the URL is interpreted). Returns
+ * false elsewhere or when it cannot be started; the link is printed on the console either way.
+ */
+export function openInBrowser(url: string, platform: NodeJS.Platform = process.platform, run: typeof spawn = spawn): boolean {
+  if (platform !== 'win32' || !/^http:\/\/127\.0\.0\.1:\d{2,5}\/auth\?token=[A-Za-z0-9_-]+$/.test(url)) return false;
+  try {
+    const child = run('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => { /* the printed link still works */ });
+    child.unref();
+    return true;
+  } catch { return false; }
 }
 
 /**
@@ -83,9 +161,14 @@ export interface WorkspaceOptions {
  */
 export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never> {
   const repoRoot = opts.repoRoot ?? WORKSPACE_REPO_ROOT;
-  const uiRoot = path.join(repoRoot, 'ui');
+  const uiVariant = resolveUiVariant(repoRoot);
+  const uiRoot = path.join(repoRoot, UI_FOLDERS[uiVariant]);
   const distDir = path.join(uiRoot, 'dist');
   const dev = Boolean(opts.dev);
+  const plannerAgent = resolvePlannerAgent(repoRoot);
+  const generatorAgent = resolveGeneratorAgent(repoRoot);
+  const healerAgent = resolveHealerAgent(repoRoot);
+  const vision = resolvePlaywrightVision(repoRoot);
   // Environment first, then .env (only the port setting is used here).
   const firstPort = resolveUiPort(repoRoot);
   const secrets = createSecrets();
@@ -93,7 +176,11 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const allowedHosts = () => [`${HOST}:${port}`, `localhost:${port}`];
 
   if (!dev) await buildUiIfStale(uiRoot, distDir);
-  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}) });
+  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner({ vision }) } : {}), ...(generatorAgent ? { generatorAgent: new GeneratorAgentRunner({ vision }) } : {}), ...(healerAgent ? { healerAgent: new HealerAgentRunner({ vision }) } : {}) });
+  if (plannerAgent) console.log('Save Plan uses the standalone Planner agent (GATEKEEPER_PLANNER_AGENT=on).');
+  if (generatorAgent) console.log('Generate uses the standalone Generator agent (GATEKEEPER_GENERATOR_AGENT=on).');
+  if (healerAgent) console.log('Execute offers Heal and run again with the standalone Healer agent (GATEKEEPER_HEALER_AGENT=on).');
+  if (vision && (plannerAgent || generatorAgent || healerAgent)) console.log('The agents may use the bounded coordinate tools (GATEKEEPER_PLAYWRIGHT_VISION=on).');
   const server = http.createServer(app);
 
   if (dev) {
@@ -118,7 +205,9 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   console.log('');
   console.log(`${PRODUCT_NAME} Workspace${dev ? ' (development mode)' : ''} is running on http://${HOST}:${port}/  (project ${config.project.displayName})`);
   console.log('Open this one-time sign-in link in your browser (it sets a local session cookie; do not share it):');
-  console.log(`  http://${HOST}:${port}/auth?token=${secrets.token}`);
+  const signIn = `http://${HOST}:${port}/auth?token=${secrets.token}`;
+  console.log(`  ${signIn}`);
+  if (opts.open) console.log(openInBrowser(signIn) ? 'Opening it in your default browser...' : 'It could not be opened automatically; copy it into your browser.');
   console.log('Press Ctrl+C to stop. Running Claude jobs are cancelled; a running publication stops before its next write phase.');
 
   let stopping = false;

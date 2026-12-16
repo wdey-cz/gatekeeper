@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { ADO_TARGET_KEYS, loadAdoTarget, type AdoTarget } from '../../utils/ado/testManagementConfig';
+import { ADO_CONFIG_KEYS, legacyPlanSettings, loadAdoProjects, type AdoTarget } from '../../utils/ado/testManagementConfig';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel, withSetting } from '../env';
 import { defaultProjectContext } from '../projects/registry';
 import type { ProjectContext } from '../projects/context';
@@ -79,10 +79,15 @@ export interface GenerationConfig {
   maxFieldChars: number;
   maxPackChars: number;
   /**
-   * Whether concrete record identifiers stated in tickets (visit, patient, chart, document IDs) may be
-   * copied into generated cases. Off by default: AGENTS.md allows supplied values only when approved.
+   * SM1_ALLOW_TICKET_VALUES: whether execution sessions may receive test data values taken from ADO tickets (data
+   * source 3). Numeric identifiers are never refused for their length anywhere (owner decision 2026-12-12).
    */
   allowTicketValues: boolean;
+  /**
+   * GATEKEEPER_LARGE_CONTEXT (for a 1M-token model): reference documents reach analysis, design and review whole and the
+   * per-stage reference budget is larger (resources/schema.ts LARGE_CONTEXT_LIMITS). Absent or false: unchanged behaviour.
+   */
+  largeContext?: boolean;
 }
 
 export interface PublishConfig {
@@ -117,8 +122,32 @@ export interface GatekeeperConfig {
    * project-specific behavior (applications, environments, fields, namespaces, knowledge) from it.
    */
   project: ProjectContext;
-  /** Organization, project and test plan, from ADO_ORG, ADO_PROJECT, ADO_PLAN_ID and ADO_PLAN_NAME. No defaults. */
+  /**
+   * Organization and project, from ADO_ORG and ADO_PROJECT (or one entry of ADO_PROJECTS). No defaults, and no
+   * test plan: the plan and suite are chosen when publishing and bound to a run. With several configured
+   * projects this property is deliberately unavailable (reading it throws): the project belongs to a story and
+   * comes from `configForStory` (core/adoTargets.ts).
+   */
   target: AdoTarget;
+  /** Every configured target (one entry unless ADO_PROJECTS lists several projects). */
+  targets: readonly AdoTarget[];
+  /**
+   * Names (never values) of legacy test plan settings that are set but ignored (ADO_PLAN_ID, ADO_PLAN_NAME,
+   * ADO_PLAN_IDS, ADO_PLAN_NAMES). They are never used as a default or fallback.
+   */
+  ignoredPlanSettings?: readonly string[];
+  /**
+   * True when the enabled projects are listed in ADO_PROJECTS (even a single one) and on the per-story copy of
+   * several. Then a run recorded for another project is refused when it is loaded, and an analysis whose root
+   * story reports another project is refused before anything is written. Absent for the single-project keys.
+   */
+  multiProject?: boolean;
+  /**
+   * Set only on the copy used for the publishing routes of a story whose chosen destination project differs from the project its runs
+   * were generated under (`configForDestination`). It lifts exactly one check, "this run was created for another project", in the
+   * services that load a run for publication. The run's own project stays recorded in its manifest as source information.
+   */
+  publicationDestination?: boolean;
   artifactRoot: string;
   skillPath: string;
   generation: GenerationConfig;
@@ -180,7 +209,7 @@ function boolFromEnv(env: NodeJS.ProcessEnv, name: string, fallback: boolean): b
  * throw ConfigurationConflictError before anything starts. loadConfig reads canonical keys through this view.
  */
 export function frameworkEnvSources(repoRoot = process.cwd(), env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const keep = (k: string): boolean => k.startsWith('SM1_') || (ADO_TARGET_KEYS as readonly string[]).includes(k);
+  const keep = (k: string): boolean => k.startsWith('SM1_') || (ADO_CONFIG_KEYS as readonly string[]).includes(k);
   const sources = readConfigSources(repoRoot, env);
   const fromFile = Object.fromEntries(Object.entries(sources.dotenv).filter(([k]) => keep(k)));
   return applyResolution({ ...fromFile, ...env }, resolveSettings(sources, aliasesIn('framework')));
@@ -190,24 +219,28 @@ export function frameworkEnvSources(repoRoot = process.cwd(), env: NodeJS.Proces
 export const sm1EnvSources = frameworkEnvSources;
 
 /**
- * The artifact root rule of loadConfig (default artifacts/sm1, always a subdirectory of the repository),
+ * The artifact root rule of loadConfig (default pipeline_artifacts/sm1, always a subdirectory of the repository),
  * on its own so read-only diagnostics can use it without the Azure DevOps target (Milestone R.3).
  */
+/** The repository folder that holds the run and story data of every project (one sub-folder per project ID). */
+export const PIPELINE_ARTIFACTS_FOLDER = 'pipeline_artifacts';
+
 export function resolveArtifactRoot(env: NodeJS.ProcessEnv, repoRoot: string, project: ProjectContext = defaultProjectContext()): string {
-  // Milestone R.4: every other project has its own isolated root, artifacts/projects/<id>, which no setting moves.
+  // Every other project has its own isolated root, pipeline_artifacts/<id>, which no setting moves.
   if (!project.policy.legacy) {
-    if (env.SM1_ARTIFACT_ROOT !== undefined) throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} relocates the historical SM1 artifacts only; project ${project.id} always uses artifacts/projects/${project.id}.`), 'SM1_ARTIFACT_ROOT');
-    return path.resolve(repoRoot, 'artifacts', 'projects', project.id);
+    if (env.SM1_ARTIFACT_ROOT !== undefined) throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} relocates the historical SM1 artifacts only; project ${project.id} always uses ${PIPELINE_ARTIFACTS_FOLDER}/${project.id}.`), 'SM1_ARTIFACT_ROOT');
+    return path.resolve(repoRoot, PIPELINE_ARTIFACTS_FOLDER, project.id);
   }
   const artifactRoot = path.resolve(repoRoot, env.SM1_ARTIFACT_ROOT ?? project.policy.legacy.artifactRoot);
   const relative = path.relative(repoRoot, artifactRoot);
   if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) {
     throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} must be a subdirectory of the repository; got "${artifactRoot}".`), 'SM1_ARTIFACT_ROOT');
   }
-  // The isolated project namespaces are never shared with SM1.
-  const projects = path.relative(path.resolve(repoRoot, 'artifacts', 'projects'), artifactRoot);
-  if (projects === '' || (!projects.startsWith('..') && !path.isAbsolute(projects))) {
-    throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} must not point into artifacts/projects/, which holds the isolated roots of other projects.`), 'SM1_ARTIFACT_ROOT');
+  // pipeline_artifacts/ holds one isolated root per project; SM1's root may be relocated within pipeline_artifacts/sm1 or anywhere
+  // else in the repository, but never onto the folder that holds the roots or into another project's root.
+  const inPipeline = path.relative(path.resolve(repoRoot, PIPELINE_ARTIFACTS_FOLDER), artifactRoot);
+  if (inPipeline === '' || (!inPipeline.startsWith('..') && !path.isAbsolute(inPipeline) && inPipeline.split(path.sep)[0] !== project.id)) {
+    throw withSetting(new Error(`${settingLabel(env, 'SM1_ARTIFACT_ROOT')} must not point at ${PIPELINE_ARTIFACTS_FOLDER}/ itself or into another project's root there; ${PIPELINE_ARTIFACTS_FOLDER}/${project.id} is this project's.`), 'SM1_ARTIFACT_ROOT');
   }
   return artifactRoot;
 }
@@ -224,10 +257,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = proc
   // Milestone R.4: the generic Gatekeeper skills, with the project's knowledge supplied as data.
   const skill = (name: string) => path.join(repoRoot, '.claude', 'skills', name, 'SKILL.md');
 
-  return {
+  const targets = loadAdoProjects(env);
+  const config: GatekeeperConfig = {
     repoRoot,
     project,
-    target: loadAdoTarget(env),
+    target: targets[0],
+    targets,
+    ignoredPlanSettings: legacyPlanSettings(env),
     artifactRoot,
     skillPath: skill('gatekeeper-analyze'),
     generation: {
@@ -241,6 +277,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = proc
       maxFieldChars: intFromEnv(env, 'SM1_MAX_SOURCE_FIELD_CHARS', 20_000, 1_000, 200_000),
       maxPackChars: intFromEnv(env, 'SM1_MAX_SOURCE_PACK_CHARS', 400_000, 20_000, 2_000_000),
       allowTicketValues: boolFromEnv(env, 'SM1_ALLOW_TICKET_VALUES', false),
+      largeContext: boolFromEnv(env, 'SM1_LARGE_CONTEXT', false),
     },
     claudePath: env.SM1_CLAUDE_PATH?.trim() || undefined,
     model,
@@ -279,4 +316,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = proc
       maxExistingCases: intFromEnv(env, 'SM1_MAX_EXISTING_CASES', 50, 0, 200),
     },
   };
+  if (targets.length > 1) {
+    // Fail closed: no code path may silently use "the first project". A story's configuration names its own target.
+    Object.defineProperty(config, 'target', {
+      enumerable: false,
+      configurable: true,
+      get(): never { throw new Error('Several Azure DevOps projects are configured; the project must come from the story (configForStory).'); },
+    });
+  }
+  // Only the projects listed in ADO_PROJECTS are enabled, so work recorded for any other project is never used.
+  if (targets.length > 1 || Boolean(env.ADO_PROJECTS?.trim())) config.multiProject = true;
+  return config;
 }

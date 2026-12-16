@@ -54,13 +54,13 @@ describe('compatibility: a valid synthetic tree', () => {
     const r = inspect(t);
     assert.deepEqual(fails(r), []);
     assert.equal(r.overallStatus, 'PASS');
-    assert.deepEqual({ ...r.counts, records: 0 }, { stories: 1, runs: 2, workspaces: 1, cases: 5, caseApprovals: 5, publications: 4, registries: 1, executionPlans: 2, attempts: 0, evidence: 0, auditChains: 3, records: 0 });
+    assert.deepEqual({ ...r.counts, records: 0 }, { stories: 1, runs: 2, workspaces: 1, cases: 5, caseApprovals: 5, publications: 4, registries: 1, executionPlans: 2, attempts: 0, evidence: 0, auditChains: 4, records: 0 });
     assert.equal(r.externalOperations, 0);
     assert.equal(r.localWrites, 0);
     assert.doesNotThrow(() => CompatibilityReport.parse(r));
-    // Manifest discriminators: analyze 1.0 and generate 1.1 (command preserved).
-    assert.ok(r.findings.some((f) => f.check === 'manifest integrity' && f.runId === RUN_B && /analysis run \(manifest 1\.0, stage analyze\)/.test(f.explanation)));
-    assert.ok(r.findings.some((f) => f.check === 'manifest integrity' && f.runId === RUN_A && /generation run \(manifest 1\.1, stage generate, command generate\)/.test(f.explanation)));
+    // Pipeline runs: a complete run verifies every stage output; a run that stopped after the plan stage is an incomplete workflow.
+    assert.ok(r.findings.some((f) => f.check === 'run record' && f.runId === RUN_A && f.status === 'PASS' && /Pipeline run, 5 stage outputs verified/.test(f.explanation)));
+    assert.ok(r.findings.some((f) => f.check === 'run state' && f.runId === RUN_B && f.status === 'INFO' && /incomplete workflow, not corruption/.test(f.explanation)));
     // Lifecycle states are local only and never failures.
     const state = (p: string) => r.findings.find((f) => f.publicationId === p && f.check === 'local lifecycle state')!.explanation;
     assert.match(state(t.pub.partial), /applied, partial/);
@@ -104,44 +104,29 @@ describe('compatibility: a valid synthetic tree', () => {
 // ------------------------------------------------------------------ generation runs and manifests
 
 describe('compatibility: runs and manifests', () => {
-  it('a changed run file, an unknown manifest schema, a wrong identity and a traversal name are failures', async () => {
+  it('a changed stage output, an unknown run schema and a wrong identity are failures', async () => {
     let t = await freshTree();
-    appendFileSync(path.join(runDir(t.config), 'test-cases.json'), ' ');
-    assert.ok(has(inspect(t), 'FAIL', 'manifest hash', 'test-cases.json'));
+    appendFileSync(path.join(runDir(t.config), 'stages', 'test_generation', 'output.json'), ' ');
+    assert.ok(has(inspect(t), 'FAIL', 'stage test_generation'));
 
     t = await freshTree();
-    editJson(path.join(runDir(t.config, RUN_B), 'manifest.json'), (m) => { m.schemaVersion = '9.9'; });
-    assert.ok(has(inspect(t), 'FAIL', 'recognized manifest schema', RUN_B));
+    editJson(path.join(runDir(t.config, RUN_B), 'run.json'), (m) => { m.schemaVersion = '9.9'; });
+    assert.ok(has(inspect(t), 'FAIL', 'run record', RUN_B));
 
     t = await freshTree();
-    editJson(path.join(runDir(t.config), 'manifest.json'), (m) => { m.command = 'gatekeeper'; });
-    assert.ok(has(inspect(t), 'FAIL', 'recognized manifest schema'), 'the command discriminator is frozen (generate | sm1)');
-
-    t = await freshTree();
-    editJson(path.join(runDir(t.config), 'manifest.json'), (m) => { m.command = 'sm1'; });
-    assert.ok(inspect(t).findings.some((f) => f.check === 'manifest integrity' && /command sm1/.test(f.explanation)), 'npm run sm1 runs are recognized');
-
-    t = await freshTree();
-    editJson(path.join(runDir(t.config), 'manifest.json'), (m) => { m.runId = RUN_B; });
-    assert.ok(has(inspect(t), 'FAIL', 'story and run identity'));
-
-    t = await freshTree();
-    const outside = path.join(t.root, 'outside.json');
-    writeFileSync(outside, '{}');
-    editJson(path.join(runDir(t.config), 'manifest.json'), (m) => { m.files.push({ name: '../../../outside.json', sha256: sha('{}'), bytes: 2 }); });
-    assert.ok(has(inspect(t), 'FAIL', 'file entries'), 'a path in a manifest entry is refused and not followed');
+    editJson(path.join(runDir(t.config), 'run.json'), (m) => { m.runId = RUN_B; });
+    assert.ok(has(inspect(t), 'FAIL', 'run record'));
   });
 
-  it('a missing listed file and a missing required file are failures; an incomplete run is INFO', async () => {
+  it('a missing stage output of a complete run is a failure; a run that stopped early is INFO, not corruption', async () => {
     let t = await freshTree();
-    rmSync(path.join(runDir(t.config), 'coverage.json'));
-    assert.ok(has(inspect(t), 'FAIL', 'listed file present', 'coverage.json'));
+    rmSync(path.join(runDir(t.config), 'stages', 'test_generation', 'output.json'));
+    assert.ok(has(inspect(t), 'FAIL', 'stage test_generation'));
 
     t = await freshTree();
-    editJson(path.join(runDir(t.config), 'manifest.json'), (m) => { m.files = m.files.filter((f: Json) => f.name !== 'test-cases.json'); m.status = 'incomplete'; });
-    rmSync(path.join(runDir(t.config), 'test-cases.json'));
     const r = inspect(t);
-    assert.ok(has(r, 'INFO', 'required artifact', 'test-cases.json'), 'an incomplete run without a design is a workflow state');
+    assert.ok(has(r, 'INFO', 'run state', RUN_B), 'a run without a design is a workflow state');
+    assert.ok(!r.findings.some((f) => f.runId === RUN_B && f.status === 'FAIL'));
   });
 
   it('does not flag unlisted files; unknown folders are INFO; corrupt JSON is a failure', async () => {
@@ -239,6 +224,23 @@ describe('compatibility: approval semantics', () => {
     assert.deepEqual(snapshot(t.root), before);
     assert.deepEqual(fails(r), []);
     assert.match(r.findings.find((f) => f.executionId === t.exec.current && f.check === 'approval records')!.explanation, /1 invalidated/);
+  });
+});
+
+// ------------------------------------------------------------------ Review records (Stage R6)
+
+describe('compatibility: a run folder that contains Review records', () => {
+  it('reports no failure for a review folder, and the check writes nothing', async () => {
+    const t = await buildTree();
+    const base = fails(await inspect(t)).length;
+    const dir = path.join(runDir(t.config), 'review');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'gaps.json'), JSON.stringify({ schemaVersion: '1.0', revision: 1, gaps: [] }));
+    writeFileSync(path.join(dir, 'audit.jsonl'), '');
+    const before = snapshot(t.root);
+    const report = await inspect(t);
+    assert.equal(fails(report).length, base, 'a review folder adds no FAIL');
+    assert.deepEqual(snapshot(t.root), before, 'the inspector wrote nothing');
   });
 });
 
@@ -429,6 +431,50 @@ describe('compatibility: audit chains, links and root isolation', () => {
   });
 });
 
+// ------------------------------------------------------------------ the selected Azure DevOps destination (ado-target/)
+
+describe('compatibility: the run destination record (ado-target)', () => {
+  it('recognizes a consistent record, writes nothing and tolerates runs without one', async () => {
+    const t = await freshTree();
+    const before = snapshot(t.artifactRoot);
+    const r = inspect(t);
+    assert.deepEqual(fails(r), []);
+    assert.ok(has(r, 'PASS', 'destination record consistent', 'ado-target'));
+    assert.ok(!r.findings.some((f) => f.runId === RUN_B && f.artifactType === 'ado-target'), 'a run without a destination is not flagged');
+    assert.deepEqual(snapshot(t.artifactRoot), before);
+    assert.equal(r.localWrites, 0);
+  });
+
+  it('fails a revision changed after it was written, and a broken audit chain, without repairing either', async () => {
+    const t = await freshTree();
+    const dir = path.join(runDir(t.config), 'ado-target');
+    const rev = path.join(dir, 'revisions', 'R0001.json');
+    const original = readFileSync(rev, 'utf8');
+    writeFileSync(rev, `${original}\n`);
+    let r = inspect(t);
+    assert.ok(has(r, 'FAIL', 'revision file hash', 'ado-target'));
+    assert.equal(readFileSync(rev, 'utf8'), `${original}\n`, 'nothing was repaired');
+    writeFileSync(rev, original);
+    appendFileSync(path.join(dir, 'audit.jsonl'), 'not json\n');
+    r = inspect(t);
+    assert.ok(has(r, 'FAIL', 'valid JSON lines', 'ado-target'));
+  });
+
+  it('fails a pointer for another run, a missing revision and records without a pointer', async () => {
+    const t = await freshTree();
+    const dir = path.join(runDir(t.config), 'ado-target');
+    const pointer = path.join(dir, 'current.json');
+    const original = readFileSync(pointer, 'utf8');
+    editJson(pointer, (p) => { p.runId = '20260101T000000Z-bbbbbb'; });
+    assert.ok(has(inspect(t), 'FAIL', 'story and run identity', 'ado-target'));
+    writeFileSync(pointer, original);
+    rmSync(path.join(dir, 'revisions', 'R0001.json'));
+    assert.ok(has(inspect(t), 'FAIL', 'required record present', 'ado-target'));
+    rmSync(pointer);
+    assert.ok(has(inspect(t), 'FAIL', 'current pointer present', 'ado-target'));
+  });
+});
+
 // ------------------------------------------------------------------ scope and the doctor command
 
 describe('compatibility: scope selection and gatekeeper doctor --artifacts', () => {
@@ -465,10 +511,10 @@ describe('compatibility: scope selection and gatekeeper doctor --artifacts', () 
     // Warnings do not fail; an integrity failure does.
     mkdirSync(path.join(wsDir(t.config), '.lock'));
     assert.equal((await gk('doctor', '--artifacts')).code, 0);
-    appendFileSync(path.join(runDir(t.config), 'discovery.json'), ' ');
+    appendFileSync(path.join(runDir(t.config), 'stages', 'fetch', 'output.json'), ' ');
     const bad = await gk('doctor', '--artifacts');
     assert.equal(bad.code, 1);
-    assert.match(bad.out, /FAIL:[\s\S]*manifest hash/);
+    assert.match(bad.out, /FAIL:[\s\S]*stage fetch/);
     assert.match(bad.out, /Overall: FAIL\. External operations: 0\. Local writes: 0\./);
   });
 
