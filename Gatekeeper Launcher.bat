@@ -27,6 +27,10 @@ $TeamSettings = [ordered]@{
   'QASTAGE_COMPASS'          = 'https://qastage.cozeva.com/compass/ui/main'
   'GATEKEEPER_MODEL'         = 'opus'
   'GATEKEEPER_EXECUTION_ENV' = 'devtest'
+  'SM1_PLANNER_AGENT'        =  'on'
+  'GATEKEEPER_GENERATOR_AGENT'= 'on'
+  'GATEKEEPER_PLAYWRIGHT_VISION'= 'on'
+  'GATEKEEPER_HEALER_AGENT'= 'on'
 }
 # ==================================================================================================================
 
