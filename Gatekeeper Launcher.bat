@@ -2,6 +2,7 @@
 @echo off
 setlocal
 set "GK_LAUNCHER=%~f0"
+set "GK_LAUNCHER_ACTION=%~1"
 title Gatekeeper Launcher
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:GK_LAUNCHER)))"
 exit /b %ERRORLEVEL%
@@ -122,23 +123,29 @@ function Install-Dependencies {
   Ok 'Components installed.'
   return $true
 }
-# A .bat file cannot have its own icon, so the Desktop and Start menu get a "Gatekeeper" shortcut to this launcher with the Gatekeeper icon.
-# It starts through cmd.exe so that Windows allows pinning it to the taskbar.
+# A .bat file cannot have its own icon, so the Desktop and Start menu get shortcuts with the Gatekeeper icon: "Gatekeeper" starts
+# Gatekeeper directly, "Gatekeeper Launcher" (Start menu) opens this menu. They start through cmd.exe so that Windows allows pinning.
 function Set-Shortcuts {
   $icon = Join-Path $InstallDir 'ui\assets\Gatekeeper.ico'
+  $desktop = [Environment]::GetFolderPath('Desktop'); $programs = [Environment]::GetFolderPath('Programs')
+  $links = @(
+    @{ Folder = $desktop; Name = 'Gatekeeper'; Action = ' launch'; Description = 'Start Gatekeeper' },
+    @{ Folder = $programs; Name = 'Gatekeeper'; Action = ' launch'; Description = 'Start Gatekeeper' },
+    @{ Folder = $programs; Name = 'Gatekeeper Launcher'; Action = ''; Description = 'Gatekeeper: install, update and set up' }
+  )
   try {
     $shell = New-Object -ComObject WScript.Shell
-    foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
-      if (-not $folder) { continue }
-      $link = $shell.CreateShortcut((Join-Path $folder 'Gatekeeper.lnk'))
+    foreach ($l in $links) {
+      if (-not $l.Folder) { continue }
+      $link = $shell.CreateShortcut((Join-Path $l.Folder "$($l.Name).lnk"))
       $link.TargetPath = $env:ComSpec
-      $link.Arguments = '/c ""' + $env:GK_LAUNCHER + '""'
+      $link.Arguments = '/c ""' + $env:GK_LAUNCHER + '"' + $l.Action + '"'
       $link.WorkingDirectory = $Here
-      $link.Description = 'Gatekeeper: install, update, set up and launch'
+      $link.Description = $l.Description
       if (Test-Path -LiteralPath $icon) { $link.IconLocation = "$icon,0" }
       $link.Save()
     }
-    Ok 'Gatekeeper shortcuts are on the Desktop and in the Start menu (right-click one to pin it to the taskbar).'
+    Ok 'Shortcuts created: "Gatekeeper" on the Desktop and in the Start menu starts Gatekeeper (right-click it to pin it to the taskbar); "Gatekeeper Launcher" in the Start menu opens this menu.'
   } catch { Todo "The Gatekeeper shortcuts could not be created ($($_.Exception.Message)). Start this launcher directly instead." }
 }
 
@@ -322,6 +329,7 @@ function Invoke-Launch {
   $arguments = @('bin\gatekeeper.cjs', 'workspace')
   if ($canOpen) { $arguments += '--open' }
   Start-Process -FilePath $node -ArgumentList $arguments -WorkingDirectory $InstallDir
+  $script:Launched = $true
   Ok 'Gatekeeper is starting in its own window (the first start builds the screens, which takes a moment).'
   if ($canOpen) { Say '  Your browser opens it when it is ready.' } else { Say '  Open the sign-in link shown in that window.' }
   Say '  To stop Gatekeeper, press Ctrl+C in its window.'
@@ -349,8 +357,16 @@ function Show-Menu {
 
 if ($env:GK_LAUNCHER_SELFTEST -eq '1') {
   $state = Get-State
-  Say "folder=$InstallDir installed=$($state.Installed) deps=$($state.Deps) configured=$($state.Configured)"
+  Say "folder=$InstallDir installed=$($state.Installed) deps=$($state.Deps) configured=$($state.Configured) action=$env:GK_LAUNCHER_ACTION"
   return
+}
+
+# "Gatekeeper Launcher.bat" launch (the Gatekeeper shortcut) starts Gatekeeper directly; the menu opens only when that cannot be done.
+$script:Launched = $false
+if ($env:GK_LAUNCHER_ACTION -eq 'launch') {
+  Invoke-Launch
+  if ($script:Launched) { Start-Sleep -Seconds 4; return }
+  Wait-Enter
 }
 
 while ($true) {
