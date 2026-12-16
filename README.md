@@ -11,11 +11,18 @@ For colleagues on Windows: copy **`Gatekeeper Launcher.bat`** (in this folder) i
 | Option | What it does |
 |---|---|
 | 1. Install | Checks Git, Node.js 20+, Microsoft Edge and Claude Code, installs missing ones (winget; Claude Code with npm), clones the repository into a `gatekeeper` subfolder and installs its components (`npm ci`). Then creates shortcuts with the Gatekeeper icon (a `.bat` file cannot have its own icon): **Gatekeeper** on the Desktop and in the Start menu starts Gatekeeper directly (option 4 without the menu; pin it to the taskbar if you like), and **Gatekeeper Launcher** in the Start menu opens this menu. |
-| 2. Update | Pulls the latest version (fast-forward only; refused when Gatekeeper's own files were changed locally), refreshes the shortcuts, reinstalls the components and runs `gatekeeper doctor`. Settings, runs and references are kept. |
-| 3. First-time setup | Signs you in to Claude with your Vatica account (`claude auth login`), checks the **Azure DevOps Standard** connector of the Vatica Claude account (connect it once in claude.ai, Settings, Connectors), and writes `.env` with the team settings plus what you type: the Devtest sign-in e-mail and password (hidden) and your Azure DevOps token for publishing (hidden). The file is readable only by your Windows user; an existing one is backed up. Then runs `gatekeeper doctor`. |
+| 2. Update | Pulls the latest version (fast-forward only; refused when Gatekeeper's own files were changed locally), adds any new team settings to your `.env` (see below), refreshes the shortcuts, reinstalls the components and runs `gatekeeper doctor`. Settings, runs and references are kept. |
+| 3. First-time setup | Signs you in to Claude with your Vatica account (`claude auth login`), checks the **Azure DevOps Standard** connector of the Vatica Claude account (connect it once in claude.ai, Settings, Connectors), and writes `.env` with the team settings plus what you type: the Devtest sign-in e-mail and password (hidden) and your Azure DevOps token for publishing (hidden). The file is readable only by your Windows user. If you already have one, you choose: **A** add only the new team settings (default), **R** create it again (backup kept), or **K** keep it. Then runs `gatekeeper doctor`. |
 | 4. Launch Gatekeeper | Starts the Workspace in its own window and opens it in your browser. Marked **[Not installed]** or **[Setup needed]** until those steps are done. Stop it with Ctrl+C in its window. The **Gatekeeper** shortcut (or `"Gatekeeper Launcher.bat" launch`) does the same without showing the menu; it shows the menu only when Gatekeeper is not installed or set up yet. |
 
-The team settings (repository, branch, Azure DevOps organization and projects, application URLs, model) are at the top of the launcher; edit them before sharing it. Run from inside a Gatekeeper folder, the launcher manages that folder instead of cloning a new one.
+The team settings (repository, branch, Azure DevOps organization and projects, application URLs, model, agent switches) are in `$TeamSettings` at the top of the launcher. Run from inside a Gatekeeper folder, the launcher manages that folder instead of cloning a new one.
+
+**Changing team settings.** Edit `$TeamSettings` in the repository's launcher and push it; nobody needs a new copy of the `.bat`:
+
+- A copy outside the Gatekeeper folder only installs. Once Gatekeeper is there, it hands over to the folder's own launcher, which Update keeps current, and the shortcuts start that one.
+- Update (and Setup option **A**) appends the team settings a person's `.env` does not have yet, under a dated comment, after a backup that only they can read. A setting counts as present under either name (`GATEKEEPER_X` or its legacy alias `SM1_X`), even when empty. Values already in `.env` are never changed: the ones that differ from the team default are listed, so a person who set an agent switch to `off` keeps `off`.
+- Agent switches (`*_AGENT`, `*_VISION`) must be exactly `on` or `off`; with any other team value nothing is written.
+- Settings Gatekeeper no longer reads go into `$RetiredSettings` with a reason. Update then tells people they can delete that line; it never deletes anything.
 
 ## Gatekeeper command line
 
