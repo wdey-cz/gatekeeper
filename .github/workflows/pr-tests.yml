@@ -1,0 +1,147 @@
+# Runs Gatekeeper's automated tests on every pull request to Main (when it is opened, reopened or gets new commits) and keeps one
+# comment on the pull request up to date with the results. Everything runs offline against synthetic fixtures: no Azure DevOps,
+# Claude or application environment is contacted, and no secret is needed.
+name: Pull request tests
+
+on:
+  pull_request:
+    branches: [Main, main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Typecheck, unit and end-to-end tests
+    # The suites are developed and run on Windows (paths, Edge, the launcher), so CI uses the same platform.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RESULTS: test-results/ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install the Playwright browser for the UI tests
+        run: npx playwright install chromium
+
+      # Every check runs even when an earlier one fails, so the summary shows all of them; the last step fails the job.
+      - name: Typecheck
+        id: typecheck
+        continue-on-error: true
+        run: npm run typecheck
+
+      - name: Core unit tests
+        id: core
+        continue-on-error: true
+        run: node .github/scripts/run-node-tests.mjs gatekeeper:core:test ${{ env.RESULTS }}/core.xml
+
+      - name: Gatekeeper CLI tests
+        id: gatekeeper
+        continue-on-error: true
+        run: node .github/scripts/run-node-tests.mjs gatekeeper:test ${{ env.RESULTS }}/gatekeeper.xml
+
+      - name: ADO utility tests
+        id: ado
+        continue-on-error: true
+        run: node .github/scripts/run-node-tests.mjs ado:test ${{ env.RESULTS }}/ado.xml
+
+      - name: UI build
+        id: ui_build
+        continue-on-error: true
+        run: npm run gatekeeper:ui:build
+
+      - name: UI v2 build
+        id: ui2_build
+        continue-on-error: true
+        run: npm run gatekeeper:ui2:build
+
+      # Playwright is called directly (same config files as the npm scripts sm1:ui:test and sm1:ui2:test), because PowerShell
+      # does not pass "--" on to npm, so "npm run ... -- --reporter" would not reach Playwright.
+      - name: UI end-to-end tests
+        id: ui_e2e
+        continue-on-error: true
+        env:
+          PLAYWRIGHT_JUNIT_OUTPUT_NAME: ${{ env.RESULTS }}/ui-e2e.xml
+        run: npx playwright test --config playwright.ui.config.ts --reporter=list,junit
+
+      - name: UI v2 end-to-end tests
+        id: ui2_e2e
+        continue-on-error: true
+        env:
+          PLAYWRIGHT_JUNIT_OUTPUT_NAME: ${{ env.RESULTS }}/ui2-e2e.xml
+        run: npx playwright test --config playwright.ui2.config.ts --reporter=list,junit
+
+      - name: Build the test summary
+        if: always()
+        env:
+          OUTCOME_TYPECHECK: ${{ steps.typecheck.outcome }}
+          OUTCOME_CORE: ${{ steps.core.outcome }}
+          OUTCOME_GATEKEEPER: ${{ steps.gatekeeper.outcome }}
+          OUTCOME_ADO: ${{ steps.ado.outcome }}
+          OUTCOME_UI_BUILD: ${{ steps.ui_build.outcome }}
+          OUTCOME_UI2_BUILD: ${{ steps.ui2_build.outcome }}
+          OUTCOME_UI_E2E: ${{ steps.ui_e2e.outcome }}
+          OUTCOME_UI2_E2E: ${{ steps.ui2_e2e.outcome }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/test-summary.mjs ${{ env.RESULTS }} ${{ env.RESULTS }}/summary.md
+
+      # One comment per pull request, edited on every run. Pull requests from forks get a read-only token, so they only get the
+      # run summary (on the workflow run page), not a comment.
+      - name: Comment the summary on the pull request
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        env:
+          SUMMARY_FILE: ${{ env.RESULTS }}/summary.md
+        with:
+          script: |
+            const fs = require('fs');
+            const file = process.env.SUMMARY_FILE;
+            if (!fs.existsSync(file)) { core.warning('No test summary was built, so no comment was made.'); return; }
+            const body = fs.readFileSync(file, 'utf8');
+            const marker = '<!-- gatekeeper-pr-tests -->';
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const mine = comments.find((c) => c.user?.type === 'Bot' && c.body?.includes(marker));
+            if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+
+      - name: Upload test results and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: |
+            test-results/
+            reports/sm1-ui-html/
+            reports/sm1-ui2-html/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Fail when a check failed
+        if: always()
+        env:
+          OUTCOMES: >-
+            ${{ steps.typecheck.outcome }} ${{ steps.core.outcome }} ${{ steps.gatekeeper.outcome }} ${{ steps.ado.outcome }}
+            ${{ steps.ui_build.outcome }} ${{ steps.ui2_build.outcome }} ${{ steps.ui_e2e.outcome }} ${{ steps.ui2_e2e.outcome }}
+        shell: pwsh
+        run: |
+          $bad = @($env:OUTCOMES -split '\s+' | Where-Object { $_ -and $_ -ne 'success' })
+          if ($bad.Count) { Write-Error "$($bad.Count) check(s) did not pass; see the summary."; exit 1 }
+          Write-Host 'All checks passed.'
