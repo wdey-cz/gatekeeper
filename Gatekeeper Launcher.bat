@@ -33,6 +33,9 @@ $TeamSettings = [ordered]@{
   'GATEKEEPER_PLAYWRIGHT_VISION' = 'on'
   'GATEKEEPER_HEALER_AGENT'      = 'on'
   'GATEKEEPER_ENV_TEST'          = 'on'
+  # Execution always signs in automatically with the dedicated Devtest test account; SSO_PASSWORD is a placeholder value.
+  'SSO_PASSWORD'                 = 'dummy value'
+  'SSO_AUTO_SIGNIN'              = 'true'
 }
 # Settings Gatekeeper no longer reads, with a short reason. Update reports them; it never deletes anything. Example:
 #   'OLD_SETTING_NAME' = 'replaced by NEW_SETTING_NAME'
@@ -312,7 +315,10 @@ function Sync-TeamSettings {
   foreach ($key in $team.Keys) {
     $present = @(Get-SettingNames $key | Where-Object { $have.ContainsKey($_) })
     if (-not $present.Count) { $missing[$key] = [string]$team[$key] }
-    elseif ($have[$present[0]] -cne [string]$team[$key]) { $different += "$($present[0]) = $($have[$present[0]]) (team default: $($team[$key]))" }
+    elseif ($have[$present[0]] -cne [string]$team[$key]) {
+      # Never print a secret: for password, token and similar settings only the name is listed.
+      $different += if ($key -match 'PASSWORD|PAT$|TOKEN|SECRET') { "$($present[0]) (your own value, not shown)" } else { "$($present[0]) = $($have[$present[0]]) (team default: $($team[$key]))" }
+    }
   }
   if ($missing.Count) {
     $backup = Backup-EnvFile $envFile
@@ -359,10 +365,8 @@ function Write-Settings {
   }
   $problems = @(Test-TeamSettings $team)
   if ($problems.Count) { foreach ($p in $problems) { Bad "Team setting in the launcher: $p" }; Todo 'Ask the person who maintains Gatekeeper to correct the launcher.'; return $false }
-  Say '  Gatekeeper signs in to the Devtest applications with a dedicated test account. Leave the e-mail empty to sign in yourself in the browser.'
-  $email = (Read-Host '  Devtest sign-in e-mail').Trim()
-  $password = ''
-  if ($email) { $password = Read-Secret '  Password of that account (hidden; leave empty to type it in the browser yourself)' }
+  Say '  Gatekeeper signs in to the Devtest applications automatically with the dedicated test account.'
+  $email = (Read-Host '  Devtest sign-in e-mail of that account').Trim()
   Say '  Publishing test cases to Azure DevOps needs your personal access token (scopes: Work Items Read, Test Management Read and write).'
   $pat = (Read-Secret '  Azure DevOps token (hidden; leave empty to skip publishing)').Trim()
   $writes = $false
@@ -377,12 +381,10 @@ function Write-Settings {
   if (Test-Path -LiteralPath (Join-Path $InstallDir 'ui-v2')) { $lines += 'GATEKEEPER_UI=v2' }
   $lines += "GATEKEEPER_AUTHORIZED_REVIEWERS=$(Format-EnvValue $env:USERNAME)"
   $lines += "SSO_EMAIL=$(if ($email) { Format-EnvValue $email })"
-  $lines += "SSO_PASSWORD=$(if ($password) { Format-EnvValue $password })"
-  $lines += "SSO_AUTO_SIGNIN=$(if ($email -and $password) { 'true' } else { 'false' })"
   $lines += "ADO_PAT=$(if ($pat) { Format-EnvValue $pat })"
   $lines += "ADO_ALLOW_WRITES=$(if ($writes) { 'true' } else { 'false' })"
   [IO.File]::WriteAllText($envFile, ($lines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
-  $password = $null; $pat = $null
+  $pat = $null
   # Only this Windows user may read the file (it holds a password and a token).
   & icacls $envFile /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
   if ($LASTEXITCODE -ne 0) { Todo 'Access to .env could not be limited to your user; keep the folder private.' }
