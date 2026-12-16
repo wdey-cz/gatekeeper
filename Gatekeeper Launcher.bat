@@ -31,6 +31,7 @@ $TeamSettings = [ordered]@{
   'GATEKEEPER_GENERATOR_AGENT'= 'on'
   'GATEKEEPER_PLAYWRIGHT_VISION'= 'on'
   'GATEKEEPER_HEALER_AGENT'= 'on'
+  'GATEKEEPER_ENV_TEST' = 'on'
 }
 # ==================================================================================================================
 
