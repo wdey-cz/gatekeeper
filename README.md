@@ -1,4 +1,4 @@
-# Gatekeeper: Agentic Quality Assurance Framework
+# Gatekeeper: Agentic Quality Assurance Framework.
 
 **Gatekeeper** (version 0.1.0) is an agentic quality assurance framework. It analyzes an Azure DevOps story, designs and reviews test cases, publishes approved cases, and executes approved plans in Microsoft Edge with AI assistance. Its first and only project is **SM1** (applications Orion and Compass). Gatekeeper is built on the repository's existing Playwright + Cucumber UI automation framework, described in the sections after this one, which is unchanged.
 
