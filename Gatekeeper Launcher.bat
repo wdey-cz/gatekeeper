@@ -122,6 +122,25 @@ function Install-Dependencies {
   Ok 'Components installed.'
   return $true
 }
+# A .bat file cannot have its own icon, so the Desktop and Start menu get a "Gatekeeper" shortcut to this launcher with the Gatekeeper icon.
+# It starts through cmd.exe so that Windows allows pinning it to the taskbar.
+function Set-Shortcuts {
+  $icon = Join-Path $InstallDir 'ui\assets\Gatekeeper.ico'
+  try {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
+      if (-not $folder) { continue }
+      $link = $shell.CreateShortcut((Join-Path $folder 'Gatekeeper.lnk'))
+      $link.TargetPath = $env:ComSpec
+      $link.Arguments = '/c ""' + $env:GK_LAUNCHER + '""'
+      $link.WorkingDirectory = $Here
+      $link.Description = 'Gatekeeper: install, update, set up and launch'
+      if (Test-Path -LiteralPath $icon) { $link.IconLocation = "$icon,0" }
+      $link.Save()
+    }
+    Ok 'Gatekeeper shortcuts are on the Desktop and in the Start menu (right-click one to pin it to the taskbar).'
+  } catch { Todo "The Gatekeeper shortcuts could not be created ($($_.Exception.Message)). Start this launcher directly instead." }
+}
 
 # ------------------------------------------------------------------------------------------------ 1. Install
 
@@ -157,6 +176,7 @@ function Invoke-Install {
     Ok "Gatekeeper downloaded to $InstallDir"
   }
   if (-not (Install-Dependencies)) { return }
+  Set-Shortcuts
   Say ''
   if (-not (Get-State).Configured -and (Ask-YesNo 'Run First-time setup now?' $true)) { Invoke-Setup }
 }
@@ -178,6 +198,7 @@ function Invoke-Update {
   & $git -C $InstallDir pull --ff-only
   if ($LASTEXITCODE -ne 0) { Bad 'The update could not be downloaded (see the messages above). Nothing else was changed.'; return }
   Ok 'Latest version downloaded.'
+  Set-Shortcuts
   if (Install-Dependencies) { Invoke-Doctor }
 }
 
