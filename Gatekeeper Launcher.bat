@@ -4,8 +4,7 @@ setlocal
 set "GK_LAUNCHER=%~f0"
 set "GK_LAUNCHER_ACTION=%~1"
 title Gatekeeper Launcher
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:GK_LAUNCHER)))"
-exit /b %ERRORLEVEL%
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:GK_LAUNCHER)))" & exit /b
 #>
 
 # Gatekeeper Launcher: install, update, set up and start Gatekeeper on this Windows computer.
@@ -13,24 +12,30 @@ exit /b %ERRORLEVEL%
 # It never shows or logs a password or token. Your personal settings are written only to Gatekeeper's .env.
 
 # ======================= Team settings: edit before sharing the launcher (no secrets here) =======================
+# The copy inside the Gatekeeper folder is the one that counts: other copies hand over to it, and Update adds new team settings
+# to everyone's .env without changing values that are already there.
 $Team = @{
   RepoUrl    = 'https://github.com/wdey-cz/gatekeeper.git'
   Branch     = 'Main'
   FolderName = 'gatekeeper'
 }
 $TeamSettings = [ordered]@{
-  'ADO_ORG'                  = 'vatica'
-  'ADO_PROJECTS'             = 'Sandbox,Portfolio'
-  'DEVTEST_ORION'            = 'https://devtest.cozeva.com/orion/queue'
-  'DEVTEST_COMPASS'          = 'https://devtest.cozeva.com/compass/ui/main'
-  'QASTAGE_ORION'            = 'https://qastage.cozeva.com/orion/queue'
-  'QASTAGE_COMPASS'          = 'https://qastage.cozeva.com/compass/ui/main'
-  'GATEKEEPER_MODEL'         = 'opus'
-  'GATEKEEPER_EXECUTION_ENV' = 'devtest'
-  'SM1_PLANNER_AGENT'        =  'on'
-  'GATEKEEPER_GENERATOR_AGENT'= 'on'
-  'GATEKEEPER_PLAYWRIGHT_VISION'= 'on'
-  'GATEKEEPER_HEALER_AGENT'= 'on'
+  'ADO_ORG'                      = 'vatica'
+  'ADO_PROJECTS'                 = 'Sandbox,Portfolio'
+  'DEVTEST_ORION'                = 'https://devtest.cozeva.com/orion/queue'
+  'DEVTEST_COMPASS'              = 'https://devtest.cozeva.com/compass/ui/main'
+  'QASTAGE_ORION'                = 'https://qastage.cozeva.com/orion/queue'
+  'QASTAGE_COMPASS'              = 'https://qastage.cozeva.com/compass/ui/main'
+  'GATEKEEPER_MODEL'             = 'opus'
+  'GATEKEEPER_EXECUTION_ENV'     = 'devtest'
+  'SM1_PLANNER_AGENT'            = 'on'
+  'GATEKEEPER_GENERATOR_AGENT'   = 'on'
+  'GATEKEEPER_PLAYWRIGHT_VISION' = 'on'
+  'GATEKEEPER_HEALER_AGENT'      = 'on'
+}
+# Settings Gatekeeper no longer reads, with a short reason. Update reports them; it never deletes anything. Example:
+#   'OLD_SETTING_NAME' = 'replaced by NEW_SETTING_NAME'
+$RetiredSettings = [ordered]@{
 }
 # ==================================================================================================================
 
@@ -42,6 +47,16 @@ function Test-GatekeeperRepo([string]$dir) {
 }
 # Used from inside a Gatekeeper folder, it manages that folder; otherwise it installs into a subfolder next to itself.
 $InstallDir = if (Test-GatekeeperRepo $Here) { $Here } else { Join-Path $Here $Team.FolderName }
+$RepoLauncher = Join-Path $InstallDir 'Gatekeeper Launcher.bat'
+
+# A copy outside the Gatekeeper folder only installs; once Gatekeeper is there, the folder's own launcher (kept current by Update) takes over.
+if ($env:GK_LAUNCHER_HANDOVER -ne '1' -and (Test-GatekeeperRepo $InstallDir) -and (Test-Path -LiteralPath $RepoLauncher) -and
+    [IO.Path]::GetFullPath($RepoLauncher) -ne [IO.Path]::GetFullPath($env:GK_LAUNCHER)) {
+  $env:GK_LAUNCHER_HANDOVER = '1'
+  $env:GK_LAUNCHER = $RepoLauncher
+  & ([ScriptBlock]::Create([IO.File]::ReadAllText($RepoLauncher)))
+  return
+}
 
 # ------------------------------------------------------------------------------------------------ small helpers
 
@@ -138,13 +153,15 @@ function Set-Shortcuts {
     @{ Folder = $programs; Name = 'Gatekeeper Launcher'; Action = ''; Description = 'Gatekeeper: install, update and set up' }
   )
   try {
+    # The shortcuts start the Gatekeeper folder's own launcher (kept current by Update), or this one before Gatekeeper is installed.
+    $target = if (Test-Path -LiteralPath $RepoLauncher) { $RepoLauncher } else { $env:GK_LAUNCHER }
     $shell = New-Object -ComObject WScript.Shell
     foreach ($l in $links) {
       if (-not $l.Folder) { continue }
       $link = $shell.CreateShortcut((Join-Path $l.Folder "$($l.Name).lnk"))
       $link.TargetPath = $env:ComSpec
-      $link.Arguments = '/c ""' + $env:GK_LAUNCHER + '"' + $l.Action + '"'
-      $link.WorkingDirectory = $Here
+      $link.Arguments = '/c ""' + $target + '"' + $l.Action + '"'
+      $link.WorkingDirectory = Split-Path -Parent $target
       $link.Description = $l.Description
       if (Test-Path -LiteralPath $icon) { $link.IconLocation = "$icon,0" }
       $link.Save()
@@ -209,6 +226,8 @@ function Invoke-Update {
   & $git -C $InstallDir pull --ff-only
   if ($LASTEXITCODE -ne 0) { Bad 'The update could not be downloaded (see the messages above). Nothing else was changed.'; return }
   Ok 'Latest version downloaded.'
+  # The team settings are read from the launcher that was just downloaded, not from this running copy.
+  try { Sync-TeamSettings } catch { Bad "Your settings could not be updated: $($_.Exception.Message)" }
   Set-Shortcuts
   if (Install-Dependencies) { Invoke-Doctor }
 }
@@ -228,6 +247,90 @@ function Format-EnvValue([string]$value) {
   if (-not $value.Contains('"') -and -not $value.Contains('\n')) { return '"' + $value + '"' }
   throw 'A value contains single quotes, double quotes and backticks together, which the settings file cannot hold.'
 }
+# GATEKEEPER_X and its legacy alias SM1_X are one setting (src/gatekeeper/env.ts), so either name counts as present.
+function Get-SettingNames([string]$key) {
+  if ($key -like 'GATEKEEPER_*') { return @($key, ('SM1_' + $key.Substring(11))) }
+  if ($key -like 'SM1_*') { return @($key, ('GATEKEEPER_' + $key.Substring(4))) }
+  return @($key)
+}
+# The names and values in a .env file, read the way dotenv reads them (quoted values literally, unquoted ones up to a # comment).
+function Read-EnvValues([string]$file) {
+  $values = @{}
+  foreach ($line in [IO.File]::ReadAllLines($file)) {
+    if ($line -notmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$') { continue }
+    $name = $Matches[1]; $value = $Matches[2].Trim()
+    if ($value -match '^''([^'']*)''' -or $value -match '^"([^"]*)"' -or $value -match '^`([^`]*)`') { $value = $Matches[1] }
+    else { $value = ($value -replace '#.*$', '').Trim() }
+    $values[$name] = $value
+  }
+  return $values
+}
+# A team setting block ($TeamSettings, $RetiredSettings) from the Gatekeeper folder's launcher, which Update keeps current; this copy's
+# block when there is none. After an Update, that is the newly downloaded version, not the one running.
+function Get-LauncherBlock([string]$variable, $fallback) {
+  if (-not (Test-Path -LiteralPath $RepoLauncher)) { return $fallback }
+  try {
+    $ast = [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($RepoLauncher), [ref]$null, [ref]$null)
+    $assign = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $variable }, $false)
+    if ($assign) { $block = & ([ScriptBlock]::Create($assign.Right.Extent.Text)); if ($block -is [Collections.IDictionary]) { return $block } }
+  } catch { }
+  return $fallback
+}
+# The agent switches must be exactly on or off (Gatekeeper refuses to start otherwise); no value may span lines.
+function Test-TeamSettings($settings) {
+  $problems = @()
+  foreach ($key in $settings.Keys) {
+    $value = [string]$settings[$key]
+    if ($value -match "[`r`n]") { $problems += "$key contains a line break" }
+    elseif ($key -match '_(AGENT|VISION)$' -and $value -cnotin @('on', 'off')) { $problems += "$key must be on or off (it is ""$value"")" }
+  }
+  return $problems
+}
+# A copy of .env that, like .env itself, only this Windows user can read (it holds a password and a token).
+function Backup-EnvFile([string]$envFile) {
+  $backup = "$envFile.backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+  Copy-Item -LiteralPath $envFile -Destination $backup
+  & icacls $backup /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+  return $backup
+}
+# Adds the team settings that .env does not have under either name, after a backup. Values already in .env (team or personal,
+# including the password and token) are never changed; the ones that differ from the team default are listed by name and value.
+function Sync-TeamSettings {
+  $envFile = Join-Path $InstallDir '.env'
+  if (-not (Test-Path -LiteralPath $envFile)) { return }
+  $team = Get-LauncherBlock '$TeamSettings' $TeamSettings
+  $retired = Get-LauncherBlock '$RetiredSettings' $RetiredSettings
+  $problems = @(Test-TeamSettings $team)
+  if ($problems.Count) {
+    foreach ($p in $problems) { Bad "Team setting in the launcher: $p" }
+    Todo 'Your settings were not changed. Ask the person who maintains Gatekeeper to correct the launcher.'
+    return
+  }
+  $have = Read-EnvValues $envFile
+  $missing = [ordered]@{}; $different = @()
+  foreach ($key in $team.Keys) {
+    $present = @(Get-SettingNames $key | Where-Object { $have.ContainsKey($_) })
+    if (-not $present.Count) { $missing[$key] = [string]$team[$key] }
+    elseif ($have[$present[0]] -cne [string]$team[$key]) { $different += "$($present[0]) = $($have[$present[0]]) (team default: $($team[$key]))" }
+  }
+  if ($missing.Count) {
+    $backup = Backup-EnvFile $envFile
+    $text = [IO.File]::ReadAllText($envFile)
+    $nl = if ($text.Contains("`n") -and -not $text.Contains("`r`n")) { "`n" } else { "`r`n" }
+    $block = if ($text.Length -and -not $text.EndsWith("`n")) { $nl } else { '' }
+    $block += "$nl# Added by the Gatekeeper Launcher on $(Get-Date -Format 'yyyy-MM-dd HH:mm'): team settings that are new since this file was created.$nl"
+    foreach ($key in $missing.Keys) { $block += "$key=$(Format-EnvValue $missing[$key])$nl" }
+    [IO.File]::AppendAllText($envFile, $block, (New-Object Text.UTF8Encoding $false))
+    Ok "New team settings added to your .env: $($missing.Keys -join ', ') (backup: $backup)"
+  } else { Ok 'Your .env already has every team setting.' }
+  if ($different.Count) {
+    Say '  Kept as you have them (different from the team default; change them in .env if you want the default):'
+    foreach ($d in $different) { Say "    $d" }
+  }
+  foreach ($name in $retired.Keys) {
+    foreach ($n in (Get-SettingNames $name)) { if ($have.ContainsKey($n)) { Todo "$n in your .env is no longer used ($($retired[$name])); you can delete that line." } }
+  }
+}
 function Get-ClaudeStatus([string]$claude) {
   $raw = & $claude auth status 2>$null | Out-String
   try { return ($raw | ConvertFrom-Json) } catch { return $null }
@@ -242,12 +345,19 @@ function Get-AdoConnector([string]$claude) {
 }
 function Write-Settings {
   $envFile = Join-Path $InstallDir '.env'
+  $team = Get-LauncherBlock '$TeamSettings' $TeamSettings
   if (Test-Path -LiteralPath $envFile) {
-    if (-not (Ask-YesNo 'Your settings file (.env) already exists. Create it again? (the current one is kept as a backup)' $false)) { Ok 'Settings kept as they are.'; return $true }
-    $backup = "$envFile.backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-    Copy-Item -LiteralPath $envFile -Destination $backup
-    Ok "Backup: $backup"
+    Say '  Your settings file (.env) already exists.'
+    Say '    A. Add the new team settings only; everything you have stays as it is (recommended)'
+    Say '    R. Create it again (you type the e-mail, password and token again; the current file is kept as a backup)'
+    Say '    K. Keep it as it is'
+    $choice = (Read-Host '  Choose A, R or K [A]').Trim().ToUpper()
+    if ($choice -eq 'K') { Ok 'Settings kept as they are.'; return $true }
+    if ($choice -ne 'R') { Sync-TeamSettings; return $true }
+    Ok "Backup: $(Backup-EnvFile $envFile)"
   }
+  $problems = @(Test-TeamSettings $team)
+  if ($problems.Count) { foreach ($p in $problems) { Bad "Team setting in the launcher: $p" }; Todo 'Ask the person who maintains Gatekeeper to correct the launcher.'; return $false }
   Say '  Gatekeeper signs in to the Devtest applications with a dedicated test account. Leave the e-mail empty to sign in yourself in the browser.'
   $email = (Read-Host '  Devtest sign-in e-mail').Trim()
   $password = ''
@@ -262,7 +372,7 @@ function Write-Settings {
     '# Personal: keep this file private. All available settings are explained in .env.example. Check with: gatekeeper doctor',
     ''
   )
-  foreach ($key in $TeamSettings.Keys) { $lines += "$key=$(Format-EnvValue $TeamSettings[$key])" }
+  foreach ($key in $team.Keys) { $lines += "$key=$(Format-EnvValue $team[$key])" }
   if (Test-Path -LiteralPath (Join-Path $InstallDir 'ui-v2')) { $lines += 'GATEKEEPER_UI=v2' }
   $lines += "GATEKEEPER_AUTHORIZED_REVIEWERS=$(Format-EnvValue $env:USERNAME)"
   $lines += "SSO_EMAIL=$(if ($email) { Format-EnvValue $email })"
