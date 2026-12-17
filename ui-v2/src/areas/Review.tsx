@@ -51,6 +51,37 @@ function Steps({ c }: { c: WorkingCase['case'] }) {
   );
 }
 
+interface ExistingSteps { id: number; label: string; title: string | null; steps: Array<{ action: string; expectedResult: string }>; problem: string | null }
+
+/**
+ * A reuse case has no steps of its own: it refers to an existing Azure DevOps case. The steps come read-only from the run's harvested dossier
+ * (GET …/workspace/existing-steps); nothing is copied into the case, so its content, hash and approval are unchanged.
+ */
+function ReusedSteps({ ws, wc }: { ws: WS; wc: WorkingCase }) {
+  const [items, setItems] = useState<ExistingSteps[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    setItems(null); setFailed(false);
+    get<{ cases: Record<string, ExistingSteps[]> }>(`${ws.base}/workspace/existing-steps`).then((r) => { if (live) setItems(r.cases[wc.localCaseId] ?? []); }).catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, [ws.base, wc.localCaseId]);
+  if (failed) return <Notice kind="warn">The steps of the reused Azure DevOps case could not be loaded.</Notice>;
+  if (!items) return <p className="muted small">Loading the reused steps…</p>;
+  if (items.length === 0) return <Notice kind="warn">This case reuses an existing case, but names none.</Notice>;
+  return (
+    <div className="stack" data-testid="reused-steps">
+      {items.map((it) => (
+        <div key={it.id}>
+          <p className="small"><Badge kind="info">{it.label}</Badge>{it.title ? <> {it.title}</> : null} <span className="muted">(read-only; the steps belong to the existing case)</span></p>
+          {it.problem && <Notice kind="warn">Incomplete: {it.problem}.</Notice>}
+          <Steps c={{ steps: it.steps } as WorkingCase['case']} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function Editor({ ws, wc, onDone }: { ws: WS; wc: WorkingCase; onDone: () => void }) {
   const c = wc.case;
   const [title, setTitle] = useState(c.title);
@@ -125,7 +156,7 @@ function CaseDetail({ ws, wc, review, onAnswer, ops }: { ws: WS; wc: WorkingCase
       <div className="facts-row small muted">Priority {PRIORITY[c.priority] ?? c.priority} · {c.category} · {c.functionalArea ?? c.product} · covers {c.requirementIds.concat(c.scenarioIds).join(', ') || 'no requirement recorded'}</div>
       {c.preconditions.length > 0 && <div><strong>Preconditions</strong><ul>{c.preconditions.map((p, i) => <li key={i}>{p}</li>)}</ul></div>}
       {c.testData.length > 0 && <div><strong>Test data</strong><ul>{c.testData.map((t, i) => <li key={i}>{t.name}{t.description ? `: ${t.description}` : ''}</li>)}</ul></div>}
-      <div><strong>Steps and expected results</strong><Steps c={c} /></div>
+      <div><strong>Steps and expected results</strong>{c.disposition === 'reuse' && c.steps.length === 0 ? <ReusedSteps ws={ws} wc={wc} /> : <Steps c={c} />}</div>
       {c.blockers.length > 0 && <Notice kind="warn">Blockers: {c.blockers.join('; ')}</Notice>}
       <AssumptionWarning wc={wc} review={review} onAnswer={onAnswer} ops={ops} />
       {wc.exclusion && <Notice kind="bad">Rejected: {wc.exclusion.reason}</Notice>}
@@ -152,7 +183,7 @@ function CaseDetail({ ws, wc, review, onAnswer, ops }: { ws: WS; wc: WorkingCase
   );
 }
 
-interface ExportSummary { included: string[]; skipped: Array<{ localCaseId: string; reason: string }>; notApproved: number }
+interface ExportSummary { included: string[]; skipped: Array<{ localCaseId: string; reason: string }>; notApproved: number; existingUpdates?: Array<{ localCaseId: string; adoTestCaseId: number; kind: 'reuse' | 'extend' }> }
 
 /** What a case warning needs to link a dependency to an assumption (the Review page's shared view and its base URL). */
 export interface AssumptionOps { base: string; onView: (v: ReviewView) => void; onReload: () => Promise<void> }
@@ -256,7 +287,10 @@ function ExportCases({ storyId, runId, revision }: { storyId: number; runId: str
           <ul className="small">{sum.skipped.map((k) => <li key={k.localCaseId}><strong>{k.localCaseId}</strong> · {k.reason}</li>)}</ul>
         </details>
       )}
-      <p className="muted small">Approved cases with disposition new only. A case imported by hand is outside Gatekeeper's publication controls. The layout follows Microsoft's CSV import and has not been verified against a live import.</p>
+      {sum && (sum.existingUpdates?.length ?? 0) > 0 && (
+        <Notice kind="warn"><span data-testid="export-updates">{sum.existingUpdates!.length} row group{sum.existingUpdates!.length === 1 ? '' : 's'} in this file carry the ID of an existing Azure DevOps case ({sum.existingUpdates!.map((u) => `${u.localCaseId} → #${u.adoTestCaseId} (${u.kind})`).join(', ')}). Per Microsoft's documentation an import with an ID updates that case and replaces all of its steps. Try the file on a copy of the plan first.</span></Notice>
+      )}
+      <p className="muted small">Approved new cases create new test cases; reuse and extend cases are written with the ID of the existing case. A case imported by hand is outside Gatekeeper's publication controls. The layout follows Microsoft's CSV import and has not been verified against a live import.</p>
     </div>
   );
 }
