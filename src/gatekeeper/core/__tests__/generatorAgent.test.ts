@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFil
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { GENERATOR_AGENT_NAME, GENERATOR_MCP_TOOLS, GENERATOR_WITHHELD_TOOLS, buildGeneratorBatches, checkGeneratorTurn, runGeneratorAgent, type GeneratorAgentRequest } from '../execute/generatorAgent';
+import { GENERATOR_AGENT_NAME, GENERATOR_MCP_TOOLS, GENERATOR_WITHHELD_TOOLS, buildGeneratorBatches, checkGeneratorRepair, checkGeneratorTurn, runGeneratorAgent, type GeneratorAgentRequest } from '../execute/generatorAgent';
 import { buildClaudeArgs, type ClaudeRunRequest } from '../runtime/claude';
 import { StreamCollector } from '../runtime/stream';
 import { outcome } from './fixtures/fakeClaude';
@@ -35,6 +35,23 @@ describe('checkGeneratorTurn', () => {
   });
 });
 
+describe('checkGeneratorRepair', () => {
+  it('lets the repair edit, split or remove files, as long as every case keeps a test or an omission and earlier omissions stay', () => {
+    const before = snap({ 'a.spec.ts': specFor('TC-001') + specFor('TC-002') }, [{ caseId: 'TC-003', reason: 'r' }]);
+    assert.equal(checkGeneratorRepair(before, snap({ 'a.spec.ts': specFor('TC-001') + '// fixed\n', 'b.spec.ts': specFor('TC-002') }, before.omissions), ['TC-001', 'TC-002', 'TC-003']), null);
+    assert.equal(checkGeneratorRepair(before, snap({ 'a.spec.ts': specFor('TC-001') }, [...before.omissions, { caseId: 'TC-002', reason: 'cannot be fixed' }]), ['TC-001', 'TC-002', 'TC-003']), null);
+  });
+
+  it('refuses a case left without a test or omission, a removed earlier omission, a foreign case and a case with both', () => {
+    const before = snap({ 'a.spec.ts': specFor('TC-001') }, [{ caseId: 'TC-002', reason: 'r' }]);
+    const ids = ['TC-001', 'TC-002'];
+    assert.match(String(checkGeneratorRepair(before, snap({}, before.omissions), ids)), /no test and no omission reason for TC-001/);
+    assert.match(String(checkGeneratorRepair(before, snap({ 'a.spec.ts': specFor('TC-001') }, []), ids)), /earlier omission was changed or removed/);
+    assert.match(String(checkGeneratorRepair(before, snap({ 'a.spec.ts': specFor('TC-001') + specFor('TC-009') }, before.omissions), ids)), /not for an approved case/);
+    assert.match(String(checkGeneratorRepair(before, snap({ 'a.spec.ts': specFor('TC-001') }, [...before.omissions, { caseId: 'TC-001', reason: 'x' }]), ids)), /both a test and an omission/);
+  });
+});
+
 describe('buildGeneratorBatches', () => {
   it('splits the approved cases in order, three per batch, and gives a batch only its own data', () => {
     const b = buildGeneratorBatches(cases, testData);
@@ -47,7 +64,7 @@ describe('buildGeneratorBatches', () => {
 describe('runGeneratorAgent', () => {
   const run = async (fake: (r: ClaudeRunRequest, turn: number, ws: string) => void, over: Partial<GeneratorAgentRequest> = {}) => {
     const attemptDir = path.join(mkdtempSync(path.join(os.tmpdir(), 'gk-generator-agent-')), 'attempt');
-    const seen: { req: ClaudeRunRequest | null; ws: string; files: string[]; input: string[]; policy: string } = { req: null, ws: '', files: [], input: [], policy: '' };
+    const seen: { req: ClaudeRunRequest | null; ws: string; files: string[]; input: string[]; policy: string; messages: string[] } = { req: null, ws: '', files: [], input: [], policy: '', messages: [] };
     const result = await runGeneratorAgent({
       bcfg: bcfg as never, startUrl: ORION, attemptDir, storyId: 1, runId: '20261212T140246Z-ba2bcc', executionId: 'ES20261214T130156Z-3b3c73', caseIds: cases.map((c) => c.localCaseId),
       approvedCases: cases, testData, inputs: { 'story.json': { storyId: 1 } }, textInputs: { 'plan.md': '# plan\n', 'features/widgets.feature': 'Feature: W\n' }, suppliedValues: ['VCC-4711'], ...over,
@@ -62,6 +79,7 @@ describe('runGeneratorAgent', () => {
           const step = req.conversation!.next({ isError: false, subtype: 'success' } as never, turn);
           if ('abort' in step) return outcome(null, { ok: false, kind: 'guard-violation', message: `Run aborted: ${step.abort}.` });
           if ('done' in step) return outcome(null);
+          if ('message' in step) seen.messages.push(String(step.message));
         }
       },
     });
@@ -101,6 +119,54 @@ describe('runGeneratorAgent', () => {
     assert.ok(String(policy.generatedDir).endsWith('generated') && String(policy.omissionsFile).endsWith('omissions.json'));
     assert.ok(String(policy.scopeText).includes('case tc-001') && String(policy.scopeText).includes('case tc-004'), 'the policy carries the approved scope text of every batch');
     assert.ok(!seen.policy.includes('VCC-4711'), 'the policy holds hashes, not values');
+  });
+
+  it('gives one repair turn with the review problems after the last batch, and uses the corrected files', async () => {
+    const looped = (id: string): string => specFor(id).replace(`'${id}.S1'`, `['${id}.S1'][0]`);
+    const reviews: string[][] = [];
+    const review = (out: { files: Array<{ path: string; content: string }> }) => {
+      const issues = out.files.filter((f) => f.content.includes('][0]')).map((f) => `${f.path}: gk.verify needs the case ID and the expected-result ID as plain string literals`);
+      reviews.push(issues);
+      return issues;
+    };
+    const { result, seen } = await run((_r, turn, ws) => {
+      if (turn === 0) writeGen(ws, 'a.spec.ts', specFor('TC-001') + specFor('TC-002') + specFor('TC-003'));
+      else if (turn === 1) writeGen(ws, 'b.spec.ts', looped('TC-004'));
+      else writeGen(ws, 'b.spec.ts', specFor('TC-004')); // the repair turn edits an earlier file
+    }, { review });
+    assert.equal(result.ok, true, JSON.stringify(result.failure));
+    assert.deepEqual(reviews, [['b.spec.ts: gk.verify needs the case ID and the expected-result ID as plain string literals']], 'reviewed once, after the last batch');
+    assert.equal(seen.messages.length, 2, 'batch 2, then the one repair turn');
+    assert.match(seen.messages[1], /would refuse them for these reasons:\n- b\.spec\.ts: gk\.verify needs the case ID/);
+    assert.match(seen.messages[1], /never put gk\.verify in a loop/);
+    assert.deepEqual(result.repair, { issues: reviews[0], applied: true, problem: null });
+    assert.equal(result.files.find((f) => f.path === 'b.spec.ts')?.content, specFor('TC-004'));
+    assert.equal(seen.req!.timeoutMs, 3 * 60_000, 'two batches plus the repair turn');
+    assert.equal(seen.req!.maxBudgetUsd, 3);
+  });
+
+  it('keeps the files from before the repair turn when the repair breaks the structure', async () => {
+    const before = specFor('TC-004') + '// first version\n';
+    const { result } = await run((_r, turn, ws) => {
+      if (turn === 0) writeGen(ws, 'a.spec.ts', specFor('TC-001') + specFor('TC-002') + specFor('TC-003'));
+      else if (turn === 1) writeGen(ws, 'b.spec.ts', before);
+      else writeGen(ws, 'b.spec.ts', '// the test was deleted and no omission was added\n');
+    }, { review: () => ['b.spec.ts: a problem'] });
+    assert.equal(result.ok, true);
+    assert.equal(result.repair?.applied, false);
+    assert.match(result.repair?.problem ?? '', /no test and no omission reason for TC-004/);
+    assert.equal(result.files.find((f) => f.path === 'b.spec.ts')?.content, before, 'the pre-repair file is the result; validation then refuses it as before');
+  });
+
+  it('has no repair turn when the review finds nothing, or when no review is given', async () => {
+    const write = (_r: ClaudeRunRequest, turn: number, ws: string) => { if (turn === 0) writeGen(ws, 'a.spec.ts', specFor('TC-001') + specFor('TC-002') + specFor('TC-003')); else writeGen(ws, 'b.spec.ts', specFor('TC-004')); };
+    const clean = await run(write, { review: () => [] });
+    assert.equal(clean.result.repair, null);
+    assert.equal(clean.seen.messages.length, 1);
+    assert.equal(clean.seen.req!.timeoutMs, 3 * 60_000, 'the repair turn is budgeted when a review is given');
+    const none = await run(write);
+    assert.equal(none.result.repair, null);
+    assert.equal(none.seen.req!.timeoutMs, 2 * 60_000);
   });
 
   it('stops at the first batch that fails its check and returns what exists, naming the problem', async () => {

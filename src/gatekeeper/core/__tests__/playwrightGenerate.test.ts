@@ -304,6 +304,25 @@ describe('Generate: with the standalone Generator agent', () => {
     assert.ok(!('instructions.json' in b.seen.reqs[0].inputs));
   });
 
+  it('reviews the agent\'s finished files with the same validation, so the agent can repair them once, and logs the repair', async () => {
+    const s = await setup();
+    const good = both(s);
+    const computed = good.map((f) => ({ ...f, content: f.content.replace(/'(TC-001\.S\d+)'/, "['$1'][0]") }));
+    assert.notDeepEqual(computed, good, 'the test file has a gk.verify to break');
+    const testsOf = (files: Array<{ path: string; content: string }>) => files.flatMap((f) => scanSpec(f.content).map((t) => ({ file: f.path, name: t.title, caseIds: [t.caseId], dataNames: [] as string[] })));
+    const reviewed: string[][] = [];
+    const { gen } = withAgent(s, async (req) => {
+      reviewed.push(req.review({ files: computed, tests: testsOf(computed), omissions: [] }));
+      reviewed.push(req.review({ files: good, tests: testsOf(good), omissions: [] }));
+      return agentResult(s, { repair: { issues: reviewed[0], applied: true, problem: null } });
+    });
+    const r = await generate(s, gen);
+    assert.equal(r.status, 'succeeded', JSON.stringify(r));
+    assert.ok(reviewed[0].some((i) => /gk\.verify needs the case ID and the expected-result ID as plain string literals/.test(i)), JSON.stringify(reviewed[0]));
+    assert.deepEqual(reviewed[1], [], 'files the final validation accepts have no problems');
+    assert.ok(s.logs.some((l) => /Validation found \d+ problem\(s\) in the agent's tests; it had one turn to fix them: its corrected files are validated now/.test(l)));
+  });
+
   it('refuses the agent\'s files when validation fails and stores nothing, with no fallback', async () => {
     const s = await setup();
     const bad = [{ path: 'widgets.spec.ts', content: spec(s.plan, ['TC-001', 'TC-002']).replace("await page.goto(process.env.GK_URL_ORION ?? '');", "await page.goto('https://example.com/');") }];

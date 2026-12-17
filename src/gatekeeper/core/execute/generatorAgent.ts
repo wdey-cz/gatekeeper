@@ -100,7 +100,15 @@ export interface GeneratorAgentRequest {
   onProgress?: ClaudeRunRequest['onProgress'];
   /** Receives the session's own trace once it has ended: tool calls in order, then the guard decisions. A throwing callback is ignored. */
   trace?: (entry: PlannerTraceEntry) => void;
+  /**
+   * The backend's validation of the finished output (the same check that later decides whether the tests are stored). When it reports problems
+   * after the last batch, the agent gets ONE repair turn in the same session with those problems; nothing else is retried.
+   */
+  review?: (output: Pick<GeneratorAgentResult, 'files' | 'tests' | 'omissions'>) => readonly string[];
 }
+
+/** What happened in the repair turn. `applied`: the repaired files are the result; otherwise the files from before the repair are. */
+export interface GeneratorRepair { issues: string[]; applied: boolean; problem: string | null }
 
 export interface GeneratorAgentResult {
   ok: boolean;
@@ -118,6 +126,8 @@ export interface GeneratorAgentResult {
   toolCalls: number;
   guard: { allowed: number; denied: number; denials: string[] };
   batches: { total: number; completed: number; failed: number | null };
+  /** Null when no repair turn was needed (or no review was given). */
+  repair?: GeneratorRepair | null;
 }
 
 export interface GeneratorAgentDeps {
@@ -166,6 +176,47 @@ export function generatorBatchMessage(index: number, total: number, batch: Gener
     'For each case of this batch with no test, add an entry to omissions.json (read it first and keep every earlier entry).',
     'When this batch is written, stop and reply with one short sentence. Do not continue to the next batch.',
   ].join('\n');
+}
+
+/** At most this many problems are listed in the repair turn (the rest are summarized by count). */
+const REPAIR_ISSUES_LISTED = 30;
+
+/** The one repair turn after the last batch: the backend's validation problems and how to fix them. */
+export function generatorRepairMessage(issues: readonly string[]): string {
+  const listed = issues.slice(0, REPAIR_ISSUES_LISTED).map((i) => `- ${i.replace(/\s+/g, ' ').slice(0, 400)}`);
+  if (issues.length > REPAIR_ISSUES_LISTED) listed.push(`- … and ${issues.length - REPAIR_ISSUES_LISTED} more of the same kinds`);
+  return [
+    'All batches are written. Gatekeeper validated the spec files and would refuse them for these reasons:',
+    ...listed,
+    'This is your one chance to fix them; there is no further turn. Edit the spec files in generated/ to fix exactly these problems:',
+    '- Write every gk.verify as its own statement in the test body, with both IDs typed out as plain string literals, for example await gk.verify(page, "TC-007", "TC-007.S2", async () => { await expect(...)...; }).',
+    '- Never compute an ID (no variable, template literal, array or object field, or condition such as i === 0 ? "TC-007.S2" : "TC-007.S3"), and never put gk.verify in a loop, .forEach, .map, a helper function or an if. When the same steps repeat for several records, repeat the code for each record.',
+    '- Every expected-result ID of a case that has a test needs its gk.verify. If a case cannot be fixed, remove its test and add an omissions.json entry with the true reason.',
+    'Do not change tests that have no problem, do not remove or change earlier omissions.json entries, do not add tests for other cases and do not run tests. When done, reply with one short sentence.',
+  ].join('\n');
+}
+
+/**
+ * Checks the generated folder after the repair turn. Files may be edited, split or removed, but every test must still be for an approved case, every
+ * approved case needs a test or an omission (not both), and earlier omissions stay. Pure. Returns the problem, or null.
+ */
+export function checkGeneratorRepair(previous: Snapshot, current: Snapshot, caseIds: readonly string[]): string | null {
+  const want = new Set(caseIds);
+  const covered = new Set<string>();
+  for (const [name, text] of current.files) {
+    for (const t of scanSpec(text)) {
+      if (!want.has(t.caseId)) return `${name}: test "${t.title.slice(0, 60)}" is not for an approved case`;
+      covered.add(t.caseId);
+    }
+  }
+  for (const o of previous.omissions) if (!current.omissions.some((c) => c.caseId === o.caseId && c.reason === o.reason)) return 'an earlier omission was changed or removed';
+  const omitted = new Set(current.omissions.map((o) => o.caseId));
+  for (const id of omitted) if (!want.has(id)) return `an omission names ${id}, which is not an approved case`;
+  const missing = caseIds.filter((id) => !covered.has(id) && !omitted.has(id));
+  if (missing.length) return `no test and no omission reason for ${missing.join(', ')}`;
+  const both = caseIds.filter((id) => covered.has(id) && omitted.has(id));
+  if (both.length) return `${both.join(', ')} has both a test and an omission`;
+  return null;
 }
 
 export function generatorAgentSystemPrompt(): string {
@@ -240,7 +291,10 @@ function guardSummary(entries: ReturnType<typeof readGuardEntries>): GeneratorAg
   return { allowed, denied, denials: [...denials] };
 }
 
-/** Runs the one Generator agent. Never retries. Always removes the attempt folder (it holds supplied values). */
+/**
+ * Runs the one Generator agent. The session is never retried; with `req.review` the agent gets one repair turn in the same session when the
+ * finished output has validation problems. Always removes the attempt folder (it holds supplied values).
+ */
 export async function runGeneratorAgent(req: GeneratorAgentRequest, deps: GeneratorAgentDeps = {}): Promise<GeneratorAgentResult> {
   const clock = deps.now ?? (() => new Date());
   const started = clock().getTime();
@@ -308,7 +362,7 @@ export async function runGeneratorAgent(req: GeneratorAgentRequest, deps: Genera
     // ---- guard policy (outside the workspace) and the hook settings
     const logFile = path.join(guardDir, 'guard-log.jsonl');
     const policy = JSON.stringify({
-      expiresAt: new Date(clock().getTime() + req.bcfg.sessionTimeoutMs * batchList.length + 60_000).toISOString(),
+      expiresAt: new Date(clock().getTime() + req.bcfg.sessionTimeoutMs * (batchList.length + (req.review ? 1 : 0)) + 60_000).toISOString(),
       logFile, workspaceDir: workspace, generatedDir, omissionsFile, allowedHosts: hosts, maxCalls: GENERATOR_MAX_CALLS, vision: visionPolicy(vision),
       scopeText: approvedScopeText(req.inputs, batchList),
       ...signInPolicy(signIn),
@@ -323,20 +377,48 @@ export async function runGeneratorAgent(req: GeneratorAgentRequest, deps: Genera
 
     // ---- one session, one turn per batch; after each turn the backend checks what was added, then sends the next batch.
     const total = batchList.length;
+    // One extra turn's time and budget when a repair turn is possible.
+    const turns = total + (req.review ? 1 : 0);
     let previous: Snapshot = { files: new Map(), omissions: [] };
     let completed = 0;
     let failedBatch: number | null = null;
     let failedWhy = '';
+    let repair: GeneratorRepair | null = null;
+    /** The files before the repair turn; they stay the result unless the repair turn ends cleanly with a valid structure. */
+    let beforeRepair: Snapshot | null = null;
     const stop = (index: number, why: string): ConversationStep => { failedBatch = index + 1; failedWhy = why; return { abort: `batch ${index + 1} of ${total} failed: ${why}` }; };
+    const nameOfEnv = new Map(req.testData.map((d) => [d.environmentVariable, d.name]));
+    /** The tests found in spec files (from their literal titles), with the data names they read. Derived by the backend, not stated by the agent. */
+    const testsOf = (files: GeneratorAgentResult['files']): GeneratorAgentResult['tests'] => files.flatMap((f) => scanSpec(f.content).map((t) => ({ file: f.path, name: t.title, caseIds: [t.caseId], dataNames: t.dataEnv.map((e) => nameOfEnv.get(e)).filter((n): n is string => typeof n === 'string') })));
+    const reviewOf = (s: Snapshot): string[] => {
+      const files = [...s.files].map(([p, content]) => ({ path: p, content }));
+      try {
+        return [...(req.review?.({ files, omissions: s.omissions, tests: testsOf(files) }) ?? [])];
+      } catch { return []; } // a failing review never blocks the result; the caller validates again
+    };
     const conversation = {
       next: (result: { isError?: boolean; subtype?: string | null }, turn: number): ConversationStep => {
+        if (turn >= total) {
+          // The repair turn: its files count only when it succeeded and kept the structure; otherwise the files from before it stand.
+          if (!repair || !beforeRepair) return { done: true };
+          if (result.isError || result.subtype !== 'success') { repair.problem = `the repair turn did not succeed (${result.subtype ?? 'error'})`; return { done: true }; }
+          const problem = checkGeneratorRepair(beforeRepair, readGenerated(generatedDir, omissionsFile), batchList.flatMap((b) => b.caseIds));
+          if (problem) repair.problem = problem; else repair.applied = true;
+          return { done: true };
+        }
         if (result.isError || result.subtype !== 'success') return stop(turn, `the agent turn did not succeed (${result.subtype ?? 'error'})`);
         const current = readGenerated(generatedDir, omissionsFile);
         const issue = checkGeneratorTurn(previous, current, batchList[turn].caseIds);
         if (issue) return stop(turn, issue);
         previous = current;
         completed = turn + 1;
-        if (completed >= total) return { done: true };
+        if (completed >= total) {
+          const issues = req.review ? reviewOf(current) : [];
+          if (!issues.length) return { done: true };
+          repair = { issues, applied: false, problem: null };
+          beforeRepair = current;
+          return { message: generatorRepairMessage(issues) };
+        }
         try { writeBatch(completed); } catch (error) { return stop(completed, error instanceof Error ? error.message : 'its input files could not be written'); }
         return { message: generatorBatchMessage(completed, total, batchList[completed]) };
       },
@@ -346,7 +428,7 @@ export async function runGeneratorAgent(req: GeneratorAgentRequest, deps: Genera
     const outcome = await (deps.run ?? runClaude)({
       executable, ...(deps.executablePrefixArgs ? { executablePrefixArgs: deps.executablePrefixArgs } : {}),
       cwd: workspace, prompt: `${generatorAgentPrompt(req, total)}${signIn ? `\n\n${signInPrompt(signIn)}` : ''}${testDataPrompt(req.suppliedData) ? `\n\n${testDataPrompt(req.suppliedData)}` : ''}\n\n${generatorBatchMessage(0, total, batchList[0])}`, appendSystemPrompt: generatorAgentSystemPrompt(), jsonSchema: generatorAgentJsonSchema(), conversation,
-      model: req.bcfg.model, timeoutMs: req.bcfg.sessionTimeoutMs * total, maxBudgetUsd: req.bcfg.budgetUsd * total, maxMcpOutputTokens: 25_000, toolProfile: 'planner-agent',
+      model: req.bcfg.model, timeoutMs: req.bcfg.sessionTimeoutMs * turns, maxBudgetUsd: req.bcfg.budgetUsd * turns, maxMcpOutputTokens: 25_000, toolProfile: 'planner-agent',
       ...(req.signal ? { signal: req.signal } : {}), ...(req.onProgress ? { onProgress: (e) => req.onProgress!(scrubDeep(e, signIn)) } : {}),
       session: { stage: 'PlaywrightGeneration', storyId: req.storyId, runId: req.runId, executionId: req.executionId, toolProfile: 'planner-agent' },
       plannerAgent: {
@@ -364,15 +446,17 @@ export async function runGeneratorAgent(req: GeneratorAgentRequest, deps: Genera
       } catch { /* the trace is diagnostic only */ }
     }
 
-    const finalSnapshot = readGenerated(generatedDir, omissionsFile);
-    const nameOfEnv = new Map(req.testData.map((d) => [d.environmentVariable, d.name]));
+    const pre = beforeRepair as Snapshot | null;
+    const repaired = repair as GeneratorRepair | null;
+    const finalSnapshot = pre && !repaired?.applied ? pre : readGenerated(generatedDir, omissionsFile);
     const files = [...finalSnapshot.files].map(([p, content]) => ({ path: p, content }));
     const common = {
       files, omissions: finalSnapshot.omissions,
-      tests: files.flatMap((f) => scanSpec(f.content).map((t) => ({ file: f.path, name: t.title, caseIds: [t.caseId], dataNames: t.dataEnv.map((e) => nameOfEnv.get(e)).filter((n): n is string => typeof n === 'string') }))),
+      tests: testsOf(files),
       agentSha256, model: outcome.init?.model ?? null, costUsd: outcome.result?.totalCostUsd ?? null, turns: outcome.result?.numTurns ?? null,
       durationMs: outcome.process.durationMs, toolCalls: outcome.toolCalls.filter((c) => c.name !== 'StructuredOutput').length, guard: guardSummary(guardEntries),
       batches: { total, completed, failed: failedBatch },
+      repair: repaired,
     };
     const dataLeak = leaksData(req.suppliedData, ...common.files.map((f) => f.content), ...common.omissions.map((o) => o.reason));
     if (dataLeak.length) return { ok: false, failure: { kind: 'data-in-output', message: `An output of the agent contained supplied test data (${dataLeak.join(', ')}), so it was discarded. Tests must read test data by environment variable name.` }, ...common, files: [], omissions: [] };

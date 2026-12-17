@@ -472,7 +472,7 @@ export class ExecutionPlaywrightGenerateService {
         imports: `Exactly two imports: { test, expect } from '@playwright/test' and { gk } from '${GK_MODULE}'. No Page Objects, no helpers, no other module.`,
         gk: {
           module: GK_MODULE,
-          verify: 'await gk.verify(page, "TC-001", "TC-001.S2", async () => { await expect(...)... }) executes the real assertion and records it for that expected result. Both IDs are plain string literals taken from expectedResultIds; the callback must call expect(...).',
+          verify: 'await gk.verify(page, "TC-001", "TC-001.S2", async () => { await expect(...)... }) executes the real assertion and records it for that expected result. Both IDs are plain string literals taken from expectedResultIds; the callback must call expect(...). Write each gk.verify as its own statement in the test body: never compute an ID (no variable, template literal, array or object field, or condition) and never put gk.verify in a loop, .forEach, .map, helper function or if. When the same steps repeat for several records, repeat the code for each record. The backend reads the code without running it and refuses any other form.',
           selectText: 'await gk.selectText(page, locator, "exact text") selects text with a real pointer drag and checks that exactly that text is selected. The text is a plain string literal. Prefer it for selecting text, because it checks the selection. Never use locator.selectText, selection scripting or evaluate to select text. Other mouse and keyboard actions (clicks, drags, key presses such as Enter) are ordinary Playwright and allowed.',
           adjustSelection: 'To change an EXISTING highlight, use real-mouse helpers: const text = await gk.inspectSelection(page, highlightLocator) returns the exact text of the highlight element. await gk.adjustSelection(page, containerLocator, highlightLocator, { edge: "end", by: 5, unit: "words" }) moves one boundary (by > 0 extends, by < 0 shortens; edge "start" or "end"; unit "characters" or "words", plain literals only) with a mouse drag and fails unless exactly the resulting text is selected. gk.selectText replaces the selection with a literal span. Click Save only after one of these succeeded; if it throws, nothing is saved. Never set a selection any other way.',
           doubleClick: 'A plain double click is allowed on any locator, for example to open an entry: await page.getByRole("button", { name: "..." }).dblclick(). No option except timeout (no position, delay or force). It is not a way to select text; use gk.selectText for that.',
@@ -492,6 +492,22 @@ export class ExecutionPlaywrightGenerateService {
       stage('Playwright generation: generating tests');
       let structured: unknown;
       const g = this.config.generation;
+      const validationContext = {
+        storyId: ids.storyId, runId: ids.runId, planRevision: 1, planSha256: planSha,
+        cases: cases.map((c) => ({ localCaseId: c.localCaseId, title: c.case.title })), dataNames: story.test_data_required.map((d) => d.name), extraEnvNames,
+        generationDir: this.config.repoRoot, allowedImports: [], planCases, values,
+      };
+      const agentOutput = (out: { files: unknown; tests: unknown; omissions: unknown }) => ({
+        schemaVersion: GENERATION_OUTPUT_VERSION, storyId: ids.storyId, generationRunId: ids.runId, planRevision: 1, planSha256: planSha,
+        files: out.files, tests: out.tests, notes: ['Written by the Generator agent; it did not run the tests.'], omissions: out.omissions,
+      });
+      /** The problems the final validation below would report for this output (none: it would be stored). */
+      const problemsOf = (output: unknown): string[] => {
+        const p = PlaywrightGenerationOutput.safeParse(output);
+        if (!p.success) return p.error.issues.slice(0, 20).map((i) => safeMessage(`${i.path.join('.')}: ${i.message}`, 300));
+        const v = validateExecutionGeneration(p.data, validationContext);
+        return v.value ? [] : v.issues;
+      };
       if (this.deps.generatorAgent && this.deps.signedIn) {
         say(`Generating tests for ${cases.length} approved case(s) with the Generator agent (Playwright Test MCP, guarded by hooks)`);
         const mcTrace = new DebugLog(this.store.dir(ids), 'generator_mc_debug', (t) => redactValues(t, values));
@@ -510,16 +526,19 @@ export class ExecutionPlaywrightGenerateService {
           textInputs, suppliedData: values, suppliedValues: [...values.map((v) => v.value), ...(instructionText ? instructionValues(instructionText) : [])], ...(progress.signal ? { signal: progress.signal } : {}),
           onProgress: (e) => { if (e.kind !== 'tool') say(`Generator agent: ${e.detail}`); },
           trace: (e) => { if (e.kind === 'tool-call') mcTrace.write('tool-call', { seq: e.seq, name: e.name, input: e.input, result: e.resultText, isError: e.isError }, e.isError ? 'warn' : 'info'); else mcTrace.write('guard', { at: e.at, tool: e.tool, decision: e.decision, reason: e.reason }, e.decision === 'allow' ? 'info' : 'warn'); },
+          // One repair turn in the same session when the finished files would be refused by the validation below.
+          review: (out) => problemsOf(agentOutput(out)),
         }));
         abortCheck();
         say(`Generator agent finished (${agent.batches.completed} of ${agent.batches.total} batch(es); ${agent.toolCalls} tool call(s); guard allowed ${agent.guard.allowed}, refused ${agent.guard.denied})`);
         for (const d of agent.guard.denials) say(`Refused by the guard: ${safeMessage(d, 200)}`, 'warn');
+        if (agent.repair) {
+          dbg.write('repair', agent.repair, agent.repair.applied ? 'info' : 'warn');
+          say(`Validation found ${agent.repair.issues.length} problem(s) in the agent's tests; it had one turn to fix them: ${agent.repair.applied ? 'its corrected files are validated now' : `its changes were not used (${safeMessage(agent.repair.problem ?? 'unknown reason', 200)})`}`, agent.repair.applied ? 'info' : 'warn');
+        }
         dbg.write('agent-output', { ok: agent.ok, failure: agent.failure, files: agent.files, omissions: agent.omissions }, agent.ok ? 'info' : 'error');
         if (!agent.ok) throw new Failure('agent', `The generator agent failed: ${safeMessage(`${agent.failure?.kind ?? 'error'}: ${agent.failure?.message ?? ''}`)}`);
-        structured = {
-          schemaVersion: GENERATION_OUTPUT_VERSION, storyId: ids.storyId, generationRunId: ids.runId, planRevision: 1, planSha256: planSha,
-          files: agent.files, tests: agent.tests, notes: ['Written by the Generator agent; it did not run the tests.'], omissions: agent.omissions,
-        };
+        structured = agentOutput(agent);
       } else {
       say(`Generating tests for ${cases.length} approved case(s) (tool-less session)`);
       const generatePrompt = playwrightGeneratePrompt(skillPath, ids.storyId, { context, plan: planText, ...(featureFiles ? { featureFiles } : {}), approvedCases, testData, automationInventory: { pageObjects: [], notes: ['No Page Objects are available in this workflow; use locators and the gk contract.'] }, conventions, project: promptProjectContext(project, 'planning'), clarifications: story.clarifications?.context ?? null, projectKnowledge: executionKnowledge(project), referenceData: this.stories.referenceData?.(ids.storyId, ids.runId, caseIds) ?? null });
@@ -553,11 +572,7 @@ export class ExecutionPlaywrightGenerateService {
       const parsed = PlaywrightGenerationOutput.safeParse(structured);
       if (!parsed.success) dbg.write('schema-issues', parsed.error.issues.slice(0, 50).map((i) => `${i.path.join('.')}: ${i.message}`), 'error');
       if (!parsed.success) throw new Failure('invalid-output', 'The generator output does not match the required structure.', parsed.error.issues.slice(0, 10).map((i) => safeMessage(`${i.path.join('.')}: ${i.message}`, 300)));
-      const valid = validateExecutionGeneration(parsed.data, {
-        storyId: ids.storyId, runId: ids.runId, planRevision: 1, planSha256: planSha,
-        cases: cases.map((c) => ({ localCaseId: c.localCaseId, title: c.case.title })), dataNames: story.test_data_required.map((d) => d.name), extraEnvNames,
-        generationDir: this.config.repoRoot, allowedImports: [], planCases, values,
-      });
+      const valid = validateExecutionGeneration(parsed.data, validationContext);
       if (!valid.value) dbg.write('validation-issues', valid.issues, 'error');
       if (!valid.value) throw new Failure('invalid-output', 'The generated tests were refused by validation; nothing was stored.', valid.issues);
       abortCheck();
