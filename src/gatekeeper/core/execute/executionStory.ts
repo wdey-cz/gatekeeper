@@ -7,6 +7,8 @@ import type { GatekeeperConfig } from '../config';
 import { suppliedDataSynthetic } from '../execution/derive';
 import { dataBlock, projectBlock, skillPrompt } from '../prompt';
 import { readJsonIfExists, within, writeJsonAtomic, assertRunId, assertStoryId } from '../publish/store';
+import { readRunView } from '../publish/runs';
+import { existingCasesOf, needsReusedSteps, withReusedSteps, type ExistingCases } from '../publish/reusedSteps';
 import { decisionOf, type WorkingCase, type WorkspaceService } from '../publish/workspace';
 import type { ReviewService } from '../review/service';
 import { ClarificationContext, clarificationStatus, executionClarificationsBlock, projectClarifications, bindingOf, type ClarificationStatus } from '../review/clarifications';
@@ -252,6 +254,8 @@ export interface ExecutionStoryDeps {
   now?: () => Date;
   run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>;
   executable?: string;
+  /** The existing Azure DevOps cases' steps of a run, for reuse cases. Default: the run's own harvested dossier (read-only). */
+  existingCases?: (storyId: number, runId: string) => ExistingCases;
 }
 
 export interface StoryOutcome {
@@ -329,6 +333,20 @@ export class ExecutionStoryService {
 
   /** The approved cases of the run, by their stored decision (never chosen by the caller). Verifies the run first. */
   approvedCases(storyId: number, runId: string): WorkingCase[] {
+    const approved = this.storedApprovedCases(storyId, runId);
+    if (!approved.some(needsReusedSteps)) return approved;
+    // Resolved once, here: planning, generation, healing and the run all read the cases through this method, so they get the same steps and expected-result IDs.
+    let existing: ExistingCases | undefined;
+    try { existing = this.deps.existingCases ? this.deps.existingCases(storyId, runId) : existingCasesOf(readRunView(this.config.artifactRoot, storyId, runId).dossier); } catch { existing = undefined; }
+    const { cases, unresolved } = withReusedSteps(approved, existing);
+    if (unresolved.length > 0) {
+      throw new ExecuteError('invalid-state', `A reuse case cannot be executed: ${unresolved.slice(0, 6).map((u) => `${u.localCaseId} (${u.reason})`).join('; ')}${unresolved.length > 6 ? `; and ${unresolved.length - 6} more` : ''}. Its steps come from the existing Azure DevOps case it reuses.`);
+    }
+    return cases;
+  }
+
+  /** The approved cases exactly as stored (a reuse case has no steps of its own). Used for counts, so the Execute tab still loads when a reuse case cannot be resolved. */
+  private storedApprovedCases(storyId: number, runId: string): WorkingCase[] {
     this.review.executeInputs(storyId, runId);
     return (this.workspaces.read(storyId, runId)?.cases ?? []).filter((c) => decisionOf(c) === 'approved');
   }
@@ -349,7 +367,7 @@ export class ExecutionStoryService {
 
   /** The count and the stories of a run: saved ones from disk (verified), drafts from memory. */
   overview(storyId: number, runId: string): { approvedCases: number; stories: Array<{ executionId: string; status: 'complete' | 'needs-data' | 'invalid' }> } {
-    const approvedCases = this.approvedCases(storyId, runId).length;
+    const approvedCases = this.storedApprovedCases(storyId, runId).length;
     const dir = this.executeDir(storyId, runId);
     const saved = existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && EXECUTION_ID.test(e.name)).map((e) => e.name) : [];
     const stories: Array<{ executionId: string; status: 'complete' | 'needs-data' | 'invalid' }> = saved.map((executionId) => {

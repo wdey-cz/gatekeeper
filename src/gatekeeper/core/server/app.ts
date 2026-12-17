@@ -50,6 +50,7 @@ import { PublicationError, PublicationPlanner, readStoredPlan } from '../publish
 import { RegistryStore } from '../publish/registry';
 import { buildAdoExport } from '../publish/adoExport';
 import { assumptionNotesReader, readAssumptionContext } from '../publish/assumptions';
+import { existingCasesOf, reuseLabel, resolveExistingSteps } from '../publish/reusedSteps';
 import { listRuns, listStories, loadRun as loadStoredRun, readRunView, RunLoadError } from '../publish/runs';
 import { assertPublicationId, assertRunId, assertStoryId, hashOf, PUBLICATION_ID, RUN_ID, StaleRevisionError, StoreError } from '../publish/store';
 import { defaultActor, ResolutionKind, WorkspaceError, WorkspaceService } from '../publish/workspace';
@@ -725,10 +726,23 @@ export function createApp(deps: ServerDeps) {
   });
   // The export summary describes the import profile (the V2 download), so it applies the same assumption-answer rule.
   const exportAssumptions = (storyId: number, runId: string) => assumptionNotesReader(() => readAssumptionContext(config, workspaces, storyId, runId));
+  // The existing Azure DevOps cases' steps come from the run's already harvested dossier (read-only; nothing is fetched or stored).
+  const existingOf = (storyId: number, runId: string) => existingCasesOf(readRunView(config.artifactRoot, storyId, runId).dossier);
   api.get('/stories/:storyId/runs/:runId/workspace/export', (req, res) => {
     const { storyId, runId } = run(req);
-    const { csv: _csv, ...summary } = buildAdoExport(workspaces.require(storyId, runId).cases, { assumptions: exportAssumptions(storyId, runId) });
+    const { csv: _csv, ...summary } = buildAdoExport(workspaces.require(storyId, runId).cases, { assumptions: exportAssumptions(storyId, runId), existing: existingOf(storyId, runId) });
     res.json(summary);
+  });
+  // Display only: the steps of the existing case(s) a reuse case refers to. Never written into the case, the design or the dossier.
+  api.get('/stories/:storyId/runs/:runId/workspace/existing-steps', (req, res) => {
+    const { storyId, runId } = run(req);
+    const existing = existingOf(storyId, runId);
+    const cases: Record<string, Array<{ id: number; label: string; title: string | null; steps: Array<{ action: string; expectedResult: string }>; problem: string | null }>> = {};
+    for (const wc of workspaces.require(storyId, runId).cases) {
+      if (wc.case.disposition !== 'reuse') continue;
+      cases[wc.localCaseId] = resolveExistingSteps(wc.case, existing).map((r) => ({ id: r.id, label: reuseLabel(r.id), title: r.title, steps: r.steps, problem: r.problem }));
+    }
+    res.json({ cases });
   });
   api.get('/stories/:storyId/runs/:runId/workspace/export.csv', (req, res) => {
     const { storyId, runId } = run(req);
@@ -736,7 +750,7 @@ export function createApp(deps: ServerDeps) {
     const profile = req.query.profile;
     if (profile !== undefined && profile !== 'import') throw new HttpError(400, 'Unknown export profile.');
     const areaPath = profile === 'import' ? resolveStoryTarget({ targets: config.targets, evidence: readProjectEvidence(config.artifactRoot, storyId), selection: null }).project : null;
-    const result = buildAdoExport(workspaces.require(storyId, runId).cases, areaPath ? { importProfile: { areaPath }, assumptions: exportAssumptions(storyId, runId) } : {});
+    const result = buildAdoExport(workspaces.require(storyId, runId).cases, areaPath ? { importProfile: { areaPath }, assumptions: exportAssumptions(storyId, runId), existing: existingOf(storyId, runId) } : {});
     if (result.included.length === 0) throw new HttpError(409, 'No approved case can be exported.', 'nothing-to-export');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');

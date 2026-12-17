@@ -2,6 +2,7 @@ import type { WorkingCase } from './workspace';
 import { assumptionsHtml } from './adoFormat';
 import type { AssumptionNote } from '../review/derive';
 import { localCaseReferences, localReferencesIn } from '../validation/testDesign';
+import { resolveExistingSteps, type ExistingCases } from './reusedSteps';
 
 /**
  * Stage 4: CSV of the approved test cases in the layout used to import test cases into Azure DevOps
@@ -28,7 +29,15 @@ export const IMPORT_COLUMNS = ['ID', 'Work Item Type', 'Title', 'Test Step', 'St
  * `assumptions` gives a case's assumption dependencies with their Review answers (assumptions.ts); only the import profile writes them, in its
  * Description. Without it the Description is the historical one. The original export has no description column and is unchanged.
  */
-export interface ExportOptions { importProfile?: { areaPath: string }; assumptions?: (localCaseId: string, dependencies: readonly string[]) => AssumptionNote[] }
+export interface ExportOptions {
+  importProfile?: { areaPath: string };
+  assumptions?: (localCaseId: string, dependencies: readonly string[]) => AssumptionNote[];
+  /**
+   * The existing Azure DevOps cases' steps from the run's dossier (reusedSteps.ts), read-only. The import profile needs them to export `reuse` and
+   * `extend` cases; without them those cases are reported as left out, never exported empty.
+   */
+  existing?: ExistingCases;
+}
 
 const escapeHtml = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -42,6 +51,8 @@ export function importDescriptionHtml(c: WorkingCase['case'], notes: readonly As
 }
 
 export interface ExportSkip { localCaseId: string; reason: string }
+/** An exported row group that carries the ID of an existing Azure DevOps case: importing it UPDATES that case (Microsoft: a matching ID replaces all of its steps). */
+export interface ExistingCaseUpdate { localCaseId: string; adoTestCaseId: number; kind: 'reuse' | 'extend' }
 export interface AdoExport {
   /** Cases written to the file, in workspace order. */
   included: string[];
@@ -49,6 +60,8 @@ export interface AdoExport {
   skipped: ExportSkip[];
   /** Number of cases without an approval (not yet decided or rejected); they are never exported. */
   notApproved: number;
+  /** The included cases that carry an existing case's ID (the import profile only). Empty for `new` cases. */
+  existingUpdates: ExistingCaseUpdate[];
   csv: string;
 }
 
@@ -67,6 +80,8 @@ export function buildAdoExport(cases: readonly WorkingCase[], options: ExportOpt
   const profile = options.importProfile ?? null;
   const included: string[] = [];
   const skipped: ExportSkip[] = [];
+  const existingUpdates: ExistingCaseUpdate[] = [];
+  const claimed = new Map<number, string>(); // existing case ID -> the local case whose rows carry it
   const rows: string[][] = [];
   let notApproved = 0;
   for (const wc of cases) {
@@ -77,7 +92,32 @@ export function buildAdoExport(cases: readonly WorkingCase[], options: ExportOpt
       continue;
     }
     if (c.disposition !== 'new') {
-      skipped.push({ localCaseId: wc.localCaseId, reason: `Disposition is "${c.disposition}" (existing Azure DevOps case ${c.existingTestCaseIds.join(', ') || 'unknown'}); an import would create a duplicate instead of updating it.` });
+      const ids = c.existingTestCaseIds.join(', ') || 'unknown';
+      if (!profile) {
+        // The original layout has no ID column, so a row cannot name the existing case and an import would create a duplicate of it.
+        skipped.push({ localCaseId: wc.localCaseId, reason: `Disposition is "${c.disposition}" (existing Azure DevOps case ${ids}); the original export layout has no ID column, so importing it would create a duplicate. Use the Azure DevOps import file, which carries the existing case's ID.` });
+        continue;
+      }
+      // Import profile: the row carries the existing case's ID, so Azure DevOps updates that case instead of creating a new one. The title is the
+      // existing case's own (never the generated one), and Area Path, State, Priority and Description are left blank so the file does not set them.
+      const resolved = resolveExistingSteps(c, options.existing);
+      const problems = resolved.filter((r) => r.problem !== null || r.title === null).map((r) => r.problem ?? `the title of existing case #${r.id} is not in the dossier`);
+      if (c.disposition === 'extend' && c.existingTestCaseIds.length !== 1) problems.push(`an extend case must name exactly one existing case (found ${c.existingTestCaseIds.length})`);
+      if (c.disposition === 'extend' && c.steps.length === 0) problems.push('the extended step list is empty');
+      if (c.disposition === 'extend') { const refs = localCaseReferences(c, 'extend'); if (refs.length > 0) problems.push(`it contains local case references (${[...new Set(refs.map((r) => r.reference))].join(', ')}), which mean nothing in Azure DevOps`); }
+      if (resolved.length === 0) problems.push('it names no existing case');
+      for (const r of resolved) { const by = claimed.get(r.id); if (by) problems.push(`existing case #${r.id} is already in the file for ${by}; one import must not update the same case twice`); }
+      if (problems.length > 0) {
+        skipped.push({ localCaseId: wc.localCaseId, reason: `Disposition is "${c.disposition}" (existing Azure DevOps case ${ids}) and it was left out of the file: ${problems.join('; ')}. Exporting it anyway would replace the steps of the existing case with an incomplete list.` });
+        continue;
+      }
+      included.push(wc.localCaseId);
+      for (const r of resolved) {
+        claimed.set(r.id, wc.localCaseId);
+        const steps = c.disposition === 'extend' ? c.steps : r.steps;
+        existingUpdates.push({ localCaseId: wc.localCaseId, adoTestCaseId: r.id, kind: c.disposition });
+        steps.forEach((st, i) => rows.push(i === 0 ? [String(r.id), 'Test Case', r.title as string, '1', st.action, st.expectedResult, '', '', '', '', ''] : ['', '', '', String(i + 1), st.action, st.expectedResult, '', '', '', '', '']));
+      }
       continue;
     }
     const refs = localCaseReferences(c, 'create');
@@ -108,5 +148,5 @@ export function buildAdoExport(cases: readonly WorkingCase[], options: ExportOpt
   }
   // UTF-8 byte-order mark so spreadsheet applications read non-ASCII text correctly; CRLF line endings.
   const csv = `﻿${[(profile ? IMPORT_COLUMNS : EXPORT_COLUMNS) as readonly string[], ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`;
-  return { included, skipped, notApproved, csv };
+  return { included, skipped, notApproved, existingUpdates, csv };
 }
