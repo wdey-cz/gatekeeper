@@ -1,6 +1,7 @@
 import logoUrl from '../../ui/assets/GateKeeper.webp';
-import { useState } from 'react';
-import { Notice, PublishDialog } from './components';
+import { useEffect, useState } from 'react';
+import { errorText, Notice, PublishDialog } from './components';
+import { put, type LargeContextState } from './api';
 import { AppProvider, useApp, type Area } from './state';
 import { Execute } from './areas/Execute';
 import { Results } from './areas/Results';
@@ -22,6 +23,34 @@ const initials = (actor: string): string => {
   return ((parts[0]?.[0] ?? '') + (parts[1]?.[0] ?? parts[0]?.[1] ?? '')).toUpperCase() || '?';
 };
 
+/**
+ * Workspace-wide large-context switch. On: reference documents reach analysis, design and review whole (instead of an outline and
+ * selected chunks) and execution may receive more reference data. It applies to runs and executions started afterwards; the
+ * backend refuses a change while a job is running.
+ */
+function LargeContextSwitch({ initial, busy }: { initial: LargeContextState; busy: boolean }) {
+  const [state, setState] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => setState(initial), [initial]);
+  const toggle = async (enabled: boolean) => {
+    setSaving(true); setError(null);
+    try { setState(await put<LargeContextState>('/api/settings/large-context', { enabled })); } catch (e) { setError(errorText(e)); } finally { setSaving(false); }
+  };
+  const origin = state.source === 'workspace' && state.updatedBy ? `Last changed by ${state.updatedBy}${state.updatedAt ? ` on ${new Date(state.updatedAt).toLocaleString()}` : ''}.` : 'Set by GATEKEEPER_LARGE_CONTEXT (default off).';
+  const title = `Large context ${state.enabled ? 'on' : 'off'}. On: reference documents go to analysis, design and review whole, for 1M-token models; off: as an outline with selected parts. Applies to runs and executions started afterwards. ${origin}${busy ? ' Wait until the running job finishes to change it.' : ''}`;
+  return (
+    <span className="lc-switch">
+      <label className={`lc-toggle${state.enabled ? ' on' : ''}`} title={title}>
+        <input type="checkbox" role="switch" aria-label="Large context" aria-checked={state.enabled} checked={state.enabled} disabled={busy || saving} onChange={(e) => void toggle(e.target.checked)} />
+        <span className="lc-track" aria-hidden="true"><span className="lc-thumb" /></span>
+        Large context
+      </label>
+      {(error ?? state.problem) && <span className="lc-error" role="alert">{error ?? state.problem}</span>}
+    </span>
+  );
+}
+
 function Shell() {
   const a = useApp();
   const { settings } = a;
@@ -40,6 +69,7 @@ function Shell() {
           </div>
           <span className="header-actions">
             {a.resolved && <span className="chip" data-testid="current-story">Story #{a.resolved.storyId}{a.runId ? ` · run ${a.runId}` : ''}</span>}
+            {settings?.largeContext && <LargeContextSwitch initial={settings.largeContext} busy={!!busy} />}
             {SECONDARY.map((s) => <button key={s.id} className={`toplink${a.area === s.id ? ' current' : ''}`} aria-current={a.area === s.id ? 'page' : undefined} onClick={() => a.go(s.id)}>{s.label}</button>)}
             {settings && <span className="avatar" title={settings.actor} aria-label={`Signed in as ${settings.actor}`}>{initials(settings.actor)}</span>}
           </span>

@@ -199,7 +199,7 @@ export async function resolveReferenceResources(deps: ResolveDeps, storyId: numb
     // A chunked document counts what a session can receive: its outline, and (after analysis) at least its best chunk.
     const chars = list.reduce((n, x) => n + (x.chunked ? outlineChars(x) + (s === 'analysis' ? 0 : maxChunkCost(x)) : x.chars), 0);
     if (list.length > LIBRARY_RUN_LIMITS.maxPerStage || chars > stageBudget) {
-      throw new ResourceError('limit', `The accepted reference resources for stage ${s} exceed the limits (${list.length} resources, ${chars} characters; at most ${LIBRARY_RUN_LIMITS.maxPerStage} and ${stageBudget}${config.generation.largeContext ? '' : '; GATEKEEPER_LARGE_CONTEXT allows more with a 1M-token model'}). Nothing was truncated, no run was created and no resource was changed; retire or reject entries and start again.`);
+      throw new ResourceError('limit', `The accepted reference resources for stage ${s} exceed the limits (${list.length} resources, ${chars} characters; at most ${LIBRARY_RUN_LIMITS.maxPerStage} and ${stageBudget}${config.generation.largeContext ? '' : '; the Large context switch in the Workspace header (or GATEKEEPER_LARGE_CONTEXT) allows more'}). Nothing was truncated, no run was created and no resource was changed; retire or reject entries and start again.`);
     }
   }
   return { collectionRevision: collectionRevision !== null && collectionRevision > 0 ? collectionRevision : null, entries, excluded };

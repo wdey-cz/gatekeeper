@@ -301,6 +301,43 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     assert.ok(settings.product && settings.project, 'R.1 product and project fields are preserved');
   });
 
+  it('the large-context switch starts from the configuration, is stored for the Workspace and is refused while a job runs', async () => {
+    const fromEnv = await start({ env: { SM1_LARGE_CONTEXT: 'true' } });
+    assert.deepEqual((await fromEnv.ok('GET', '/api/settings')).largeContext, { enabled: true, source: 'configuration', updatedBy: null, updatedAt: null, problem: null });
+
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const s = await start({ run: async () => { await gate; return outcome(null, { ok: false, message: 'stopped by the test' }); } });
+    assert.equal((await s.ok('GET', '/api/settings')).largeContext.enabled, false);
+    assert.equal((await s.raw('PUT', '/api/settings/large-context', { enabled: 'yes' })).status, 400);
+    assert.equal((await s.raw('PUT', '/api/settings/large-context', { enabled: true }, { csrf: false })).status, 403);
+
+    const job = await s.ok('POST', '/api/jobs/generate', { input: String(STORY) });
+    const busy = await s.raw('PUT', '/api/settings/large-context', { enabled: true });
+    assert.equal(busy.status, 409, busy.text);
+    assert.equal(s.config.generation.largeContext, false, 'nothing changes while a job runs');
+    release();
+    await s.waitJob(job.jobId);
+
+    const on = await s.ok('PUT', '/api/settings/large-context', { enabled: true });
+    assert.equal(on.enabled, true);
+    assert.equal(on.source, 'workspace');
+    assert.equal(on.updatedBy, ACTOR);
+    assert.equal(s.config.generation.largeContext, true, 'the shared configuration every stage reads is switched');
+    const file = path.join(s.config.artifactRoot, 'workspace-settings.json');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).largeContext, true);
+
+    const restarted = await start({ root: s.root });
+    assert.equal((await restarted.ok('GET', '/api/settings')).largeContext.source, 'workspace', 'the choice survives a restart');
+    assert.equal(restarted.config.generation.largeContext, true);
+
+    writeFileSync(file, '{ "largeContext": "on" }');
+    const damaged = await start({ root: s.root });
+    const view = (await damaged.ok('GET', '/api/settings')).largeContext;
+    assert.equal(view.enabled, false, 'a damaged file falls back to the configured value');
+    assert.match(view.problem, /not recognized/);
+  });
+
   it('works without a PAT: ADO endpoints return 503, local review still works', async () => {
     const s = await start({ pat: false });
     const settings = await s.ok('GET', '/api/settings');

@@ -123,7 +123,7 @@ export function referenceDataFor(config: GatekeeperConfig, storyId: number, runI
   if (!selection.documents.length) return null;
   const budget = config.generation.largeContext ? LARGE_CONTEXT_LIMITS.executionChars : EXECUTION_REFERENCE_CHARS;
   if (selection.chars > budget) {
-    throw new ExecuteError('invalid-state', `The reference data the approved cases refer to is ${selection.chars} characters (${selection.documents.map((d) => `${d.parts.length} part(s) of ${d.title}`).join(', ')}); execution sessions receive at most ${budget}${config.generation.largeContext ? '' : ' (GATEKEEPER_LARGE_CONTEXT allows more with a 1M-token model)'}. Nothing was truncated or started.`);
+    throw new ExecuteError('invalid-state', `The reference data the approved cases refer to is ${selection.chars} characters (${selection.documents.map((d) => `${d.parts.length} part(s) of ${d.title}`).join(', ')}); execution sessions receive at most ${budget}${config.generation.largeContext ? '' : ' (the Large context switch in the Workspace header, or GATEKEEPER_LARGE_CONTEXT, allows more)'}. Nothing was truncated or started.`);
   }
   return selection;
 }

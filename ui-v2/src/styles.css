@@ -153,6 +153,20 @@ button.toplink { background: none; border: none; color: var(--muted); padding: .
 button.toplink:not(:disabled):hover, button.toplink.current { background: var(--gk-surface-2); border: none; color: var(--gk-navy); }
 .avatar { display: inline-flex; align-items: center; justify-content: center; width: 1.9rem; height: 1.9rem; border-radius: 50%; background: var(--gk-surface-2); color: var(--accent-text); font-size: .75rem; font-weight: 700; margin-left: .35rem; border: 1px solid var(--line); }
 .header .chip { font-size: .78rem; }
+/* Large-context switch in the header: a checkbox styled as a switch (keyboard and screen readers use the checkbox). */
+.lc-switch { display: inline-flex; align-items: center; gap: .35rem; margin-right: .35rem; }
+.lc-toggle { display: inline-flex; flex-direction: row; align-items: center; gap: .4rem; font-size: .8rem; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.lc-toggle.on { color: var(--gk-navy); font-weight: 600; }
+.lc-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.lc-track { position: relative; width: 2rem; height: 1.1rem; border-radius: 999px; background: var(--gk-disabled-line); border: 1px solid var(--gk-border-strong); transition: background .15s; flex: 0 0 auto; }
+.lc-thumb { position: absolute; top: 1px; left: 1px; width: calc(1.1rem - 4px); height: calc(1.1rem - 4px); border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(13, 27, 58, .25); transition: left .15s; }
+.lc-toggle.on .lc-track { background: var(--gk-primary); border-color: var(--gk-primary); }
+.lc-toggle.on .lc-thumb { left: calc(100% - 1.1rem + 3px); }
+.lc-toggle input:focus-visible + .lc-track { outline: 2px solid var(--gk-focus); outline-offset: 2px; }
+.lc-toggle input:disabled + .lc-track { opacity: .55; }
+.lc-toggle:has(input:disabled) { cursor: not-allowed; }
+.lc-error { font-size: .75rem; color: var(--bad, #b42318); max-width: 18rem; }
+@media (prefers-reduced-motion: reduce) { .lc-track, .lc-thumb { transition: none; } }
 
 .page { display: flex; flex-direction: column; gap: .9rem; }
 .page-head h1 { font-size: 1.3rem; }

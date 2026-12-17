@@ -99,7 +99,11 @@ export interface Settings {
   integrations?: Record<string, string>;
   writeControls?: string;
   configuration?: { settings: Array<{ name: string; status: string; source: string }>; conflicts: string[]; unrecognized: string[] };
+  largeContext?: LargeContextState;
 }
+
+/** Large-context mode: whole reference documents for analysis, design and review, and a larger execution budget (Workspace-wide). */
+export interface LargeContextState { enabled: boolean; source: 'workspace' | 'configuration'; updatedBy: string | null; updatedAt: string | null; problem: string | null }
 
 export interface LibraryEntry {
   entryId: string; type: 'link' | 'instruction' | 'document' | 'suite'; title: string; status: 'pending' | 'accepted' | 'rejected' | 'retired';
