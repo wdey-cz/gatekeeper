@@ -57,6 +57,7 @@ import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runt
 import { stageLabel } from '../runtime/session';
 import { JobConflictError, JobManager, type JobContext, type JobOutcome } from './jobs';
 import { CSRF_HEADER, securityHeaders, sessionGuard, type SessionSecrets } from './security';
+import { WorkspaceSettings } from './workspaceSettings';
 import { readTraceabilityView } from './traceabilityView';
 import { listPublications, overviewView, readPublicationRecord, sourceView, workspaceView } from './views';
 import { RESOURCE_ID } from '../resources/schema';
@@ -164,6 +165,7 @@ const Ids = z.array(z.number().int().positive()).max(200);
 const JobResources = z.object({ library: z.boolean().optional(), runOnly: z.union([z.boolean(), z.array(z.string().regex(/^TMP-\d{4}$/)).max(50)]).optional() }).strict();
 const Bodies = {
   input: z.object({ input: z.string().min(1).max(300) }).strict(),
+  largeContext: z.object({ enabled: z.boolean() }).strict(),
   // GateKeeper V2 (Stage 3): an explicit choice to give a run the project reference library and/or the staged run-only
   // resources. Absent or both false: the run behaves exactly as before (per-story resources only).
   jobInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional() }).strict(),
@@ -288,6 +290,8 @@ export function createApp(deps: ServerDeps) {
   const actor = deps.actor ?? defaultActor();
   const baseRun = deps.runClaude ?? runClaude;
   const jobs = new JobManager(baseConfig.project.id, () => [pat ?? '', deps.secrets.token, deps.secrets.csrf], deps.now);
+  // The V2 header's Workspace-wide switches (large-context mode): one instance for the routes of every project.
+  const workspaceSettings = new WorkspaceSettings(baseConfig.artifactRoot, baseConfig.generation, deps.now);
 
   /**
    * Claude runner bound to a job: cancellation, sanitized progress and the current stage. The stage comes
@@ -479,7 +483,15 @@ export function createApp(deps: ServerDeps) {
       integrations: { claudeCli: config.claudePath ? 'configured path' : 'resolved from PATH at run time', adoRest: client || (sharedMulti && pat) ? 'available' : 'unavailable (no PAT)', mcpConnector: 'used by Claude sessions (verified per run)' },
       writeControls: 'Writes need ADO_ALLOW_WRITES=true in .env, an authorized reviewer, an approved plan and an explicit confirmation. These cannot be changed from the browser.',
       configuration,
+      largeContext: workspaceSettings.largeContext(),
     });
+  });
+
+  // Large-context mode for new runs and executions. Refused while a job is queued or running, so no job sees both modes.
+  api.put('/settings/large-context', (req, res) => {
+    const { enabled } = body(Bodies.largeContext, req);
+    if (jobs.hasActive()) throw new HttpError(409, 'A job is running or queued. Change large-context mode when no job is running.', 'job-active');
+    res.json(workspaceSettings.setLargeContext(enabled, actor));
   });
 
   api.post('/story/resolve', (req, res) => {

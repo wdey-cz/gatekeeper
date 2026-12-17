@@ -470,3 +470,17 @@ test('a run waiting for answers shows plain questions, sends the answers on retr
   await expect(page.getByTestId('stopped-run')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Review test cases →' })).toBeVisible();
 });
+
+test('the Large context switch in the header is stored for the Workspace and kept after a reload', async ({ page }) => {
+  await signIn(page);
+  const sw = page.getByRole('switch', { name: 'Large context' });
+  await expect(sw).not.toBeChecked();
+  await page.locator('.lc-toggle').click();
+  await expect(sw).toBeChecked();
+  await page.reload();
+  await expect(page.getByRole('switch', { name: 'Large context' })).toBeChecked();
+  await expect(page.locator('.lc-toggle')).toHaveAttribute('title', /Last changed by/);
+  // Back to the default, so the other tests of this file see the configured mode.
+  await page.locator('.lc-toggle').click();
+  await expect(page.getByRole('switch', { name: 'Large context' })).not.toBeChecked();
+});
