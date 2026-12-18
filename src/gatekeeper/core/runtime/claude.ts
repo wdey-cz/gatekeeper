@@ -156,6 +156,14 @@ export interface ClaudeRunOutcome {
 
 // Credential names refused for any Claude process are in childEnv.ts (NEVER_FORWARDED, CREDENTIAL_NAME).
 
+/**
+ * The Workspace's "Unlock budget" switch (V2 header). While it returns true, sessions start without --max-budget-usd, so no budget cap stops them;
+ * timeouts, tool-call limits, turn checks and guards still apply. The Workspace registers its stored switch here when it starts (one Workspace per
+ * process); without a Workspace every session keeps its cap.
+ */
+let budgetUnlocked: () => boolean = () => false;
+export function setBudgetUnlockSource(source: () => boolean): void { budgetUnlocked = source; }
+
 export function buildClaudeArgs(request: ClaudeRunRequest): string[] {
   const profile = request.toolProfile ?? 'ado-read';
   let tools: string[];
@@ -212,7 +220,7 @@ export function buildClaudeArgs(request: ClaudeRunRequest): string[] {
     '--permission-mode', 'dontAsk',
     '--permission-prompts', 'none',
     '--no-session-persistence',
-    '--max-budget-usd', String(request.maxBudgetUsd),
+    ...(budgetUnlocked() ? [] : ['--max-budget-usd', String(request.maxBudgetUsd)]),
     ...(request.conversation ? [] : ['--json-schema', JSON.stringify(request.jsonSchema)]),
     '--append-system-prompt', request.appendSystemPrompt,
   ];
@@ -260,7 +268,7 @@ function classify(proc: RunProcessResult, collector: StreamCollector, requireStr
     };
   }
   if (result.subtype && /budget/i.test(result.subtype)) {
-    return { kind: 'budget-exceeded', message: `Run stopped by the configured budget cap (${result.subtype}).` };
+    return { kind: 'budget-exceeded', message: `Run stopped by the configured budget cap (${result.subtype}). Raise the cap in .env (GATEKEEPER_*_MAX_BUDGET_USD) or use Unlock budget in the Workspace header.` };
   }
   if (result.isError || result.subtype !== 'success') {
     const status = result.apiErrorStatus ? ` (API status ${String(result.apiErrorStatus)})` : '';
