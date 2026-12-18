@@ -73,7 +73,7 @@ export const CONFIGURATION_ALIASES: readonly ConfigurationAlias[] = Object.freez
   a('GATEKEEPER_MAX_OUTPUT_TOKENS', 'SM1_MAX_OUTPUT_TOKENS', 'generation', F, '64000', 'Output token limit of generation sessions'),
   a('GATEKEEPER_MAX_SOURCE_FIELD_CHARS', 'SM1_MAX_SOURCE_FIELD_CHARS', 'generation', F, '20000', 'Characters kept per source field'),
   a('GATEKEEPER_MAX_SOURCE_PACK_CHARS', 'SM1_MAX_SOURCE_PACK_CHARS', 'generation', F, '400000', 'Characters of the whole source pack'),
-  a('GATEKEEPER_LARGE_CONTEXT', 'SM1_LARGE_CONTEXT', 'generation', F, 'false', 'For a 1M-token model: reference documents reach analysis, design and review whole (up to 510,000 characters; 600,000 per stage), and execution receives the parts its cases refer to (up to 150,000)'),
+  a('GATEKEEPER_LARGE_CONTEXT', 'SM1_LARGE_CONTEXT', 'generation', F, 'false', 'For a 1M-token model: reference documents reach analysis, design and review whole (up to 510,000 characters; 600,000 per stage), and execution receives the parts its cases refer to (up to 510,000)'),
   a('GATEKEEPER_ALLOW_TICKET_VALUES', 'SM1_ALLOW_TICKET_VALUES', 'generation', F, 'false', 'Whether execution sessions may receive test data values taken from ADO tickets (data source 3); identifiers are never refused for their length', { security: true }),
   // publication
   a('GATEKEEPER_PUBLISH_MODEL', 'SM1_PUBLISH_MODEL', 'publication', F, 'sonnet', 'Model of the guarded publication session'),
