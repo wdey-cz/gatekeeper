@@ -1,7 +1,7 @@
 import logoUrl from '../../ui/assets/GateKeeper.webp';
 import { useEffect, useState } from 'react';
 import { errorText, Notice, PublishDialog } from './components';
-import { put, type LargeContextState } from './api';
+import { put, type BudgetState, type LargeContextState } from './api';
 import { AppProvider, useApp, type Area } from './state';
 import { Execute } from './areas/Execute';
 import { Results } from './areas/Results';
@@ -23,32 +23,49 @@ const initials = (actor: string): string => {
   return ((parts[0]?.[0] ?? '') + (parts[1]?.[0] ?? parts[0]?.[1] ?? '')).toUpperCase() || '?';
 };
 
+/** One Workspace-wide on/off switch in the header (a checkbox styled as a switch). The backend refuses a change while a job is running. */
+function HeaderSwitch({ label, on, busy, title, problem, onToggle }: { label: string; on: boolean; busy: boolean; title: string; problem: string | null; onToggle: (on: boolean) => Promise<void> }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const toggle = async (next: boolean) => {
+    setSaving(true); setError(null);
+    try { await onToggle(next); } catch (e) { setError(errorText(e)); } finally { setSaving(false); }
+  };
+  return (
+    <span className="lc-switch">
+      <label className={`lc-toggle${on ? ' on' : ''}`} title={`${title}${busy ? '\nWait until the running job finishes to change it.' : ''}`}>
+        <input type="checkbox" role="switch" aria-label={label} aria-checked={on} checked={on} disabled={busy || saving} onChange={(e) => void toggle(e.target.checked)} />
+        <span className="lc-track" aria-hidden="true"><span className="lc-thumb" /></span>
+        {label}
+      </label>
+      {(error ?? problem) && <span className="lc-error" role="alert">{error ?? problem}</span>}
+    </span>
+  );
+}
+
+const changedBy = (s: { updatedBy: string | null; updatedAt: string | null }) => s.updatedBy ? `Last changed by ${s.updatedBy}${s.updatedAt ? ` on ${new Date(s.updatedAt).toLocaleString()}` : ''}.` : '';
+
 /**
  * Workspace-wide large-context switch. On: reference documents reach analysis, design and review whole (instead of an outline and
- * selected chunks) and execution may receive more reference data. It applies to runs and executions started afterwards; the
- * backend refuses a change while a job is running.
+ * selected chunks) and execution may receive more reference data. It applies to runs and executions started afterwards.
  */
 function LargeContextSwitch({ initial, busy }: { initial: LargeContextState; busy: boolean }) {
   const [state, setState] = useState(initial);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   useEffect(() => setState(initial), [initial]);
-  const toggle = async (enabled: boolean) => {
-    setSaving(true); setError(null);
-    try { setState(await put<LargeContextState>('/api/settings/large-context', { enabled })); } catch (e) { setError(errorText(e)); } finally { setSaving(false); }
-  };
-  const origin = state.source === 'workspace' && state.updatedBy ? `Last changed by ${state.updatedBy}${state.updatedAt ? ` on ${new Date(state.updatedAt).toLocaleString()}` : ''}.` : 'Set by GATEKEEPER_LARGE_CONTEXT (default off).';
-  const title = `Large context ${state.enabled ? 'on' : 'off'}. On: reference documents go to analysis, design and review whole, for 1M-token models; off: as an outline with selected parts. Applies to runs and executions started afterwards. ${origin}${busy ? ' Wait until the running job finishes to change it.' : ''}`;
-  return (
-    <span className="lc-switch">
-      <label className={`lc-toggle${state.enabled ? ' on' : ''}`} title={title}>
-        <input type="checkbox" role="switch" aria-label="Large context" aria-checked={state.enabled} checked={state.enabled} disabled={busy || saving} onChange={(e) => void toggle(e.target.checked)} />
-        <span className="lc-track" aria-hidden="true"><span className="lc-thumb" /></span>
-        Large context
-      </label>
-      {(error ?? state.problem) && <span className="lc-error" role="alert">{error ?? state.problem}</span>}
-    </span>
-  );
+  const origin = state.source === 'workspace' ? changedBy(state) : 'Set by GATEKEEPER_LARGE_CONTEXT (default off).';
+  const title = `Large context ${state.enabled ? 'on' : 'off'}. On: reference documents go to analysis, design and review whole, for 1M-token models; off: as an outline with selected parts. Applies to runs and executions started afterwards. ${origin}`;
+  return <HeaderSwitch label="Large context" on={state.enabled} busy={busy} title={title} problem={state.problem}
+    onToggle={async (enabled) => setState(await put<LargeContextState>('/api/settings/large-context', { enabled }))} />;
+}
+
+/** Unlock budget: hovering lists the budget cap of each kind of session; while on, every cap is ∞ (no cap). */
+function BudgetSwitch({ initial, busy }: { initial: BudgetState; busy: boolean }) {
+  const [state, setState] = useState(initial);
+  useEffect(() => setState(initial), [initial]);
+  const caps = state.caps.map((c) => `${c.label}: ${state.unlocked ? '∞' : c.usd === null ? 'unknown (invalid setting)' : `$${c.usd}`}${c.note && !state.unlocked ? ` (${c.note})` : ''}`).join('\n');
+  const title = `Unlock budget ${state.unlocked ? 'on: sessions run without a budget cap' : 'off: each session stops at its budget cap'}.\n${caps}\nApplies to sessions started afterwards; timeouts and guards still apply. ${state.unlocked ? changedBy(state) : 'Caps are set in .env (GATEKEEPER_*_MAX_BUDGET_USD).'}`;
+  return <HeaderSwitch label="Unlock budget" on={state.unlocked} busy={busy} title={title} problem={state.problem}
+    onToggle={async (unlocked) => setState(await put<BudgetState>('/api/settings/budget', { unlocked }))} />;
 }
 
 function Shell() {
@@ -70,6 +87,7 @@ function Shell() {
           <span className="header-actions">
             {a.resolved && <span className="chip" data-testid="current-story">Story #{a.resolved.storyId}{a.runId ? ` · run ${a.runId}` : ''}</span>}
             {settings?.largeContext && <LargeContextSwitch initial={settings.largeContext} busy={!!busy} />}
+            {settings?.budget && <BudgetSwitch initial={settings.budget} busy={!!busy} />}
             {SECONDARY.map((s) => <button key={s.id} className={`toplink${a.area === s.id ? ' current' : ''}`} aria-current={a.area === s.id ? 'page' : undefined} onClick={() => a.go(s.id)}>{s.label}</button>)}
             {settings && <span className="avatar" title={settings.actor} aria-label={`Signed in as ${settings.actor}`}>{initials(settings.actor)}</span>}
           </span>

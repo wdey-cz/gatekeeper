@@ -14,7 +14,7 @@ process.env.LOCALAPPDATA = mkdtempSync(path.join(os.tmpdir(), 'gk-localappdata-'
 import { AdoClient } from '../../../../utils/ado/adoClient';
 import type { TestManagementConfig } from '../../../../utils/ado/testManagementConfig';
 import { FAKE_PAT, json, type RecordedRequest } from '../../../../utils/ado/__tests__/fakeAdo';
-import type { ClaudeRunOutcome, ClaudeRunRequest } from '../../runtime/claude';
+import { buildClaudeArgs, type ClaudeRunOutcome, type ClaudeRunRequest } from '../../runtime/claude';
 import { ASSUMPTION_REACHABLE, assumptionRunOptions, majorFinding, validDesign, validReview } from '../../__tests__/fixtures/design';
 import { act, executionDesign, pcase, plannerOutput, readAction } from '../../__tests__/fixtures/execution';
 import { outcome, scripted as scriptedBase, slow } from '../../__tests__/fixtures/fakeClaude';
@@ -336,6 +336,36 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     const view = (await damaged.ok('GET', '/api/settings')).largeContext;
     assert.equal(view.enabled, false, 'a damaged file falls back to the configured value');
     assert.match(view.problem, /not recognized/);
+  });
+
+  it('Unlock budget lists the configured caps, removes the budget cap from new sessions, is kept for the Workspace and is refused while a job runs', async () => {
+    const argsOf = () => buildClaudeArgs({ executable: 'claude', cwd: '.', prompt: 'p', appendSystemPrompt: 's', jsonSchema: {}, model: 'opus', timeoutMs: 60_000, maxBudgetUsd: 3, maxMcpOutputTokens: 1000, toolProfile: 'none' });
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const s = await start({ env: { SM1_REVIEW_MAX_BUDGET_USD: '4' }, run: async () => { await gate; return outcome(null, { ok: false, message: 'stopped by the test' }); } });
+    const budget = (await s.ok('GET', '/api/settings')).budget;
+    assert.equal(budget.unlocked, false);
+    assert.deepEqual(budget.caps.map((c: Json) => [c.label, c.usd]), [['Analysis', 5], ['Test design and repair', 5], ['Review', 4], ['Publication', 2], ['Browser and agent sessions', 1.5]]);
+    assert.ok(argsOf().includes('--max-budget-usd'), 'capped by default');
+    assert.equal((await s.raw('PUT', '/api/settings/budget', { unlocked: 1 })).status, 400);
+
+    const job = await s.ok('POST', '/api/jobs/generate', { input: String(STORY) });
+    assert.equal((await s.raw('PUT', '/api/settings/budget', { unlocked: true })).status, 409);
+    release();
+    await s.waitJob(job.jobId);
+
+    const on = await s.ok('PUT', '/api/settings/budget', { unlocked: true });
+    assert.equal(on.unlocked, true);
+    assert.equal(on.updatedBy, ACTOR);
+    assert.equal(on.caps.length, 5, 'the caps stay listed (the UI shows them as infinity)');
+    assert.ok(!argsOf().includes('--max-budget-usd'), 'sessions started now have no budget cap');
+    assert.equal((await s.ok('GET', '/api/settings')).largeContext.source, 'configuration', 'the large-context choice is untouched');
+
+    const restarted = await start({ root: s.root });
+    assert.equal((await restarted.ok('GET', '/api/settings')).budget.unlocked, true, 'kept after a restart');
+    assert.ok(!argsOf().includes('--max-budget-usd'));
+    await restarted.ok('PUT', '/api/settings/budget', { unlocked: false });
+    assert.ok(argsOf().includes('--max-budget-usd'), 'locked again');
   });
 
   it('works without a PAT: ADO endpoints return 503, local review still works', async () => {

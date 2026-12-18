@@ -31,7 +31,7 @@ import { ExecutionPlaywrightReportService } from '../execute/playwrightReportSer
 import { ExecutionPlaywrightRunService, type ExecutionRunDeps } from '../execute/playwrightRun';
 import { PlaywrightRunService, type PlaywrightRunDeps } from '../execute/run';
 import { ExecuteError } from '../execute/store';
-import { browserEnvSources, loadEnvironmentBrowserConfig } from '../browser/config';
+import { browserBudgetUsd, browserEnvSources, loadEnvironmentBrowserConfig } from '../browser/config';
 import { PROJECTS, productInfo } from '../../identity';
 import { configurationSummary, readConfigSources, type ConfigSources } from '../../env';
 import { browserName, environmentChoices } from '../../projects/context';
@@ -54,7 +54,7 @@ import { existingCasesOf, reuseLabel, resolveExistingSteps } from '../publish/re
 import { listRuns, listStories, loadRun as loadStoredRun, readRunView, RunLoadError } from '../publish/runs';
 import { assertPublicationId, assertRunId, assertStoryId, hashOf, PUBLICATION_ID, RUN_ID, StaleRevisionError, StoreError } from '../publish/store';
 import { defaultActor, ResolutionKind, WorkspaceError, WorkspaceService } from '../publish/workspace';
-import { runClaude, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
+import { runClaude, setBudgetUnlockSource, type ClaudeRunOutcome, type ClaudeRunRequest } from '../runtime/claude';
 import { stageLabel } from '../runtime/session';
 import { JobConflictError, JobManager, type JobContext, type JobOutcome } from './jobs';
 import { CSRF_HEADER, securityHeaders, sessionGuard, type SessionSecrets } from './security';
@@ -167,6 +167,7 @@ const JobResources = z.object({ library: z.boolean().optional(), runOnly: z.unio
 const Bodies = {
   input: z.object({ input: z.string().min(1).max(300) }).strict(),
   largeContext: z.object({ enabled: z.boolean() }).strict(),
+  budget: z.object({ unlocked: z.boolean() }).strict(),
   // GateKeeper V2 (Stage 3): an explicit choice to give a run the project reference library and/or the staged run-only
   // resources. Absent or both false: the run behaves exactly as before (per-story resources only).
   jobInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional() }).strict(),
@@ -293,6 +294,8 @@ export function createApp(deps: ServerDeps) {
   const jobs = new JobManager(baseConfig.project.id, () => [pat ?? '', deps.secrets.token, deps.secrets.csrf], deps.now);
   // The V2 header's Workspace-wide switches (large-context mode): one instance for the routes of every project.
   const workspaceSettings = new WorkspaceSettings(baseConfig.artifactRoot, baseConfig.generation, deps.now);
+  // Unlock budget: every Claude session this Workspace starts reads the stored switch when it is launched.
+  setBudgetUnlockSource(() => workspaceSettings.budget().unlocked);
 
   /**
    * Claude runner bound to a job: cancellation, sanitized progress and the current stage. The stage comes
@@ -485,7 +488,28 @@ export function createApp(deps: ServerDeps) {
       writeControls: 'Writes need ADO_ALLOW_WRITES=true in .env, an authorized reviewer, an approved plan and an explicit confirmation. These cannot be changed from the browser.',
       configuration,
       largeContext: workspaceSettings.largeContext(),
+      budget: { ...workspaceSettings.budget(), caps: budgetCaps() },
     });
+  });
+
+  /** The configured budget cap of each kind of session, in USD (shown by the Unlock budget switch; null when the setting is invalid). */
+  const budgetCaps = (): Array<{ label: string; usd: number | null; note?: string }> => {
+    let browser: number | null = null;
+    try { browser = browserBudgetUsd(browserEnvSources(repoRoot, process.env, config.project)); } catch { /* shown as unknown */ }
+    return [
+      { label: 'Analysis', usd: config.maxBudgetUsd },
+      { label: 'Test design and repair', usd: config.generation.generateBudgetUsd },
+      { label: 'Review', usd: config.generation.reviewBudgetUsd },
+      { label: 'Publication', usd: config.publish.budgetUsd },
+      { label: 'Browser and agent sessions', usd: browser, note: 'per session; the Planner and Generator agents per batch' },
+    ];
+  };
+
+  // Unlock budget: sessions started afterwards run without a budget cap. Refused while a job is queued or running, like large-context mode.
+  api.put('/settings/budget', (req, res) => {
+    const { unlocked } = body(Bodies.budget, req);
+    if (jobs.hasActive()) throw new HttpError(409, 'A job is running or queued. Change Unlock budget when no job is running.', 'job-active');
+    res.json({ ...workspaceSettings.setBudgetUnlocked(unlocked, actor), caps: budgetCaps() });
   });
 
   // Large-context mode for new runs and executions. Refused while a job is queued or running, so no job sees both modes.

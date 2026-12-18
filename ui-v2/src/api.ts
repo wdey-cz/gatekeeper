@@ -100,10 +100,13 @@ export interface Settings {
   writeControls?: string;
   configuration?: { settings: Array<{ name: string; status: string; source: string }>; conflicts: string[]; unrecognized: string[] };
   largeContext?: LargeContextState;
+  budget?: BudgetState;
 }
 
 /** Large-context mode: whole reference documents for analysis, design and review, and a larger execution budget (Workspace-wide). */
 export interface LargeContextState { enabled: boolean; source: 'workspace' | 'configuration'; updatedBy: string | null; updatedAt: string | null; problem: string | null }
+/** Unlock budget: while on, Claude sessions run without their budget caps (Workspace-wide). `caps` are the configured caps in USD. */
+export interface BudgetState { unlocked: boolean; updatedBy: string | null; updatedAt: string | null; problem: string | null; caps: Array<{ label: string; usd: number | null; note?: string }> }
 
 export interface LibraryEntry {
   entryId: string; type: 'link' | 'instruction' | 'document' | 'suite'; title: string; status: 'pending' | 'accepted' | 'rejected' | 'retired';
