@@ -471,16 +471,34 @@ test('a run waiting for answers shows plain questions, sends the answers on retr
   await expect(page.getByRole('button', { name: 'Review test cases →' })).toBeVisible();
 });
 
+const headerSwitch = (page: Page, label: string) => page.locator('.lc-toggle').filter({ hasText: label });
+
 test('the Large context switch in the header is stored for the Workspace and kept after a reload', async ({ page }) => {
   await signIn(page);
   const sw = page.getByRole('switch', { name: 'Large context' });
   await expect(sw).not.toBeChecked();
-  await page.locator('.lc-toggle').click();
+  await headerSwitch(page, 'Large context').click();
   await expect(sw).toBeChecked();
   await page.reload();
   await expect(page.getByRole('switch', { name: 'Large context' })).toBeChecked();
-  await expect(page.locator('.lc-toggle')).toHaveAttribute('title', /Last changed by/);
+  await expect(headerSwitch(page, 'Large context')).toHaveAttribute('title', /Last changed by/);
   // Back to the default, so the other tests of this file see the configured mode.
-  await page.locator('.lc-toggle').click();
+  await headerSwitch(page, 'Large context').click();
   await expect(page.getByRole('switch', { name: 'Large context' })).not.toBeChecked();
+});
+
+test('Unlock budget shows the budget cap of each session on hover, and infinity for all while it is on', async ({ page }) => {
+  await signIn(page);
+  const sw = page.getByRole('switch', { name: 'Unlock budget' });
+  const label = headerSwitch(page, 'Unlock budget');
+  await expect(sw).not.toBeChecked();
+  await expect(label).toHaveAttribute('title', /Analysis: \$\d[\s\S]*Review: \$\d[\s\S]*Publication: \$\d/);
+  await label.click();
+  await expect(sw).toBeChecked();
+  await expect(label).toHaveAttribute('title', /Analysis: ∞\nTest design and repair: ∞\nReview: ∞\nPublication: ∞\nBrowser and agent sessions: ∞/);
+  await page.reload();
+  await expect(page.getByRole('switch', { name: 'Unlock budget' })).toBeChecked();
+  // Back to the caps, so the other tests of this file run with them.
+  await headerSwitch(page, 'Unlock budget').click();
+  await expect(page.getByRole('switch', { name: 'Unlock budget' })).not.toBeChecked();
 });

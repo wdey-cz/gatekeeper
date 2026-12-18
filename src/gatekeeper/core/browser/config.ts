@@ -147,6 +147,11 @@ function num(source: Record<string, string | undefined>, key: string, dflt: numb
   return n;
 }
 
+/** The budget cap of one browser session (GATEKEEPER_BROWSER_MAX_BUDGET_USD); the Planner and Generator agents get it per batch. */
+export function browserBudgetUsd(source: Record<string, string | undefined>): number {
+  return num(source, 'SM1_BROWSER_MAX_BUDGET_USD', 1.5, 0.1, 10);
+}
+
 function bool(source: Record<string, string | undefined>, key: string, dflt: boolean): boolean {
   const v = source[key]?.trim().toLowerCase();
   if (v === undefined || v === '') return dflt;
@@ -238,7 +243,7 @@ export function loadEnvironmentBrowserConfig(environmentKey: string, source: Rec
     profileDir,
     mcpVersion: version,
     model,
-    budgetUsd: num(source, 'SM1_BROWSER_MAX_BUDGET_USD', 1.5, 0.1, 10),
+    budgetUsd: browserBudgetUsd(source),
     sessionTimeoutMs: num(source, 'SM1_BROWSER_SESSION_TIMEOUT_MS', 600_000, 60_000, 1_800_000),
     maxToolCalls: num(source, 'SM1_BROWSER_MAX_TOOL_CALLS', 40, 5, 150),
     claudePath: source.SM1_CLAUDE_PATH?.trim() || undefined,
