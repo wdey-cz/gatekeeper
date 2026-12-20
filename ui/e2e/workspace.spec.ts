@@ -112,11 +112,11 @@ test('shows the Cozeva Green theme and the primary logo from the built Workspace
 
 test('renders sandbox project metadata dynamically and disables unsupported capabilities', async ({ page }) => {
   await page.goto(`http://127.0.0.1:${SANDBOX_PORT}/auth?token=${TOKEN}`);
-  await expect(page.getByTestId('project')).toHaveText('Project: Sandbox');
+  await expect(page.getByTestId('project')).toHaveText('Project: Test Product');
   const response = await page.request.get(`http://127.0.0.1:${SANDBOX_PORT}/api/settings`);
   expect(response.ok()).toBeTruthy();
   const settings = await response.json();
-  expect(settings.project.registeredProjects).toEqual([{ id: 'sm1', displayName: 'SM1' }]);
+  expect(settings.project.registeredProjects).toEqual([{ id: 'sm1', displayName: 'SM1' }, { id: 'nova', displayName: 'Nova' }, { id: 'cozeva', displayName: 'Cozeva' }, { id: 'udp', displayName: 'UDP' }]);
   expect(settings.project.applicationDetails.map((a: { id: string }) => a.id)).toEqual(['catalog', 'orders']);
   expect(settings.project.environments.map((e: { id: string }) => e.id)).toEqual(['integration', 'preview', 'production']);
   expect(settings.project.browser).toMatchObject({ channel: 'chromium', required: true });

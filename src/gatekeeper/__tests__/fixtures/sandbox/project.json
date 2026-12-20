@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.0",
   "id": "sandbox",
-  "displayName": "Sandbox",
+  "displayName": "Test Product",
   "description": "Synthetic test-only project: a catalog and an order desk on reserved .test hosts. Never registered outside the tests.",
   "policy": "sandbox",
   "applications": [
@@ -40,7 +40,8 @@
   "browserChannel": "chromium",
   "workItems": {
     "provider": "azure-devops",
-    "fields": { "product": "Custom.Application", "functionalArea": "Custom.Module" }
+    "fields": { "product": "Custom.Application", "functionalArea": "Custom.Module" },
+    "settings": { "organization": "SANDBOX_ADO_ORG", "project": "SANDBOX_ADO_PROJECT" }
   },
   "testManagement": {
     "provider": "azure-devops",

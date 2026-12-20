@@ -66,6 +66,11 @@ export interface ProjectContext {
   readonly environmentPolicy: Readonly<Record<string, PolicyEnvironment>>;
   readonly browserChannel: string;
   readonly fields: { product: string; functionalArea: string; testCaseCategory: string };
+  /**
+   * Setting names of this product's own ADO organization and project(s) (`workItems.settings`, an optional override); null for the
+   * historical SM1 project and for every product without an override, which use the shared ADO_ORG / ADO_PROJECT(S) (see `projectAdoEnv`).
+   */
+  readonly adoSettings: { organization: string; project?: string; projects?: string } | null;
   readonly defaultLinkType: 'related' | 'parent' | 'tests' | 'none';
   readonly knowledge: { analysis: readonly KnowledgeResource[]; execution: readonly KnowledgeResource[] };
   readonly automation: { pageObjectRoots: readonly string[]; stepDefinitionRoots: readonly string[] };
@@ -176,6 +181,17 @@ export function loadProjectContext(registration: { id: string; profileDir: strin
   // Browser channel: only a channel the policy permits.
   if (p.browserChannel !== undefined && !pol.browser.channels.includes(p.browserChannel)) fail(`browser channel "${p.browserChannel}" is not permitted by policy "${pol.id}".`);
 
+  // ADO settings: the historical SM1 project keeps ADO_ORG / ADO_PROJECT(S); another project names its own, distinct, non-credential settings.
+  const ado = p.workItems.settings;
+  if (ado) {
+    if (pol.legacy) fail('the historical SM1 project uses ADO_ORG and ADO_PROJECT(S); it declares no ADO setting names.');
+    for (const name of [ado.organization, ado.project, ado.projects].filter((n): n is string => n !== undefined)) {
+      if (isForbiddenChildName(name) || RESERVED_SETTING.test(name)) fail(`"${name}" cannot hold an ADO organization or project.`);
+      if (settings.has(name)) fail(`setting "${name}" is used more than once.`);
+      settings.add(name);
+    }
+  }
+
   // Namespaces: the historical SM1 namespace for the legacy policy, the project's own ID otherwise.
   if (pol.legacy) {
     if (p.publication.namespace !== 'sm1' || p.artifacts.namespace !== 'sm1') fail('the historical SM1 namespace is "sm1".');
@@ -224,6 +240,7 @@ export function loadProjectContext(registration: { id: string; profileDir: strin
     environmentPolicy,
     browserChannel: p.browserChannel ?? pol.browser.channels[0],
     fields: { product: p.workItems.fields.product, functionalArea: p.workItems.fields.functionalArea, testCaseCategory: p.testManagement.fields.testCaseCategory },
+    adoSettings: ado ? { organization: ado.organization, ...(ado.project ? { project: ado.project } : {}), ...(ado.projects ? { projects: ado.projects } : {}) } : null,
     defaultLinkType: p.testManagement.defaultLinkType,
     knowledge: { analysis: knowledge(p.knowledge.analysis), execution: knowledge(p.knowledge.execution) },
     automation: { pageObjectRoots: p.automation.pageObjectRoots, stepDefinitionRoots: p.automation.stepDefinitionRoots },

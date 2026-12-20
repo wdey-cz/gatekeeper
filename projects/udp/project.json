@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "1.0",
+  "id": "udp",
+  "displayName": "UDP",
+  "description": "UDP stories and test cases in Azure DevOps. Onboarding in progress: the application details, execution environments and the synthetic-data statement are not supplied yet (see ONBOARDING.md).",
+  "policy": "udp",
+  "applications": [
+    {
+      "id": "udp-app",
+      "displayName": "UDP",
+      "productAliases": [],
+      "urlSettings": {},
+      "landingPath": "/",
+      "knowledge": {
+        "patientLevelContentOnLanding": true,
+        "sensitiveViews": [],
+        "unsafeControls": [],
+        "observations": []
+      }
+    }
+  ],
+  "environments": [],
+  "browserCheckEnvironments": [],
+  "workItems": {
+    "provider": "azure-devops",
+    "fields": { "product": "Custom.Product", "functionalArea": "Custom.FunctionalArea" }
+  },
+  "testManagement": {
+    "provider": "azure-devops",
+    "fields": { "testCaseCategory": "Custom.TestCaseCategory" },
+    "suiteConvention": "product-suite-under-root",
+    "defaultLinkType": "tests"
+  },
+  "publication": { "namespace": "udp" },
+  "artifacts": { "namespace": "udp" },
+  "knowledge": {
+    "analysis": ["knowledge/analysis.md"],
+    "execution": ["knowledge/execution.md"]
+  },
+  "automation": { "pageObjectRoots": [], "stepDefinitionRoots": [] },
+  "capabilities": ["analyze", "generate", "review", "publish", "execution-plan", "execute"]
+}

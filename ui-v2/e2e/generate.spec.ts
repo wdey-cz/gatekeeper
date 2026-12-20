@@ -308,7 +308,7 @@ test('results: empty states, failed and blocked cases with errors and evidence, 
   await expect(cards.nth(0)).toContainText('Members with an open gap are listed.');
   await expect(cards.nth(0)).toContainText('The list is empty.');
   await expect(cards.nth(0)).toContainText('Timed out waiting for the member list.');
-  await expect(cards.nth(0).getByRole('link', { name: /Screenshot EV-0001/ })).toHaveAttribute('href', new RegExp(`/executions/${EX}/evidence/EV-0001$`));
+  await expect(cards.nth(0).getByRole('link', { name: /Screenshot EV-0001/ })).toHaveAttribute('href', new RegExp(`/executions/${EX}/evidence/EV-0001\\?project=sm1$`));
   await expect(cards.nth(1)).toContainText('Blocked');
   await expect(cards.nth(1)).toContainText('Sign-in did not complete before the timeout.');
   await expect(page.getByText('TC-003')).toHaveCount(0);

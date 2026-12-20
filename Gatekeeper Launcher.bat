@@ -20,8 +20,11 @@ $Team = @{
   FolderName = 'gatekeeper'
 }
 $TeamSettings = [ordered]@{
+  # Shared by every product (SM1, Nova, Cozeva, UDP): products are not Azure DevOps projects. The first ADO project listed is the default
+  # one. Update never reorders a value already in a person's .env; to make Portfolio their default, they reorder it themselves.
   'ADO_ORG'                      = 'vatica'
-  'ADO_PROJECTS'                 = 'Sandbox,Portfolio'
+  'ADO_PROJECTS'                 = 'Portfolio,Sandbox'
+  # SM1's application URLs. Nova, Cozeva and UDP have none yet; they are added here once their onboarding names them.
   'DEVTEST_ORION'                = 'https://devtest.cozeva.com/orion/queue'
   'DEVTEST_COMPASS'              = 'https://devtest.cozeva.com/compass/ui/main'
   'QASTAGE_ORION'                = 'https://qastage.cozeva.com/orion/queue'

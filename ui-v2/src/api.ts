@@ -12,8 +12,32 @@ let csrf: { header: string; token: string } | null = null;
 let activeProjectId: string | null = null;
 let activeAdoProject: string | null = null;
 let activePublishProject: string | null = null;
+/**
+ * The selection revision (P.2): it changes every time this tab selects a Gatekeeper project, also when it selects the same project again
+ * (SM1 → Sandbox → SM1). A request remembers the revision it started under; an answer that arrives after the selection changed is dropped (its
+ * promise never settles), so no late answer of an earlier selection can change what the current selection shows.
+ */
+let selection = 0;
 
 export function setActiveProjectId(projectId: string | null): void { activeProjectId = projectId; }
+/**
+ * Selects the Gatekeeper project of this tab: every later request names it, every request still under way is dropped when it answers, and
+ * the story's Azure DevOps project and the publication destination of the previous project are forgotten. Other tabs are not affected.
+ */
+export function selectProject(projectId: string | null): void {
+  activeProjectId = projectId;
+  activeAdoProject = null;
+  activePublishProject = null;
+  selection += 1;
+}
+/**
+ * A URL the browser opens itself (a download, an image, a CSV export) cannot carry the project header, so it names the selected project as
+ * `?project=`; the server routes such a GET to that project.
+ */
+export function linkUrl(url: string): string {
+  return activeProjectId ? `${url}${url.includes('?') ? '&' : '?'}project=${encodeURIComponent(activeProjectId)}` : url;
+}
+const dropped = <T,>(): Promise<T> => new Promise<T>(() => { /* an answer for an earlier selection: never settles */ });
 /** The Azure DevOps project of the story that is open (several can be configured; the server checks it). */
 export function setActiveAdoProject(project: string | null): void { activeAdoProject = project; }
 
@@ -36,22 +60,34 @@ async function session(): Promise<{ header: string; token: string }> {
  * Per-request source project. Left out, a request carries the project of the open story (`x-gatekeeper-ado-project`). A string names the
  * story's own project for this request only (reading a story other than the open one); `null` sends none, so the server settles the
  * project from the story's stored runs. Nothing here changes the open story's project.
+ * `workspace`: a Workspace-wide request (the project list, the remembered project, the job activity): it names no project and is never
+ * dropped when the selection changes.
  */
-export interface RequestOptions { adoProject?: string | null }
+export interface RequestOptions { adoProject?: string | null; workspace?: boolean }
 
 export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, body?: unknown, opts: RequestOptions = {}): Promise<T> {
+  const started = selection;
+  const stale = () => !opts.workspace && started !== selection;
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (activeProjectId) headers['x-gatekeeper-project'] = activeProjectId;
-  const sourceProject = opts.adoProject === undefined ? activeAdoProject : opts.adoProject;
+  if (activeProjectId && !opts.workspace) headers['x-gatekeeper-project'] = activeProjectId;
+  const sourceProject = opts.workspace ? null : opts.adoProject === undefined ? activeAdoProject : opts.adoProject;
   if (sourceProject) headers['x-gatekeeper-ado-project'] = sourceProject;
-  if (activePublishProject && PUBLISH_URL.test(url)) headers['x-gatekeeper-publish-project'] = activePublishProject;
+  if (activePublishProject && !opts.workspace && PUBLISH_URL.test(url)) headers['x-gatekeeper-publish-project'] = activePublishProject;
   if (method !== 'GET') {
     const c = await session();
     headers[c.header] = c.token;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(url, { method, headers, credentials: 'same-origin', body: body === undefined ? undefined : JSON.stringify(body) });
-  const text = await res.text();
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(url, { method, headers, credentials: 'same-origin', body: body === undefined ? undefined : JSON.stringify(body) });
+    text = await res.text();
+  } catch (error) {
+    if (stale()) return dropped<T>();
+    throw error;
+  }
+  if (stale()) return dropped<T>();
   let data: unknown = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
   if (!res.ok) {
@@ -64,11 +100,20 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url:
 export const get = <T,>(url: string) => request<T>('GET', url);
 /** A read whose answer is text, not JSON (a rendered Gherkin file). Same headers and same-origin cookie as every other read. */
 export async function getText(url: string): Promise<string> {
+  const started = selection;
   const headers: Record<string, string> = { Accept: 'text/plain' };
   if (activeProjectId) headers['x-gatekeeper-project'] = activeProjectId;
   if (activeAdoProject) headers['x-gatekeeper-ado-project'] = activeAdoProject;
-  const res = await fetch(url, { method: 'GET', headers, credentials: 'same-origin' });
-  const text = await res.text();
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(url, { method: 'GET', headers, credentials: 'same-origin' });
+    text = await res.text();
+  } catch (error) {
+    if (started !== selection) return dropped<string>();
+    throw error;
+  }
+  if (started !== selection) return dropped<string>();
   if (!res.ok) {
     let d: { error?: string; code?: string } = {};
     try { d = JSON.parse(text) as typeof d; } catch { d = {}; }
@@ -81,11 +126,27 @@ export const getFor = <T,>(url: string, adoProject: string | null) => request<T>
 export const post = <T,>(url: string, body: unknown = {}) => request<T>('POST', url, body);
 export const put = <T,>(url: string, body: unknown) => request<T>('PUT', url, body);
 export const del = <T,>(url: string) => request<T>('DELETE', url);
+/** Workspace-wide reads and writes (P.2): no project header, never dropped when the selection changes. */
+export const getWorkspace = <T,>(url: string) => request<T>('GET', url, undefined, { workspace: true });
+export const putWorkspace = <T,>(url: string, body: unknown) => request<T>('PUT', url, body, { workspace: true });
+
+/** The Gatekeeper products this Workspace serves (the header's product selector). An unavailable product says why. */
+export interface WorkspaceProjects {
+  startupProject: string; rememberedProject: string | null;
+  projects: Array<{ id: string; displayName: string; available: boolean; problem: string | null; executionReady?: boolean }>;
+}
+/** The shared job queue's activity, Workspace-wide: which project's job of which kind is running or waiting (nothing else). */
+export interface WorkspaceActivity { jobs: Array<{ projectId: string; projectName: string; kind: string; state: 'queued' | 'running' }> }
 
 // ---------------------------------------------------------------- response shapes (display only)
 
 export interface Settings {
-  project?: { id: string; displayName: string; environments: Array<{ id: string; displayName: string; selectable: boolean; available: boolean; liveValidated?: boolean; restriction?: string }> };
+  project?: {
+    id: string; displayName: string; environments: Array<{ id: string; displayName: string; selectable: boolean; available: boolean; liveValidated?: boolean; restriction?: string }>;
+    /** P.3: what the product still lacks (names only) and where its Azure DevOps settings come from. */
+    onboarding?: { executionReady: boolean; items: string[] };
+    adoConfiguration?: { source: 'shared' | 'product'; settings: string[] };
+  };
   ado: { organization: string; project: string; patConfigured: boolean; writesEnabled: boolean } | null;
   adoError: string | null;
   adoWarnings?: string[];

@@ -46,6 +46,20 @@ export interface JobOutcome { state: Exclude<JobState, 'queued' | 'running'>; ru
 
 export class JobConflictError extends Error {}
 
+/**
+ * One Gatekeeper project's view of the shared queue (see `JobManager.forProject`). Jobs submitted through it carry that project for their whole
+ * life, and listing, reading, subscribing and cancelling never reach another project's jobs. `hasActive` reports the shared queue.
+ */
+export interface ProjectJobs {
+  readonly projectId: string;
+  submit: JobManager['submit'];
+  list: (projectId?: string) => Job[];
+  get: (jobId: string, projectId?: string) => Job | null;
+  subscribe: (jobId: string, listener: (event: { type: 'log' | 'state'; data: unknown }) => void, projectId?: string) => () => void;
+  cancel: (jobId: string, projectId?: string) => Job;
+  hasActive: () => boolean;
+}
+
 const MAX_LOGS = 2000;
 const MAX_FINISHED = 50;
 
@@ -64,8 +78,10 @@ export function sanitizeLog(text: string, secrets: readonly string[] = []): stri
 
 /**
  * In-process job manager. Only one job runs at a time (each job uses Claude subscription usage);
- * others wait in a FIFO queue. A second job for the same story and operation is refused while one
- * is queued or running. Ordinary HTTP requests are never blocked by a running job.
+ * others wait in a FIFO queue. A second job for the same project, story and operation is refused while one
+ * is queued or running. Ordinary HTTP requests are never blocked by a running job. One queue serves every
+ * Gatekeeper project of the Workspace: each job is stamped with the project it was submitted in (never taken
+ * from a request body or a model), and every read, subscription and cancellation is scoped to that project.
  */
 export class JobManager {
   private readonly jobs = new Map<string, Job>();
@@ -75,13 +91,29 @@ export class JobManager {
   private readonly queue: string[] = [];
   private active: string | null = null;
 
+  /** `projectId`: the Workspace's starting project, used when a caller names none (the historical single-project behaviour). */
   constructor(readonly projectId: string, private readonly secrets: () => string[] = () => [], private readonly now: () => Date = () => new Date()) {}
 
-  submit(input: { kind: JobKind; storyId: number; runId?: string | null; publicationId?: string | null; cancelMode?: Job['cancelMode'] }, runner: (ctx: JobContext) => Promise<JobOutcome>): Job {
-    const dup = [...this.jobs.values()].find((j) => j.kind === input.kind && j.storyId === input.storyId && (j.state === 'queued' || j.state === 'running'));
+  /** The view one project's routes use: everything is bound to `projectId`. */
+  forProject(projectId: string): ProjectJobs {
+    return {
+      projectId,
+      submit: (input, runner) => this.submit({ ...input, projectId }, runner),
+      list: (p = projectId) => this.list(p),
+      get: (jobId, p = projectId) => this.get(jobId, p),
+      subscribe: (jobId, listener, p = projectId) => this.subscribe(jobId, listener, p),
+      cancel: (jobId, p = projectId) => this.cancel(jobId, p),
+      hasActive: () => this.hasActive(),
+    };
+  }
+
+  submit(input: { kind: JobKind; storyId: number; runId?: string | null; publicationId?: string | null; cancelMode?: Job['cancelMode']; projectId?: string }, runner: (ctx: JobContext) => Promise<JobOutcome>): Job {
+    const projectId = input.projectId ?? this.projectId;
+    // Story IDs repeat across Gatekeeper projects, so a duplicate is the same project, story and operation.
+    const dup = [...this.jobs.values()].find((j) => j.projectId === projectId && j.kind === input.kind && j.storyId === input.storyId && (j.state === 'queued' || j.state === 'running'));
     if (dup) throw new JobConflictError(`A ${input.kind} job for story ${input.storyId} is already ${dup.state} (${dup.jobId}).`);
     const job: Job = {
-      jobId: `J${this.now().getTime().toString(36)}${randomBytes(3).toString('hex')}`, projectId: this.projectId, kind: input.kind, storyId: input.storyId, runId: input.runId ?? null,
+      jobId: `J${this.now().getTime().toString(36)}${randomBytes(3).toString('hex')}`, projectId, kind: input.kind, storyId: input.storyId, runId: input.runId ?? null,
       publicationId: input.publicationId ?? null, state: 'queued', stage: 'queued', session: null, createdAt: this.now().toISOString(), startedAt: null, finishedAt: null,
       elapsedMs: 0, logs: [], error: null, result: null, cancelMode: input.cancelMode ?? 'terminate', cancelRequested: false,
     };
@@ -95,11 +127,11 @@ export class JobManager {
   }
 
   list(projectId = this.projectId): Job[] {
-    if (projectId !== this.projectId) return [];
     return [...this.jobs.values()].filter((j) => j.projectId === projectId).map((j) => this.view(j)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
+  /** Every project's queued and running jobs (used on shutdown only). */
+  activeJobs(): Job[] { return [...this.jobs.values()].filter((j) => j.state === 'queued' || j.state === 'running').map((j) => this.view(j)); }
   get(jobId: string, projectId = this.projectId): Job | null {
-    if (projectId !== this.projectId) return null;
     const j = this.jobs.get(jobId);
     return j?.projectId === projectId ? this.view(j) : null;
   }
@@ -117,7 +149,7 @@ export class JobManager {
   /** Queued jobs are removed; running jobs are asked to stop (Claude sessions are terminated). */
   cancel(jobId: string, projectId = this.projectId): Job {
     const job = this.jobs.get(jobId);
-    if (!job || job.projectId !== projectId || projectId !== this.projectId) throw new Error('not-found');
+    if (!job || job.projectId !== projectId) throw new Error('not-found');
     if (job.state === 'queued') {
       this.queue.splice(this.queue.indexOf(jobId), 1);
       this.finish(job, { state: 'cancelled', error: 'Cancelled before it started.' });

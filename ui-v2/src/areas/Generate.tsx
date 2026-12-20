@@ -28,7 +28,7 @@ function activeStage(job: Job): string {
 }
 
 function pipelineRows(job: Job | null, selectedRefs: number, libraryOn: boolean, fetched = false): Row[] {
-  const refsNote = selectedRefs || libraryOn ? `${selectedRefs ? `${selectedRefs} story resource${selectedRefs === 1 ? '' : 's'}` : ''}${selectedRefs && libraryOn ? ' and ' : ''}${libraryOn ? 'approved project references' : ''} frozen with the run` : 'No references selected';
+  const refsNote = selectedRefs || libraryOn ? `${selectedRefs ? `${selectedRefs} story resource${selectedRefs === 1 ? '' : 's'}` : ''}${selectedRefs && libraryOn ? ' and ' : ''}${libraryOn ? 'approved product references' : ''} frozen with the run` : 'No references selected';
   const rows: Row[] = PIPELINE_LABELS.map((label) => ({ label, state: 'todo' as RowState, note: null }));
   if (!job) return rows;
   const s = activeStage(job);
@@ -239,7 +239,7 @@ export function Generate() {
               {infoOpen && <p className="popover" role="note">Help give more context by providing relevant references.</p>}
               <TestResources storyId={checked?.storyId ?? null} locked={!!running} selected={selected} setSelected={setSelected} />
               <label className="check lib-check"><input type="checkbox" checked={useLib && !!libCount} onChange={(e) => setUseLib(e.target.checked)} disabled={!libCount || running} />
-                Also use approved project references <span className="muted small">{libCount ? `(${libCount})` : '(none approved yet)'}</span> <button type="button" className="link" onClick={() => a.go('resources')}>Manage</button></label>
+                Also use approved product references <span className="muted small">{libCount ? `(${libCount})` : '(none approved yet)'}</span> <button type="button" className="link" onClick={() => a.go('resources')}>Manage</button></label>
             </div>
 
             {answerRuns.length > 0 && (

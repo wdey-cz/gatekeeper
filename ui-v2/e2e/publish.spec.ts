@@ -50,7 +50,7 @@ test('Publish offers the configured projects, defaults to the story\'s source pr
   await expect(page.getByTestId('publish-project').getByRole('radio')).toHaveText(['Sandbox', 'Portfolio']);
   await expect(radio(page, 'Sandbox')).toHaveAttribute('aria-checked', 'true');
   await expect(radio(page, 'Portfolio')).toHaveAttribute('aria-checked', 'false');
-  await expect(page.getByTestId('source-project')).toContainText('Source project (where this story was generated): Sandbox');
+  await expect(page.getByTestId('source-project')).toContainText('Source ADO project (where this story was generated): Sandbox');
   // Same project: no restriction notice, and the existing destination step is usable.
   await expect(page.getByText('Cross-project publishing is not supported yet')).toHaveCount(0);
   await page.getByLabel('Test plan ID').fill('11');
@@ -140,7 +140,7 @@ test('the publication preview names the destination project, the child suite and
   await openPublish(page);
   const plan = page.getByTestId('plan');
   await expect(plan).toBeVisible();
-  await expect(page.getByTestId('plan-project')).toContainText('Destination project Portfolio');
+  await expect(page.getByTestId('plan-project')).toContainText('Destination ADO project Portfolio');
   await expect(plan).toContainText('Portfolio Plan/Parent/1001 - Show widget as readable text (new)');
   await expect(plan).toContainText('Will create 1');
   await expect(plan).toContainText('Links will cross projects');

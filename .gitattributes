@@ -1,3 +1,6 @@
 # Windows batch files need CRLF line endings on every checkout.
 *.bat text eol=crlf
 *.cmd text eol=crlf
+# Product knowledge (registered in projects/<id>/project.json) is hashed byte for byte, and execution plans and execution stories bind those
+# hashes: LF on every checkout, so a Windows checkout (core.autocrlf=true) hashes exactly like the committed file.
+projects/*/knowledge/*.md text eol=lf

@@ -8,7 +8,7 @@ import { bindAnswers } from '../pipeline/questions';
 import { PIPELINE_STAGES, type RunRecord, type RunRequest } from '../pipeline/stages';
 import type { LibraryAnalysisData, PlanData } from '../pipeline/stageData';
 import { listRuns } from '../publish/runs';
-import type { JobContext, JobManager, JobOutcome } from './jobs';
+import type { JobContext, JobOutcome, ProjectJobs } from './jobs';
 
 /**
  * Generate pipeline routes: what a run is doing, which questions it waits on, and retry (with answers). They only read run.json and
@@ -20,7 +20,8 @@ import type { JobContext, JobManager, JobOutcome } from './jobs';
 export interface PipelineRouteDeps {
   api: Router;
   config: GatekeeperConfig;
-  jobs: JobManager;
+  /** The project's view of the shared job queue. */
+  jobs: ProjectJobs;
   storyParam: (raw: string) => number;
   runParam: (raw: string) => string;
   /** The deps of a pipeline job: the job's Claude runner, stage announcements and the process-wide settings. */

@@ -4,7 +4,10 @@
  * policy by ID. A policy governs only the project IDs it names, so another project cannot acquire SM1's
  * hosts, identity providers or synthetic-data declaration by referencing the policy ID "sm1".
  */
+import { COZEVA_POLICY } from './cozeva/policy';
+import { NOVA_POLICY } from './nova/policy';
 import { SM1_POLICY } from './sm1/policy';
+import { UDP_POLICY } from './udp/policy';
 import type { TrustedProjectPolicy } from './types';
 
 export type { PolicyEnvironment, TrustedProjectPolicy } from './types';
@@ -60,5 +63,8 @@ export function createPolicyRegistry(policies: readonly TrustedProjectPolicy[]):
   return { get: (id) => map.get(id), ids: () => [...map.keys()] };
 }
 
-/** The real, reviewed policies. Only SM1. The synthetic test project's policy is never registered here. */
-export const TRUSTED_POLICIES: PolicyRegistry = createPolicyRegistry([SM1_POLICY]);
+/**
+ * The real, reviewed policies: SM1 and, since P.3, the products Nova, Cozeva and UDP (onboarding placeholders that authorize no execution
+ * yet). The synthetic test project's policy is never registered here.
+ */
+export const TRUSTED_POLICIES: PolicyRegistry = createPolicyRegistry([SM1_POLICY, NOVA_POLICY, COZEVA_POLICY, UDP_POLICY]);

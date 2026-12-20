@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { ADO_CONFIG_KEYS, legacyPlanSettings, loadAdoProjects, type AdoTarget } from '../../utils/ado/testManagementConfig';
+import { ADO_CONFIG_KEYS, ConfigError, legacyPlanSettings, loadAdoProjects, type AdoTarget } from '../../utils/ado/testManagementConfig';
 import { aliasesIn, applyResolution, readConfigSources, resolveSettings, settingLabel, withSetting } from '../env';
 import { defaultProjectContext } from '../projects/registry';
 import type { ProjectContext } from '../projects/context';
@@ -248,8 +248,55 @@ export function resolveArtifactRoot(env: NodeJS.ProcessEnv, repoRoot: string, pr
 /** The reviewer allowlist rule of loadConfig (comma-separated, trimmed, empty entries dropped). */
 export const parseAuthorizedReviewers = (env: NodeJS.ProcessEnv): string[] => (env.SM1_AUTHORIZED_REVIEWERS ?? '').split(',').map((x) => x.trim()).filter(Boolean);
 
+/** The shared Azure DevOps target settings: one organization and its enabled ADO projects, the same for every product without an override. */
+const SHARED_ADO_TARGET_SETTINGS = ['ADO_ORG', 'ADO_PROJECT', 'ADO_PROJECTS'] as const;
+/** SM1's own ADO settings: the ignored legacy plan settings and the default story. No other product reads them. */
+const SM1_ONLY_ADO_SETTINGS = ['ADO_PLAN_ID', 'ADO_PLAN_NAME', 'ADO_PLAN_IDS', 'ADO_PLAN_NAMES', 'ADO_STORY'] as const;
+
+/**
+ * The environment as one Gatekeeper product sees its Azure DevOps target (owner decision of 2026-12-19, P.3, superseding D4 and Q1):
+ * - ADO_ORG with ADO_PROJECTS (or ADO_PROJECT) is the **shared** Azure DevOps configuration of the Workspace. Every product that declares
+ *   no override uses it on purpose: the products are not ADO projects, and all of them work in the same organization and ADO projects. The
+ *   first listed ADO project is the default one. The personal ADO_PAT and ADO_ALLOW_WRITES are shared too.
+ * - A product may declare an override (`workItems.settings`, setting names only). It then reads only those settings, mapped onto the same
+ *   names so the existing ADO code applies unchanged; the shared values are removed first, so a missing override value stays missing.
+ * - SM1's ignored legacy plan settings and its default story (ADO_STORY) are SM1's only.
+ */
+export function projectAdoEnv<T extends Record<string, string | undefined>>(env: T, project: Pick<ProjectContext, 'legacyNamespace' | 'adoSettings'>): T {
+  if (project.legacyNamespace) return env;
+  const view: Record<string, string | undefined> = { ...env };
+  for (const k of SM1_ONLY_ADO_SETTINGS) delete view[k];
+  const s = project.adoSettings;
+  if (!s) return view as T;
+  for (const k of SHARED_ADO_TARGET_SETTINGS) delete view[k];
+  const put = (to: string, from: string | undefined) => { const v = from === undefined ? undefined : env[from]; if (v !== undefined) view[to] = v; };
+  put('ADO_ORG', s.organization);
+  put('ADO_PROJECT', s.project);
+  put('ADO_PROJECTS', s.projects);
+  return view as T;
+}
+
+/** The Azure DevOps settings a product reads: the shared ones, or the names of its own override. Names only, for display. */
+export function adoConfigurationSource(project: Pick<ProjectContext, 'adoSettings'>): { source: 'shared' | 'product'; settings: string[] } {
+  const s = project.adoSettings;
+  return s ? { source: 'product', settings: [s.organization, s.project ?? s.projects!] } : { source: 'shared', settings: ['ADO_ORG', 'ADO_PROJECTS (or ADO_PROJECT)'] };
+}
+
+/** Refuses a product whose ADO override is not set, naming its settings (it never uses the shared ones instead). Without an override: nothing to check here. */
+export function requireProjectAdo(env: Record<string, string | undefined>, project: ProjectContext): void {
+  if (project.legacyNamespace) return;
+  const s = project.adoSettings;
+  if (!s) return;
+  const set = (name: string | undefined) => name !== undefined && (env[name] ?? '').trim() !== '';
+  const projectName = s.project ?? s.projects!;
+  if (!set(s.organization) || !set(projectName)) throw new ConfigError(`Project "${project.id}" has no Azure DevOps configuration: set ${s.organization} and ${projectName} in .env. A product with its own ADO settings never uses the shared ADO_ORG / ADO_PROJECTS instead.`);
+}
+
 /** Loads configuration from non-secret environment variables with bounded, validated values. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = process.cwd(), project: ProjectContext = defaultProjectContext()): GatekeeperConfig {
+  requireProjectAdo(env, project);
+  // The project's own ADO target (SM1: unchanged); every other setting is read from `env` as before.
+  const adoEnv = projectAdoEnv(env, project);
   const model = (env.SM1_MODEL ?? 'opus').trim();
   if (!/^[A-Za-z0-9._\-\[\]]{1,64}$/.test(model)) throw withSetting(new Error(`${settingLabel(env, 'SM1_MODEL')} has an invalid value: "${model}".`), 'SM1_MODEL');
 
@@ -257,13 +304,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, repoRoot = proc
   // Milestone R.4: the generic Gatekeeper skills, with the project's knowledge supplied as data.
   const skill = (name: string) => path.join(repoRoot, '.claude', 'skills', name, 'SKILL.md');
 
-  const targets = loadAdoProjects(env);
+  const targets = loadAdoProjects(adoEnv);
   const config: GatekeeperConfig = {
     repoRoot,
     project,
     target: targets[0],
     targets,
-    ignoredPlanSettings: legacyPlanSettings(env),
+    ignoredPlanSettings: legacyPlanSettings(adoEnv),
     artifactRoot,
     skillPath: skill('gatekeeper-analyze'),
     generation: {

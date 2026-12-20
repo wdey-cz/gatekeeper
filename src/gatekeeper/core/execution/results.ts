@@ -26,7 +26,7 @@ export const AgentReport = z.object({
     name: z.string().min(1).max(120).describe('requiredData name from the plan entry'),
     found: z.boolean(),
     whySuitable: text(600).describe('Why the selected record fits the case (its observable properties); not "it was the first one"'),
-    localReference: text(200).describe('How to find the record again in the application, described (for example "third row of the Work Queue filtered by status Open"); no copied identifiers'),
+    localReference: text(200).describe('How to find the record again in the application, described (for example "third row of the list filtered by status Open"); no copied identifiers'),
   }).strict()).max(20),
   actions: z.array(z.object({
     actionId: z.string().regex(ACTION_ID),
