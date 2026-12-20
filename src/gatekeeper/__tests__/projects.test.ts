@@ -2,7 +2,7 @@
 // identity, record binding and the synthetic sandbox project through the real services. Synthetic data only:
 // temporary folders, scripted fake Claude, a fake ADO, no browser, no network.
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -11,7 +11,8 @@ import { TestManagementService } from '../../utils/ado/testManagement';
 import type { TestManagementConfig } from '../../utils/ado/testManagementConfig';
 import { runGatekeeper } from '../cli';
 import { inspectArtifacts } from '../compatibility/inspect';
-import { applicationKnowledge, browserLabel, checkRecordProject, loadProjectContext, ProjectBindingError, ProjectError, projectEnvironment, promptProjectContext, type ProjectContext } from '../projects/context';
+import { applicationKnowledge, applicationOf, browserLabel, checkRecordProject, environmentChoices, loadProjectContext, ProjectBindingError, ProjectError, projectEnvironment, promptProjectContext, type ProjectContext } from '../projects/context';
+import { onboardingStatus } from '../projects/onboarding';
 import { ProjectRegistry, realProjectRegistry } from '../projects/registry';
 import { createPolicyRegistry, PolicyError } from '../../projects/policies';
 import { DATA_POLICY, SM1_POLICY, SYNTHETIC_ENVIRONMENTS } from '../../projects/sm1/policy';
@@ -80,15 +81,19 @@ describe('R.4 project profiles and trusted policies', () => {
     // chart reviewer-assignment side effect and designated QA chart (4B.2.1B-P). Historical plans keep their recorded hash.
     assert.equal(c.knowledge.execution[0].path, 'knowledge/playwright.md');
     assert.equal(c.knowledge.execution[0].sha256.slice(0, 16), 'a8955ea899adbc4b');
+    // The registered roles: analysis knowledge, then the two execution knowledge files (Orion discovery since bc9fdcd).
+    assert.deepEqual([c.knowledge.analysis.map((k) => k.path), c.knowledge.execution.map((k) => k.path)], [['knowledge/analysis.md'], ['knowledge/playwright.md', 'knowledge/orion-discovery.md']]);
   });
 
-  it('the real registry holds SM1 only; IDs are case-insensitive and unknown IDs never fall back', () => {
+  it('the real registry holds the company products (SM1 the default); IDs are case-insensitive and unknown IDs never fall back', () => {
     const reg = realProjectRegistry();
-    assert.deepEqual(reg.ids(), ['sm1']);
+    assert.deepEqual(reg.ids(), ['sm1', 'nova', 'cozeva', 'udp']);
+    assert.deepEqual(reg.list().map((c) => c.displayName), ['SM1', 'Nova', 'Cozeva', 'UDP']);
     assert.equal(reg.defaultContext().id, 'sm1');
     assert.equal(reg.resolve('SM1').id, 'sm1');
+    assert.equal(reg.resolve(' Cozeva ').id, 'cozeva');
     assert.equal(reg.resolve(' sm1 ').id, 'sm1');
-    for (const bad of ['sandbox', 'nope', '../sm1', 'projects/sm1', '', 'sm1;x']) assert.throws(() => reg.resolve(bad), ProjectError, bad);
+    for (const bad of ['sandbox', 'portfolio', 'nope', '../sm1', 'projects/sm1', '', 'sm1;x']) assert.throws(() => reg.resolve(bad), ProjectError, bad);
   });
 
   it('the sandbox loads only through a test registry and differs meaningfully from SM1', () => {
@@ -141,6 +146,57 @@ describe('R.4 project profiles and trusted policies', () => {
     refuses((p) => { p.applications[0].landingPath = '/orders/open'; }, /outside its route/);
     refuses((p) => { p.publication.namespace = 'other'; }, /must equal the project ID/);
     refuses((p) => { p.id = 'sm1'; p.publication.namespace = 'sm1'; p.artifacts.namespace = 'sm1'; }, /does not govern|reserved/);
+  });
+
+  it('P.1: a project names its own ADO settings, distinct and never credentials or framework settings', () => {
+    assert.deepEqual(sandboxContext().adoSettings, { organization: 'SANDBOX_ADO_ORG', project: 'SANDBOX_ADO_PROJECT' });
+    assert.equal(sm1().adoSettings, null, 'SM1 keeps ADO_ORG / ADO_PROJECT(S)');
+    assert.deepEqual(variant((p) => { p.workItems.settings = { organization: 'SANDBOX_ADO_ORG', projects: 'SANDBOX_ADO_PROJECTS' }; }).adoSettings, { organization: 'SANDBOX_ADO_ORG', projects: 'SANDBOX_ADO_PROJECTS' });
+    refuses((p) => { p.workItems.settings = { organization: 'SANDBOX_ADO_ORG' }; }, /exactly one of project/);
+    refuses((p) => { p.workItems.settings = { organization: 'SANDBOX_ADO_ORG', project: 'A_B', projects: 'C_D' }; }, /exactly one of project/);
+    refuses((p) => { p.workItems.settings = { organization: 'ADO_ORG', project: 'SANDBOX_ADO_PROJECT' }; }, /cannot hold an ADO organization/);
+    refuses((p) => { p.workItems.settings = { organization: 'SANDBOX_ADO_PAT', project: 'SANDBOX_ADO_PROJECT' }; }, /cannot hold an ADO organization/);
+    refuses((p) => { p.workItems.settings = { organization: 'SANDBOX_CATALOG_INTEGRATION', project: 'SANDBOX_ADO_PROJECT' }; }, /used more than once/);
+    refuses((p) => { p.workItems.settings = { organization: 'SANDBOX_ADO_ORG', project: 'SANDBOX_ADO_PROJECT', token: 'x' }; }, /invalid/);
+  });
+
+  it('P.3: the products Nova, Cozeva and UDP are onboarding placeholders that authorize no execution and copy nothing from SM1', () => {
+    const reg = realProjectRegistry();
+    for (const [id, app, name] of [['nova', 'nova-app', 'Nova'], ['cozeva', 'cozeva-web', 'Cozeva'], ['udp', 'udp-app', 'UDP']] as const) {
+      const c = reg.resolve(id);
+      assert.deepEqual([c.displayName, c.applications.map((a) => `${a.id}:${a.displayName}`)], [name, [`${app}:${name}`]], id);
+      assert.deepEqual([c.environments.length, Object.keys(c.policy.environments).length, c.policy.dataPolicy.syntheticEnvironments.length], [0, 0, 0], `${id}: nothing to execute against`);
+      assert.equal(c.environmentPolicy && Object.keys(c.environmentPolicy).length, 0);
+      assert.equal(environmentChoices(c).some((e) => e.selectable), false, `${id}: no selectable environment`);
+      assert.deepEqual(c.applications[0].productAliases, [], `${id}: product mapping is a placeholder`);
+      assert.equal(c.adoSettings, null, `${id}: the shared Azure DevOps configuration`);
+      assert.deepEqual([c.legacyNamespace, c.policy.publicationIdentity, c.browserChannel, c.defaultLinkType], [false, 'namespaced-v1', 'msedge', 'tests'], id);
+      assert.deepEqual([...c.capabilities], ['analyze', 'generate', 'review', 'publish', 'execution-plan', 'execute'], id);
+      for (const k of [...c.knowledge.analysis, ...c.knowledge.execution]) {
+        const text = readFileSync(k.absolute, 'utf8');
+        assert.ok(text.includes('TODO(onboarding)'), `${id} ${k.path} is a template`);
+        assert.doesNotMatch(text, /\b(Orion|Compass|devtest\.cozeva|qastage\.cozeva)\b/i, `${id} ${k.path} copies no SM1 knowledge`);
+      }
+      assert.ok(readFileSync(path.join(c.profileDir, 'ONBOARDING.md'), 'utf8').includes('TODO(onboarding)'), `${id} has an onboarding checklist`);
+      const o = onboardingStatus(c);
+      assert.equal(o.executionReady, false);
+      assert.match(o.items.join(' '), /No execution environment is set up yet/);
+    }
+    assert.match(reg.resolve('cozeva').policy.environmentChoices.map((e) => e.note).join(' '), /test\.cozeva\.com[\s\S]*stage\.cozeva\.com/, 'the known Cozeva hosts are recorded, not authorized');
+    assert.deepEqual(onboardingStatus(sm1()), { executionReady: true, items: [] }, 'SM1 is complete and unchanged');
+  });
+
+  it('P.3 (Q2): a product may have no environments and no product mapping yet; values that are given are still validated', () => {
+    const blank = variant((p) => { p.environments = []; p.browserCheckEnvironments = []; for (const a of p.applications) { a.urlSettings = {}; a.productAliases = []; } });
+    assert.deepEqual([blank.environments.length, blank.applications.map((a) => a.productAliases.length)], [0, [0, 0]]);
+    assert.equal(applicationOf(blank, 'catalog'), 'other', 'an unmapped application is never matched');
+    assert.match(onboardingStatus(blank).items.join(' '), /No execution environment is set up yet[\s\S]*Catalog has no product mapping/);
+    refuses((p) => { p.applications[0].productAliases = ['x']; }, /invalid/);
+    refuses((p) => { p.environments = [{ id: 'staging', displayName: 'Staging' }]; }, /not defined by policy/);
+    refuses((p) => { p.environments = []; p.browserCheckEnvironments = ['integration']; }, /not a project environment/);
+    refuses((p) => { p.environments = []; }, /unknown environment "integration"/);
+    assert.doesNotThrow(() => createPolicyRegistry([{ ...SANDBOX_POLICY, environments: {}, environmentChoices: [], dataPolicy: { ...SANDBOX_POLICY.dataPolicy, syntheticEnvironments: [] } }]));
+    assert.throws(() => createPolicyRegistry([{ ...SANDBOX_POLICY, environments: {}, dataPolicy: { ...SANDBOX_POLICY.dataPolicy, syntheticEnvironments: [] } }]), /selectable but not a policy environment/, 'a selectable choice still needs an environment');
   });
 
   it('refuses path traversal, absolute paths, symbolic link escapes and credential-like knowledge', () => {
@@ -378,7 +434,7 @@ describe('R.4 sandbox project through the real services (fake Claude, fake ADO)'
     const req = claude.requests[0];
     assert.equal(req.toolProfile, 'none');
     assert.equal(req.session?.stage, 'ExecutionPlanning');
-    assert.match(req.appendSystemPrompt ?? '', /Gatekeeper execution planner for project Sandbox/);
+    assert.match(req.appendSystemPrompt ?? '', /Gatekeeper execution planner for project Test Product/);
     assert.match(req.appendSystemPrompt ?? '', /Browser: Chromium \(chromium\), the only browser the project's policy permits/);
     const ctx = block(req.prompt, 'PROJECT_CONTEXT');
     assert.match(ctx, /"id": "sandbox"/);
@@ -461,7 +517,7 @@ describe('R.4 sandbox project through the real services (fake Claude, fake ADO)'
       assert.match(pc.marker, /^gk-sandbox-1001-[0-9a-f]{12}$/);
       const fields = (pc.create?.input.fields ?? []) as Array<{ name: string; value: string }>;
       if (pc.create) {
-        assert.match(fields.find((f) => f.name === 'System.Description')!.value, /Created by Gatekeeper \(project Sandbox\) from story #1001/);
+        assert.match(fields.find((f) => f.name === 'System.Description')!.value, /Created by Gatekeeper \(project Test Product\) from story #1001/);
         assert.ok(!fields.some((f) => f.name.startsWith('Custom.Product') || f.name === 'Custom.TestCaseCategory'));
       }
     }
@@ -532,6 +588,11 @@ describe('R.4 prompts, skills and tool isolation', () => {
       assert.doesNotMatch(gt.slice(fm(gt).length), SM1_BUSINESS, g);
       if (g !== 'gatekeeper-execute') assert.match(gt, /PROJECT_CONTEXT/, g);
     }
+    // P.6: every generic skill is product-neutral (application names, environments, navigation and examples come from the selected
+    // product's context and knowledge), not only those with a legacy counterpart.
+    const generic = readdirSync(path.join(REPO, '.claude', 'skills')).filter((d) => d.startsWith('gatekeeper-')).sort();
+    assert.ok(generic.length >= 11, `all generic skills are checked (${generic.join(', ')})`);
+    for (const g of generic) assert.doesNotMatch(readFileSync(path.join(REPO, '.claude', 'skills', g, 'SKILL.md'), 'utf8'), SM1_BUSINESS, g);
   });
 
   it('project context in a prompt cannot grant tools or change the environment of a session', () => {
@@ -551,10 +612,10 @@ describe('R.4 CLI project selection', () => {
     return { code, out, err };
   };
 
-  it('project list comes from the validated registry; the sandbox never appears', async () => {
+  it('project list comes from the validated registry: the company products only; the test product never appears', async () => {
     const r = await run(['project', 'list', '--json']);
     assert.equal(r.code, 0);
-    assert.deepEqual((JSON.parse(r.out) as { projects: Array<{ id: string }> }).projects.map((p) => p.id), ['sm1']);
+    assert.deepEqual((JSON.parse(r.out) as { projects: Array<{ id: string }> }).projects.map((p) => p.id), ['sm1', 'nova', 'cozeva', 'udp']);
   });
 
   it('--project selects a context case-insensitively; unknown projects are usage errors without fallback', async () => {

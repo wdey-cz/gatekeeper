@@ -36,8 +36,11 @@ export const ApplicationKnowledgeSpec = z.object({
 export const ApplicationSpec = z.object({
   id: z.string().regex(LOCAL_ID),
   displayName: Text(60),
-  /** Case-insensitive substrings of the work item product field that identify this application. */
-  productAliases: z.array(z.string().min(2).max(60).regex(/^[A-Za-z0-9 ._-]+$/)).min(1).max(10),
+  /**
+   * Case-insensitive substrings of the work item product field that identify this application. Empty while a product is being onboarded
+   * (owner decision Q2): work items are then not matched to the application. Any alias that is given is validated as before.
+   */
+  productAliases: z.array(z.string().min(2).max(60).regex(/^[A-Za-z0-9 ._-]+$/)).max(10),
   /** Environment ID -> name of the setting that holds this application's URL there. */
   urlSettings: z.record(z.string().regex(LOCAL_ID), z.string().regex(SETTING_NAME)),
   /** Landing route; must lie inside the policy's route prefix for this application. */
@@ -58,7 +61,11 @@ export const ProjectProfile = z.object({
   /** ID of the trusted policy that governs this project (it must name this project). */
   policy: z.string().regex(PROJECT_ID),
   applications: z.array(ApplicationSpec).min(1).max(20),
-  environments: z.array(EnvironmentSpec).min(1).max(20),
+  /**
+   * The execution environments. Empty while a product's execution is not onboarded yet (owner decision Q2): execution is then not set up
+   * and refused by the existing readiness checks; analysis, generation, review and publication work as usual.
+   */
+  environments: z.array(EnvironmentSpec).max(20),
   /** Environments the standalone browser capability check may use (it still needs an explicit selection). */
   browserCheckEnvironments: z.array(z.string().regex(LOCAL_ID)).max(20),
   /** Optional restriction to one of the policy's browser channels. */
@@ -66,6 +73,17 @@ export const ProjectProfile = z.object({
   workItems: z.object({
     provider: z.literal('azure-devops'),
     fields: z.object({ product: z.string().regex(FIELD_REF), functionalArea: z.string().regex(FIELD_REF) }).strict(),
+    /**
+     * Optional override: names (never values) of settings that hold this product's own Azure DevOps organization and enabled ADO project(s),
+     * in the same forms as ADO_ORG with ADO_PROJECT (one project) or ADO_PROJECTS (a list). Without it a product uses the shared ADO_ORG /
+     * ADO_PROJECTS on purpose (owner decision, P.3). The historical SM1 project declares none. A declared override that is not set makes the
+     * product's ADO configuration missing; it never falls back to the shared settings.
+     */
+    settings: z.object({
+      organization: z.string().regex(SETTING_NAME),
+      project: z.string().regex(SETTING_NAME).optional(),
+      projects: z.string().regex(SETTING_NAME).optional(),
+    }).strict().refine((s) => (s.project === undefined) !== (s.projects === undefined), 'name exactly one of project (one ADO project) or projects (a list)').optional(),
   }).strict(),
   testManagement: z.object({
     provider: z.literal('azure-devops'),

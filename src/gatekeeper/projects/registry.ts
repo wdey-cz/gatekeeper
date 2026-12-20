@@ -14,9 +14,15 @@ export interface ProjectRegistration { id: string; profileDir: string; isDefault
 /** The Gatekeeper installation (this file is src/gatekeeper/projects/registry.ts). */
 const INSTALL_ROOT = path.resolve(__dirname, '..', '..', '..');
 
-/** The real registrations: SM1 only. The synthetic test project is registered only by the tests. */
+/**
+ * The real registrations, in the order the Workspace lists them: SM1 (the default) and, since P.3, the company products Nova, Cozeva and
+ * UDP. The synthetic test project is registered only by the tests.
+ */
 export const REAL_PROJECT_REGISTRATIONS: readonly ProjectRegistration[] = Object.freeze([
   Object.freeze({ id: 'sm1', profileDir: path.join(INSTALL_ROOT, 'projects', 'sm1'), isDefault: true }),
+  Object.freeze({ id: 'nova', profileDir: path.join(INSTALL_ROOT, 'projects', 'nova') }),
+  Object.freeze({ id: 'cozeva', profileDir: path.join(INSTALL_ROOT, 'projects', 'cozeva') }),
+  Object.freeze({ id: 'udp', profileDir: path.join(INSTALL_ROOT, 'projects', 'udp') }),
 ]);
 
 export class ProjectRegistry {
@@ -58,7 +64,7 @@ export class ProjectRegistry {
 
 let real: ProjectRegistry | undefined;
 
-/** The real registry (SM1 only), loaded once per process from the installation's projects/ folder. */
+/** The real registry (SM1, Nova, Cozeva, UDP), loaded once per process from the installation's projects/ folder. */
 export function realProjectRegistry(): ProjectRegistry {
   real ??= new ProjectRegistry(REAL_PROJECT_REGISTRATIONS, TRUSTED_POLICIES, INSTALL_ROOT);
   return real;

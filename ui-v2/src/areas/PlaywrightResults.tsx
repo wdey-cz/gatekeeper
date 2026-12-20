@@ -1,5 +1,5 @@
 import { Badge, Notice } from '../components';
-import { playwrightReportUrl, type PlaywrightResultsView } from '../api';
+import { linkUrl, playwrightReportUrl, type PlaywrightResultsView } from '../api';
 import { when } from './StoryPicker';
 
 /** 708000 ms as '11 min 48 s'; under a minute as '45 s'. */
@@ -26,8 +26,8 @@ export function PlaywrightResultsCard({ storyId, base, executionId, res, generat
         <div className="results-actions" data-testid="report-area">
           {fresh && (
             <>
-              <a className="btn-outline" href={playwrightReportUrl(base, executionId, 'html')} data-testid="report-html" download>⤓ HTML report</a>
-              <a className="btn-solid" href={playwrightReportUrl(base, executionId, 'pdf')} data-testid="report-pdf" download>⤓ PDF report</a>
+              <a className="btn-outline" href={linkUrl(playwrightReportUrl(base, executionId, 'html'))} data-testid="report-html" download>⤓ HTML report</a>
+              <a className="btn-solid" href={linkUrl(playwrightReportUrl(base, executionId, 'pdf'))} data-testid="report-pdf" download>⤓ PDF report</a>
             </>
           )}
           {!fresh && res.available && res.forCurrentPlan && <button disabled={generating} onClick={onGenerate} data-testid="generate-report">Generate report</button>}

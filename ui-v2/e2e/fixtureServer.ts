@@ -8,7 +8,10 @@ import http from 'node:http';
 import path from 'node:path';
 import { loadEnvironmentBrowserConfig } from '../../src/gatekeeper/core/browser/config';
 import type { McpHttpClient } from '../../src/gatekeeper/core/browser/mcpClient';
-import { loadConfig } from '../../src/gatekeeper/core/config';
+import { loadConfig, type GatekeeperConfig } from '../../src/gatekeeper/core/config';
+import express from 'express';
+import { sandboxContext } from '../../src/gatekeeper/__tests__/fixtures/sandbox/policy';
+import { realProjectRegistry } from '../../src/gatekeeper/projects/registry';
 import type { ClaudeRunOutcome, ClaudeRunRequest } from '../../src/gatekeeper/core/runtime/claude';
 import { assumptionRunOptions, validDesign, validReview } from '../../src/gatekeeper/core/__tests__/fixtures/design';
 import { TEST_ENVIRONMENTS } from '../../src/gatekeeper/core/__tests__/fixtures/environments';
@@ -66,8 +69,13 @@ writeRun(config, '20260103T000000Z-cccccc', { review: null });
 // other test's "newest run" changes.
 writeRun(config, '20251231T000000Z-dddddd', assumptionRunOptions());
 
-/** Answers every session at once, by stage. The planner names the cases it was asked to plan. */
-function fakeClaude(req: ClaudeRunRequest): Promise<ClaudeRunOutcome> {
+/** Answers every session at once, by stage, unless the test holds it (see /__e2e/hold). The planner names the cases it was asked to plan. */
+let hold = false;
+async function fakeClaude(req: ClaudeRunRequest): Promise<ClaudeRunOutcome> {
+  while (hold) await new Promise((resolve) => setTimeout(resolve, 50));
+  return answer(req);
+}
+function answer(req: ClaudeRunRequest): Promise<ClaudeRunOutcome> {
   const stage = req.session?.stage;
   if (stage === 'ExecutionPlanning') {
     const m = /approved test cases of story (\d+), generation run ([0-9TZ]+-[0-9a-f]{6}): ([^.]+)\./.exec(req.appendSystemPrompt);
@@ -148,12 +156,45 @@ const fakeClient = {
   callTool: async (name: string, args: Record<string, unknown> = {}) => { if (name === 'browser_navigate') fakeUrl = String(args.url); const text = name === 'browser_tabs' ? `### Result\n- 0: (current) [App](${fakeUrl})` : 'ok'; return { isError: false, content: [{ type: 'text', text }], text }; },
 } as unknown as McpHttpClient;
 
+// P.2: the synthetic, test-only sandbox project is served beside SM1 (project selector tests): the same story ID 1001 with its own run in its
+// own artifact root. A second Workspace on the next port serves the sandbox without its Azure DevOps settings, so there it is unavailable.
+const sandboxProject = sandboxContext();
+const withRealSkills = (c: GatekeeperConfig, r: GatekeeperConfig): GatekeeperConfig => ({ ...c, skillPath: r.skillPath, generation: { ...c.generation, generateSkillPath: r.generation.generateSkillPath, reviewSkillPath: r.generation.reviewSkillPath }, execution: r.execution });
+const sandboxConfig = withRealSkills(loadConfig({ ...TEST_TARGET_ENV, SM1_AUTHORIZED_REVIEWERS: ACTOR, SM1_TIMEOUT_MS: '60000' }, repo.root, sandboxProject), loadConfig(TEST_TARGET_ENV, SOURCE_REPO_ROOT, sandboxProject));
+writeRun(sandboxConfig, '20260105T000000Z-eeeeee');
+const secrets = { token: E2E_TOKEN, csrf: 'e2e-csrf-0123456789abcdefghijklmnopqrstuvwxyz' };
+const staticDir = path.join(SOURCE_REPO_ROOT, 'ui-v2', 'dist');
+const unavailableRepo = newRepo({ SM1_AUTHORIZED_REVIEWERS: ACTOR });
+const { app: unavailableApp } = createApp({
+  repoRoot: unavailableRepo.root, secrets, allowedHosts: () => [`127.0.0.1:${port + 1}`, `localhost:${port + 1}`], config: withRealSkills(unavailableRepo.config, real),
+  projects: [{ project: sandboxProject }], runClaude: fakeClaude, actor: ACTOR, claudeExecutable: 'unused', staticDir,
+});
+// P.3: a third Workspace on port + 2 serves the real registered products (SM1, Nova, Cozeva, UDP) with a synthetic shared Azure DevOps
+// configuration (one organization, the ADO projects Portfolio and Sandbox), for the real product selector. Nothing reaches Azure DevOps.
+const SHARED_ADO = { ADO_ORG: 'Vatica', ADO_PROJECT: '', ADO_PLAN_ID: '', ADO_PLAN_NAME: '', ADO_PROJECTS: 'Portfolio,Sandbox' };
+const productsRepo = newRepo({ SM1_AUTHORIZED_REVIEWERS: ACTOR, ...SHARED_ADO });
+// The shared ADO settings as a person's .env has them (no PAT: nothing can reach Azure DevOps).
+writeFileSync(path.join(productsRepo.root, '.env'), 'ADO_ORG=Vatica\nADO_PROJECTS=Portfolio,Sandbox\n');
+const realRegistry = realProjectRegistry();
+const { app: productsApp } = createApp({
+  repoRoot: productsRepo.root, secrets, allowedHosts: () => [`127.0.0.1:${port + 2}`, `localhost:${port + 2}`], config: withRealSkills(productsRepo.config, real),
+  projects: realRegistry.list().filter((p) => p.id !== 'sm1').map((project) => ({ project, config: withRealSkills(loadConfig({ ...TEST_TARGET_ENV, ...SHARED_ADO, SM1_AUTHORIZED_REVIEWERS: ACTOR }, productsRepo.root, project), loadConfig({ ...TEST_TARGET_ENV, ...SHARED_ADO }, SOURCE_REPO_ROOT, project)) })),
+  projectOrder: realRegistry.ids(), runClaude: fakeClaude, actor: ACTOR, claudeExecutable: 'unused', staticDir,
+});
+
 const { app } = createApp({
-  repoRoot: repo.root, secrets: { token: E2E_TOKEN, csrf: 'e2e-csrf-0123456789abcdefghijklmnopqrstuvwxyz' },
+  repoRoot: repo.root, secrets,
   allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, runClaude: fakeClaude, analysisPlan: TEST_PLAN,
+  projects: [{ project: sandboxProject, config: sandboxConfig }],
   actor: ACTOR, claudeExecutable: 'unused',
   playwrightRunner: { runner: fakePlaywrightRunner, playwrightCli: () => 'fake-playwright-cli.js', testTimeoutMs: 5000 },
   executionEngine: { edgeVersion: () => '158.0.0.0', browserConfig: () => fixtureBrowser, environmentPolicy: TEST_ENVIRONMENTS, lockProfile: () => () => {}, sleep: () => new Promise((resolve) => setTimeout(resolve, 5)), startServer: async () => ({ url: 'http://127.0.0.1:1/mcp', port: 1, pid: 1, stderrTail: () => '', stop: async () => 'killed' as const }), client: () => fakeClient },
-  staticDir: path.join(SOURCE_REPO_ROOT, 'ui-v2', 'dist'),
+  staticDir,
 });
-void approveRunCases().then(() => http.createServer(app).listen(port, '127.0.0.1', () => console.log(`V2 e2e fixture server on http://127.0.0.1:${port}/ (story ${STORY})`)));
+// Test-only switch (loopback fixture): while on, every Claude session waits, so a job stays running (P.2 activity tests).
+const outer = express();
+outer.post('/__e2e/hold/:state', (req, res) => { hold = req.params.state === 'on'; res.json({ hold }); });
+outer.use(app);
+http.createServer(unavailableApp).listen(port + 1, '127.0.0.1');
+http.createServer(productsApp).listen(port + 2, '127.0.0.1');
+void approveRunCases().then(() => http.createServer(outer).listen(port, '127.0.0.1', () => console.log(`V2 e2e fixture server on http://127.0.0.1:${port}/ (story ${STORY})`)));

@@ -2,7 +2,7 @@ import logoUrl from '../../ui/assets/GateKeeper.webp';
 import { useEffect, useState } from 'react';
 import { errorText, Notice, PublishDialog } from './components';
 import { put, type BudgetState, type LargeContextState } from './api';
-import { AppProvider, useApp, type Area } from './state';
+import { AppProvider, useApp, useWorkspace, WorkspaceProvider, type Area } from './state';
 import { Execute } from './areas/Execute';
 import { Results } from './areas/Results';
 import { PublishTab } from './areas/PublishTab';
@@ -68,8 +68,46 @@ function BudgetSwitch({ initial, busy }: { initial: BudgetState; busy: boolean }
     onToggle={async (unlocked) => setState(await put<BudgetState>('/api/settings/budget', { unlocked }))} />;
 }
 
+/**
+ * The product of this tab (P.2, terminology P.3): the registered Gatekeeper products by their display names. It decides knowledge, the
+ * reference library, applications, environments and the local story and run history; it never decides an Azure DevOps project. Switching
+ * changes only this tab (another tab keeps its own product) and is remembered for the Workspace's next start. An unavailable product can
+ * still be selected; the page then shows why.
+ */
+function ProjectSelect() {
+  const w = useWorkspace();
+  const list = w.projects?.projects ?? [];
+  const current = list.find((p) => p.id === w.projectId);
+  return (
+    <label className="project-select" title={`The product of this tab: its knowledge, reference library, applications and story history. Azure DevOps projects are chosen separately.${current && !current.available ? `\n${current.problem ?? 'Not available.'}` : current && current.executionReady === false ? '\nExecution is not set up yet for this product (onboarding).' : ''}`}>
+      <select aria-label="Product" data-testid="project-select" value={w.projectId ?? ''} onChange={(e) => w.switchProject(e.target.value)}>
+        {list.map((p) => <option key={p.id} value={p.id}>{p.displayName}{!p.available ? ' (unavailable)' : p.executionReady === false ? ' (execution not set up)' : ''}</option>)}
+      </select>
+    </label>
+  );
+}
+
+/** What each kind of job is doing, for the Workspace-wide activity indicator ("Generating test cases in SM1"). */
+const JOB_ACTIVITY: Record<string, string> = {
+  analyze: 'Analyzing the story', generate: 'Generating test cases', review: 'Reviewing test cases', publish: 'Publishing to Azure DevOps',
+  'execution-plan': 'Planning an execution', 'execution-run': 'Running an execution', 'execution-story': 'Preparing an execution story', 'execution-story-run': 'Running an execution story',
+  'playwright-plan': 'Planning Playwright tests', 'execution-playwright-plan': 'Planning Playwright tests', 'playwright-generate': 'Generating Playwright tests',
+  'playwright-run': 'Running Playwright tests', 'execution-playwright-execute': 'Running Playwright tests',
+};
+
+/** The shared job queue's running job, in whichever project owns it, and how many jobs are waiting. Only one job runs at a time. */
+function ActivityChip() {
+  const { activity } = useWorkspace();
+  if (!activity.length) return null;
+  const first = activity[0];
+  const waiting = activity.filter((j) => j.state === 'queued').length - (first.state === 'queued' ? 1 : 0);
+  const text = `${first.state === 'queued' ? 'Waiting: ' : ''}${JOB_ACTIVITY[first.kind] ?? first.kind} in ${first.projectName}${waiting > 0 ? ` (+${waiting} waiting)` : ''}`;
+  return <span className="chip workspace-activity" role="status" data-testid="workspace-activity" title={activity.map((j) => `${j.state === 'running' ? 'Running' : 'Waiting'}: ${JOB_ACTIVITY[j.kind] ?? j.kind} in ${j.projectName}`).join('\n')}>{text}</span>;
+}
+
 function Shell() {
   const a = useApp();
+  const w = useWorkspace();
   const { settings } = a;
   const busy = a.job && (a.job.state === 'queued' || a.job.state === 'running');
   // The publication dialog stays until Close is pressed for that job.
@@ -82,9 +120,11 @@ function Shell() {
           <div className="brand">
             <span className="brand-logo"><img src={logoUrl} alt="Gatekeeper" /></span>
             <span className="version-chip">V2</span>
-            {settings?.project && <span className="project" title="The project this Workspace was started for">{settings.project.displayName}</span>}
+            {settings?.project && !w.projects && <span className="project" title="The project this Workspace was started for">{settings.project.displayName}</span>}
+            {w.projects && <ProjectSelect />}
           </div>
           <span className="header-actions">
+            <ActivityChip />
             {a.resolved && <span className="chip" data-testid="current-story">Story #{a.resolved.storyId}{a.runId ? ` · run ${a.runId}` : ''}</span>}
             {settings?.largeContext && <LargeContextSwitch initial={settings.largeContext} busy={!!busy} />}
             {settings?.budget && <BudgetSwitch initial={settings.budget} busy={!!busy} />}
@@ -114,4 +154,10 @@ function Shell() {
   );
 }
 
-export function App() { return <AppProvider><Shell /></AppProvider>; }
+/** One project scope per selection: selecting a project (also the same one again) starts its state afresh from its own data. */
+function ProjectScope() {
+  const w = useWorkspace();
+  return <AppProvider key={w.revision} projectId={w.projectId}><Shell /></AppProvider>;
+}
+
+export function App() { return <WorkspaceProvider><ProjectScope /></WorkspaceProvider>; }

@@ -468,7 +468,7 @@ export class ExecutionPlaywrightGenerateService {
         return { localCaseId: c.localCaseId, adoTestCaseId: planCases.find((p) => p.caseId === c.localCaseId)?.adoId ?? null, title: k.title, objective: k.objective, preconditions: k.preconditions, steps: k.steps, expectedResultIds: planCases.find((p) => p.caseId === c.localCaseId)?.expectedIds ?? [], executionFeasibility: k.executionFeasibility, feasibilityNotes: k.feasibilityNotes, blockers: k.blockers };
       });
       const conventions = {
-        files: 'Return only flat .spec.ts files: a lowercase name with no folder, for example orion-highlight.spec.ts. Nothing is written outside the tests folder.',
+        files: 'Return only flat .spec.ts files: a lowercase name with no folder, for example <application>-highlight.spec.ts with the application ID of the case. Nothing is written outside the tests folder.',
         imports: `Exactly two imports: { test, expect } from '@playwright/test' and { gk } from '${GK_MODULE}'. No Page Objects, no helpers, no other module.`,
         gk: {
           module: GK_MODULE,

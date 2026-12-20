@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ApiError, get, post, put, request, runUrl, type CoverageClass, type Finding, type PipelineRunRow, type ReviewStoryEntry, type ReviewView, type WorkingCase, type WorkspaceView } from '../api';
+import { ApiError, get, linkUrl, post, put, request, runUrl, type CoverageClass, type Finding, type PipelineRunRow, type ReviewStoryEntry, type ReviewView, type WorkingCase, type WorkspaceView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
 import { StoryPicker, useStoryList, useStoryPick, when } from './StoryPicker';
@@ -279,7 +279,7 @@ function ExportCases({ storyId, runId, revision }: { storyId: number; runId: str
     <div className="stack" data-testid="export-ado-panel">
       <div className="row">
         <button type="button" className="secondary" disabled={n === 0} title={label} aria-label={failed ? 'The export could not be checked' : label} data-testid="export-ado"
-          onClick={() => { window.location.assign(`${runUrl(storyId, runId)}/workspace/export.csv?profile=import`); }}>{icon}<span className="small"> Export ({n})</span></button>
+          onClick={() => { window.location.assign(linkUrl(`${runUrl(storyId, runId)}/workspace/export.csv?profile=import`)); }}>{icon}<span className="small"> Export ({n})</span></button>
         <span className="muted small" data-testid="export-count">{sum ? `${n} exportable · ${sum.skipped.length} left out · ${sum.notApproved} not approved` : failed ? 'The export could not be checked.' : 'Checking export…'}</span>
       </div>
       {sum && sum.skipped.length > 0 && (

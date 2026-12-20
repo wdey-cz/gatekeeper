@@ -33,7 +33,7 @@ test('refuses access without the session link and lands on Generate, not on reso
   expect(res?.status()).toBe(401);
   expect((await page.request.get('/api/settings')).status()).toBe(401);
   await signIn(page);
-  await expect(page.getByRole('banner').locator('.project')).toHaveText('SM1');
+  await expect(page.getByRole('banner').getByRole('combobox', { name: 'Product' })).toHaveValue('sm1');
   await expect(page.getByRole('heading', { name: 'New test plan' })).toBeVisible();
   await expect(page.getByRole('navigation', { name: 'Workflow' }).getByRole('button')).toHaveText(['Generate', 'Review', 'Publish', 'Execute', 'Results']);
   await expect(page.getByRole('button', { name: 'Generate test plan' })).toBeDisabled();

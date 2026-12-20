@@ -24,7 +24,7 @@ export interface ProjectIdentity {
 
 /**
  * The supported projects, derived since Milestone R.4 from the validated project registry
- * (src/gatekeeper/projects/registry.ts): SM1 only. An explicitly requested ID that is not registered is an
+ * (src/gatekeeper/projects/registry.ts): SM1 (the default), Nova, Cozeva and UDP. An explicitly requested ID that is not registered is an
  * error, never a fallback. Display identity only; services receive the full validated ProjectContext.
  */
 export const PROJECTS: readonly ProjectIdentity[] = Object.freeze(realProjectRegistry().list().map((c) => Object.freeze({

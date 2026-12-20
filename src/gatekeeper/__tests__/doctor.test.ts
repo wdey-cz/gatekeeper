@@ -197,10 +197,21 @@ describe('gatekeeper doctor', () => {
     assert.match(find(r.checks, 'Artifact namespace').detail, /^pipeline_artifacts\/sm1 \(SM1 root/);
     assert.match(find(r.checks, 'Browser profile resolution').detail, /sm1-aification\/playwright-profiles\/<env>-msedge/);
     assert.equal(find(r.checks, 'Capabilities').detail, 'analyze, generate, review, publish, execution-plan, execute, browser-check');
-    assert.match(find(r.checks, 'Knowledge').detail, /knowledge\/analysis\.md \(sha256 [0-9a-f]{12}\), knowledge\/playwright\.md \(sha256 a8955ea899ad\); context only, never authorization/);
+    // SM1's registered knowledge, in profile order: analysis (analysis.md), then execution (playwright.md, the Milestone 4A reference, and
+    // orion-discovery.md, the Orion discovery knowledge added in bc9fdcd). The hashes are those of the committed LF files (.gitattributes).
+    assert.match(find(r.checks, 'Knowledge').detail, /^3 file\(s\): knowledge\/analysis\.md \(sha256 [0-9a-f]{12}\), knowledge\/playwright\.md \(sha256 a8955ea899ad\), knowledge\/orion-discovery\.md \(sha256 168b4c804ad6\); context only, never authorization$/);
     assert.match(find(r.checks, 'Network proxy').detail, /HTTPS_PROXY set in the process environment \(values not shown/);
     assert.ok(!r.out.includes('proxy-secret-value') && !r.out.includes('proxy.example'), 'a proxy value is never printed');
     assert.ok(!r.out.includes('/orion/queue'), 'the project section never prints URL values');
+  });
+
+  it('P.3: reports every registered product\'s onboarding state and Azure DevOps configuration source, derived from the real state', async () => {
+    const r = await doctor(fixture());
+    const onboarding = r.checks.filter((c) => c.area === 'Product onboarding');
+    assert.deepEqual(onboarding.map((c) => [c.name, c.status]), [['SM1', 'OK'], ['Nova', 'WARNING'], ['Cozeva', 'WARNING'], ['UDP', 'WARNING']]);
+    assert.equal(onboarding[0].detail, 'complete Azure DevOps: shared configuration (ADO_ORG, ADO_PROJECTS (or ADO_PROJECT)).');
+    assert.match(onboarding[2].detail, /^No execution environment is set up yet, so execution is refused\. Application Cozeva has no product mapping yet[\s\S]*knowledge\/execution\.md still has onboarding placeholders\. Azure DevOps: shared configuration/);
+    assert.equal(r.code, 0, 'onboarding gaps are warnings, never errors');
   });
 
   it('is read-only: the repository and the profile root are unchanged', async () => {

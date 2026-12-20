@@ -7,7 +7,8 @@ import { inspectPlanAndSuite, TestManagementError, TestManagementService } from 
 import { bindPlan, ConfigError, legacyPlanWarning, loadAdoConnection, readEnvSources, type AdoConnectionConfig, type AdoTarget, type TestManagementConfig } from '../../../utils/ado/testManagementConfig';
 import { analyzeStory } from '../analyze';
 import { AdoProjectError, configForDestination, configForTarget, findTarget, configuredProjectNames, readProjectEvidence, resolveStoryTarget, storyScopeOf } from '../adoTargets';
-import { loadConfig, frameworkEnvSources, type GatekeeperConfig } from '../config';
+import { loadConfig, frameworkEnvSources, adoConfigurationSource, projectAdoEnv, requireProjectAdo, resolveArtifactRoot, type GatekeeperConfig } from '../config';
+import { onboardingStatus } from '../../projects/onboarding';
 import { canonicalStoryUrl, InputError, parseStoryInput, STORY_ENV, storyFromEnv, type StoryInput } from '../input';
 import { generateForStory } from '../pipeline';
 import { AnswerError } from '../pipeline/questions';
@@ -58,7 +59,7 @@ import { runClaude, setBudgetUnlockSource, type ClaudeRunOutcome, type ClaudeRun
 import { stageLabel } from '../runtime/session';
 import { JobConflictError, JobManager, type JobContext, type JobOutcome } from './jobs';
 import { CSRF_HEADER, securityHeaders, sessionGuard, type SessionSecrets } from './security';
-import { WorkspaceSettings } from './workspaceSettings';
+import { WorkspaceSettings, workspaceSettingsFile, WORKSPACE_SETTINGS_FILE } from './workspaceSettings';
 import { readTraceabilityView } from './traceabilityView';
 import { listPublications, overviewView, readPublicationRecord, sourceView, workspaceView } from './views';
 import { RESOURCE_ID } from '../resources/schema';
@@ -84,6 +85,13 @@ export interface ServerDeps {
   config?: GatekeeperConfig;
   /** Milestone R.4: the selected project (default: the registry's default project, SM1). */
   project?: import('../../projects/context').ProjectContext;
+  /**
+   * P.1 (owner decisions D8/D9, 2026-12-19): further registered Gatekeeper projects this Workspace serves besides the starting one (`project`).
+   * Each gets its own configuration, services and ADO routing, built at its first request; `config` and the ADO seams are for tests.
+   */
+  projects?: ReadonlyArray<Omit<ProjectDeps, 'config'> & { project: import('../../projects/context').ProjectContext; config?: GatekeeperConfig }>;
+  /** P.3: the registry order of the project IDs, for the product list (the starting project is not moved to the front). */
+  projectOrder?: readonly string[];
   /** Configuration sources for the settings provenance display (Milestone R.2); tests inject synthetic ones. */
   configurationSources?: ConfigSources;
   /**
@@ -131,6 +139,22 @@ export class HttpError extends Error {
   constructor(readonly status: number, message: string, readonly code = 'http') { super(message); }
 }
 
+/** One Gatekeeper project a Workspace serves: its configuration, plus the same ADO test seams the single-project Workspace always had. */
+export interface ProjectDeps {
+  config: GatekeeperConfig;
+  /** undefined: load from the project's own ADO settings. null: not configured. */
+  tmConfig?: TestManagementConfig | null;
+  client?: AdoClient | null;
+  /** Several configured ADO projects (tests): the ADO configuration and client of each, keyed by the lower-cased ADO project name. */
+  projectServices?: ServerDeps['projectServices'];
+}
+
+interface BuiltProject {
+  config: GatekeeperConfig;
+  primary: { tmConfig: TestManagementConfig | null; connection: AdoConnectionConfig | null; tmConfigError: string | null; client: AdoClient | null };
+  handler: express.RequestHandler;
+}
+
 // ------------------------------------------------------------ parameter and body validation
 
 const storyParam = (raw: string): number => {
@@ -168,6 +192,7 @@ const Bodies = {
   input: z.object({ input: z.string().min(1).max(300) }).strict(),
   largeContext: z.object({ enabled: z.boolean() }).strict(),
   budget: z.object({ unlocked: z.boolean() }).strict(),
+  selectedProject: z.object({ project: z.string().min(1).max(64) }).strict(),
   // GateKeeper V2 (Stage 3): an explicit choice to give a run the project reference library and/or the staged run-only
   // resources. Absent or both false: the run behaves exactly as before (per-story resources only).
   jobInput: z.object({ input: z.string().min(1).max(300), resources: JobResources.optional() }).strict(),
@@ -251,49 +276,35 @@ const body = <T extends z.ZodTypeAny>(schema: T, req: Request): z.infer<T> => sc
 
 // ------------------------------------------------------------ app
 
+/**
+ * Where the Workspace settings were kept before P.2: SM1's artifact root (the legacy project, wherever its root is). Null when the Workspace does
+ * not serve SM1 or its root cannot be resolved; the global file then simply starts from the configured values.
+ */
+function legacySettingsFile(repoRoot: string, startup: GatekeeperConfig, others: NonNullable<ServerDeps['projects']>): string | null {
+  if (startup.project.legacyNamespace) return path.join(startup.artifactRoot, WORKSPACE_SETTINGS_FILE);
+  const legacy = others.find((p) => p.project.legacyNamespace);
+  if (!legacy) return null;
+  try { return path.join(legacy.config?.artifactRoot ?? resolveArtifactRoot(frameworkEnvSources(repoRoot), repoRoot, legacy.project), WORKSPACE_SETTINGS_FILE); } catch { return null; }
+}
+
 export function createApp(deps: ServerDeps) {
   const repoRoot = deps.repoRoot;
-  // With several configured projects this is the project-neutral configuration; each story's routes use a copy bound to its own project.
-  const baseConfig = deps.config ?? loadConfig(frameworkEnvSources(repoRoot), repoRoot, deps.project);
-  if (deps.project && deps.project !== baseConfig.project) throw new Error('Workspace project context does not match the loaded configuration.');
-  const multi = baseConfig.targets.length > 1;
-  const ignoredPlanWarning = legacyPlanWarning(baseConfig.ignoredPlanSettings ?? []);
-  const ignoredPlanWarnings = ignoredPlanWarning ? [ignoredPlanWarning] : [];
+  // The Workspace's starting Gatekeeper project. Requests without a project header use it (backward compatible).
+  const startupConfig = deps.config ?? loadConfig(frameworkEnvSources(repoRoot), repoRoot, deps.project);
+  if (deps.project && deps.project !== startupConfig.project) throw new Error('Workspace project context does not match the loaded configuration.');
   // Names, sources and statuses only (never values), computed once like the configuration itself.
   const configSources = deps.configurationSources ?? readConfigSources(repoRoot);
   const configuration = configurationSummary(configSources);
-  /** The Azure DevOps configuration and REST client of one project (several configured) or of the only project (null). */
-  const adoServicesCache = new Map<string, { tmConfig: TestManagementConfig | null; connection: AdoConnectionConfig | null; tmConfigError: string | null; client: AdoClient | null }>();
-  const adoServicesOf = (target: AdoTarget | null) => {
-    const key = target?.project.toLowerCase() ?? '';
-    const cached = adoServicesCache.get(key);
-    if (cached) return cached;
-    const injected = target ? deps.projectServices?.[key] : undefined;
-    // `connection` is the organization, project, PAT and write switch from the environment, never a plan. `tmConfig`
-    // is the plan-bound configuration: the environment never supplies one (the plan is chosen when publishing), so it
-    // exists only when one is injected.
-    let tmConfig: TestManagementConfig | null = null;
-    let connection: AdoConnectionConfig | null = null;
-    let tmConfigError: string | null = null;
-    if (injected) tmConfig = injected.tmConfig;
-    else if (!target && deps.tmConfig !== undefined) tmConfig = deps.tmConfig;
-    else {
-      try { connection = loadAdoConnection(readEnvSources(repoRoot), target?.project); } catch (error) { tmConfigError = error instanceof ConfigError ? error.message : 'Invalid ADO configuration.'; }
-    }
-    if (tmConfig) connection = tmConfig;
-    const client = injected ? injected.client : !target && deps.client !== undefined ? deps.client : connection?.pat ? new AdoClient({ organization: connection.organization, project: connection.project, pat: connection.pat }) : null;
-    const services = { tmConfig, connection, tmConfigError, client };
-    adoServicesCache.set(key, services);
-    return services;
-  };
-  // The PAT is one value for every project; the first target stands for credential scrubbing and error redaction.
-  const primary = adoServicesOf(multi ? baseConfig.targets[0] : null);
-  const pat = primary.connection?.pat ?? null;
+  // The personal PAT is one value for every Gatekeeper and ADO project (owner decision Q1, 2026-12-19); it is taken from the starting project's
+  // ADO services once they exist and stands for credential scrubbing and error redaction.
+  let pat: string | null = null;
   const actor = deps.actor ?? defaultActor();
   const baseRun = deps.runClaude ?? runClaude;
-  const jobs = new JobManager(baseConfig.project.id, () => [pat ?? '', deps.secrets.token, deps.secrets.csrf], deps.now);
-  // The V2 header's Workspace-wide switches (large-context mode): one instance for the routes of every project.
-  const workspaceSettings = new WorkspaceSettings(baseConfig.artifactRoot, baseConfig.generation, deps.now);
+  // One job queue for every Gatekeeper project: one job runs at a time; each job keeps the project it was started in.
+  const sharedJobs = new JobManager(startupConfig.project.id, () => [pat ?? '', deps.secrets.token, deps.secrets.csrf], deps.now);
+  // The V2 header's Workspace-wide switches (Large context, Unlock budget) and the remembered project: one instance, one fixed file
+  // (pipeline_artifacts/workspace-settings.json) for every project. The earlier file in SM1's artifact root starts it when it does not exist yet.
+  const workspaceSettings = new WorkspaceSettings({ file: workspaceSettingsFile(repoRoot), legacyFile: legacySettingsFile(repoRoot, startupConfig, deps.projects ?? []) }, startupConfig.generation, deps.now);
   // Unlock budget: every Claude session this Workspace starts reads the stored switch when it is launched.
   setBudgetUnlockSource(() => workspaceSettings.budget().unlocked);
 
@@ -308,11 +319,12 @@ export function createApp(deps: ServerDeps) {
     return baseRun({ ...req, signal: ctx.signal, onProgress: (e) => ctx.log(`${e.kind === 'tool' ? 'tool call' : e.kind}: ${e.detail}`) });
   };
 
-  /** Literal credential forms (raw, Basic-encoded, URL-encoded) that must never leave the process. */
-  const credentialForms = [pat, deps.secrets.token].filter((s): s is string => Boolean(s && s.length >= 8))
+  /** Literal credential forms (raw, Basic-encoded, URL-encoded) that must never leave the process. Computed at the first use, once the PAT is known. */
+  let forms: string[] | null = null;
+  const credentialForms = (): string[] => (forms ??= [pat, deps.secrets.token].filter((s): s is string => Boolean(s && s.length >= 8))
     .flatMap((s) => [s, Buffer.from(`:${s}`).toString('base64'), Buffer.from(s).toString('base64'), encodeURIComponent(s)])
-    .sort((a, b) => b.length - a.length);
-  const scrub = (text: string): string => credentialForms.reduce((t, s) => (t.includes(s) ? t.split(s).join('<redacted>') : t), text);
+    .sort((a, b) => b.length - a.length));
+  const scrub = (text: string): string => credentialForms().reduce((t, s) => (t.includes(s) ? t.split(s).join('<redacted>') : t), text);
 
   const runStatusToJob = (status: string, failureKind: string | undefined): JobOutcome['state'] =>
     (failureKind === 'cancelled' ? 'cancelled' : status === 'complete' ? 'completed' : status === 'incomplete' ? 'incomplete' : 'failed');
@@ -330,6 +342,52 @@ export function createApp(deps: ServerDeps) {
     res.json = (value: unknown) => json(JSON.parse(scrub(JSON.stringify(value))));
     next();
   });
+
+  /**
+   * Everything one Gatekeeper project serves: its configuration, its Azure DevOps services and the routes built from them (one router per ADO
+   * project when several are configured, exactly as before). Only the session, the job queue, the Workspace settings, the Claude runner and the
+   * actor are shared with other Gatekeeper projects.
+   */
+  const buildProject = (projectDeps: ProjectDeps): BuiltProject => {
+  // With several configured ADO projects this is the ADO-project-neutral configuration; each story's routes use a copy bound to its own ADO project.
+  const baseConfig = projectDeps.config;
+  const multi = baseConfig.targets.length > 1;
+  const ignoredPlanWarning = legacyPlanWarning(baseConfig.ignoredPlanSettings ?? []);
+  const ignoredPlanWarnings = ignoredPlanWarning ? [ignoredPlanWarning] : [];
+  /** The Azure DevOps configuration and REST client of one ADO project (several configured) or of the only ADO project (null). */
+  const adoServicesCache = new Map<string, { tmConfig: TestManagementConfig | null; connection: AdoConnectionConfig | null; tmConfigError: string | null; client: AdoClient | null }>();
+  const adoServicesOf = (target: AdoTarget | null) => {
+    const key = target?.project.toLowerCase() ?? '';
+    const cached = adoServicesCache.get(key);
+    if (cached) return cached;
+    const injected = target ? projectDeps.projectServices?.[key] : undefined;
+    // `connection` is the organization, project, PAT and write switch from the environment, never a plan. `tmConfig`
+    // is the plan-bound configuration: the environment never supplies one (the plan is chosen when publishing), so it
+    // exists only when one is injected.
+    let tmConfig: TestManagementConfig | null = null;
+    let connection: AdoConnectionConfig | null = null;
+    let tmConfigError: string | null = null;
+    if (injected) tmConfig = injected.tmConfig;
+    else if (!target && projectDeps.tmConfig !== undefined) tmConfig = projectDeps.tmConfig;
+    else {
+      // The project's own ADO settings only: a Gatekeeper project never reads another project's organization or ADO projects.
+      try {
+        const adoEnv = readEnvSources(repoRoot);
+        requireProjectAdo(adoEnv, baseConfig.project);
+        connection = loadAdoConnection(projectAdoEnv(adoEnv, baseConfig.project), target?.project);
+      } catch (error) { tmConfigError = error instanceof ConfigError ? error.message : 'Invalid ADO configuration.'; }
+    }
+    if (tmConfig) connection = tmConfig;
+    const client = injected ? injected.client : !target && projectDeps.client !== undefined ? projectDeps.client : connection?.pat ? new AdoClient({ organization: connection.organization, project: connection.project, pat: connection.pat }) : null;
+    const services = { tmConfig, connection, tmConfigError, client };
+    adoServicesCache.set(key, services);
+    return services;
+  };
+  const primary = adoServicesOf(multi ? baseConfig.targets[0] : null);
+  // This project's view of the shared queue: its jobs are stamped with, listed, read and cancelled only within this project.
+  const jobs = sharedJobs.forProject(baseConfig.project.id);
+  // The Workspace-wide settings reach this project's configuration too, also when it is built after a setting changed.
+  workspaceSettings.attach(baseConfig.generation);
 
   /**
    * The routes of one project. With one configured project this is called once, exactly as the routes always
@@ -435,7 +493,8 @@ export function createApp(deps: ServerDeps) {
   api.get('/settings', (_req, res) => {
     let defaultStory: { storyId: number; project: string; input: string } | null = null;
     let defaultStoryError: string | null = null;
-    try { const s = storyFromEnv(storyScope, repoRoot); defaultStory = s ? { storyId: s.storyId, project: s.project, input: canonicalInput(s) } : null; } catch (error) { defaultStoryError = (error as Error).message; }
+    // ADO_STORY belongs to SM1's ADO settings; another Gatekeeper project never inherits it (owner decision Q1).
+    try { const s = config.project.legacyNamespace ? storyFromEnv(storyScope, repoRoot) : null; defaultStory = s ? { storyId: s.storyId, project: s.project, input: canonicalInput(s) } : null; } catch (error) { defaultStoryError = (error as Error).message; }
     res.json({
       product: productInfo(),
       project: {
@@ -459,6 +518,9 @@ export function createApp(deps: ServerDeps) {
           requirement: config.project.policy.browser.channelRequirement,
         },
         capabilities: PROJECT_CAPABILITIES.map((name) => ({ name, available: config.project.capabilities.includes(name) })),
+        // P.3: what the product still lacks (names only) and where its Azure DevOps configuration comes from (shared or its own override).
+        onboarding: onboardingStatus(config.project),
+        adoConfiguration: adoConfigurationSource(config.project),
         policyVersions: { policy: config.project.policy.version, dataPolicy: config.project.policy.dataPolicy.version },
         configurationPresence: {
           adoConfigured: Boolean(connection) || sharedMulti, adoPatConfigured: Boolean(pat), claudePathConfigured: Boolean(config.claudePath),
@@ -894,7 +956,7 @@ export function createApp(deps: ServerDeps) {
   /** The pipeline's deps for a job: the job's Claude runner, stage announcements, the run's ID as soon as it exists, and the credentials to keep out of files. */
   const pipelineJobDeps = (ctx: JobContext) => ({
     run: jobRunner(ctx), onStage: (label: string) => ctx.stage(label), onRunCreated: (runId: string) => ctx.setRunId(runId),
-    executable: deps.claudeExecutable, plan: deps.analysisPlan, now: deps.now, secrets: () => credentialForms,
+    executable: deps.claudeExecutable, plan: deps.analysisPlan, now: deps.now, secrets: () => credentialForms(),
   });
   api.post('/jobs/analyze', (req, res) => {
     const jb = body(Bodies.jobInput, req);
@@ -1340,8 +1402,9 @@ export function createApp(deps: ServerDeps) {
   };
 
   if (!multi) {
-    app.use('/api', buildApi(baseConfig, primary.tmConfig, primary.connection, primary.tmConfigError, primary.client));
-  } else {
+    return { config: baseConfig, primary, handler: buildApi(baseConfig, primary.tmConfig, primary.connection, primary.tmConfigError, primary.client) };
+  }
+  {
     // Several configured projects: one isolated set of routes per project, chosen for every request from the story's
     // own project (stored runs, checked against an explicit selection). Nothing is guessed; an unresolved project is a 409.
     const targets = baseConfig.targets;
@@ -1395,7 +1458,7 @@ export function createApp(deps: ServerDeps) {
       if (req.method === 'GET' && req.path === '/settings' && selection) return resolveStoryTarget({ targets, evidence: noEvidence, selection });
       return null;
     };
-    app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const handler = (req: Request, res: Response, next: NextFunction) => {
       try {
         const target = pick(req);
         const destination = target ? destinationOf(req, target) : null;
@@ -1403,8 +1466,93 @@ export function createApp(deps: ServerDeps) {
       } catch (error) {
         next(error instanceof AdoProjectError ? new HttpError(409, error.message, `ado-project-${error.code}`) : error);
       }
-    });
+    };
+    return { config: baseConfig, primary, handler };
   }
+  };
+
+  const startup = buildProject({ config: startupConfig, tmConfig: deps.tmConfig, client: deps.client, projectServices: deps.projectServices });
+  pat = startup.primary.connection?.pat ?? null;
+
+  // ---- Gatekeeper project dispatch (P.1). The project of a request is its x-gatekeeper-project header (a GET the browser makes itself: ?project=),
+  // validated against the projects this Workspace serves; nothing else (a body, a story, an ADO project) chooses it. No header: the starting
+  // project, as before. A project that is not served is refused (409 project-mismatch, as before). ADO-project routing stays inside each
+  // project's handler and never chooses or changes the Gatekeeper project.
+  const startupId = startupConfig.project.id;
+  const servedSpecs = new Map<string, NonNullable<ServerDeps['projects']>[number]>();
+  for (const s of deps.projects ?? []) {
+    if (s.config && s.config.project !== s.project) throw new Error(`Workspace project "${s.project.id}" does not match its configuration.`);
+    if (s.project.id === startupId || servedSpecs.has(s.project.id)) throw new Error(`Workspace project "${s.project.id}" is given twice.`);
+    servedSpecs.set(s.project.id, s);
+  }
+  const served = new Map<string, BuiltProject | Error>([[startupId, startup]]);
+  // The listing order: the registry's (deps.projectOrder), whatever project the Workspace was started for; unordered ones follow.
+  const order = (id: string) => { const i = deps.projectOrder?.indexOf(id) ?? -1; return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
+  const servedIds = () => [startupId, ...servedSpecs.keys()].map((id, i) => ({ id, i })).sort((a, b) => order(a.id) - order(b.id) || a.i - b.i).map((x) => x.id);
+  const contextOf = (id: string) => (id === startupId ? startupConfig.project : servedSpecs.get(id)!.project);
+  /** A served project, built at its first use. A project that cannot be built stays unavailable with its reason (never a fallback). */
+  const builtOf = (id: string): BuiltProject | Error => {
+    let b = served.get(id);
+    if (!b) {
+      const spec = servedSpecs.get(id)!;
+      try {
+        const config = spec.config ?? loadConfig(frameworkEnvSources(repoRoot), repoRoot, spec.project);
+        b = buildProject({ config, tmConfig: spec.tmConfig, client: spec.client, projectServices: spec.projectServices });
+      } catch (error) {
+        b = new Error(`Product ${contextOf(id).displayName} is not available in this Workspace: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      served.set(id, b);
+    }
+    return b;
+  };
+  const projectHandler = (id: string): express.RequestHandler => {
+    const b = builtOf(id);
+    if (b instanceof Error) throw new HttpError(503, b.message, 'project-unavailable');
+    return b.handler;
+  };
+
+  // ---- Workspace-wide routes (P.2): the same for every project, so they read no project header. The project list for the header selector (with
+  // each project's availability and the reason when it is unavailable), the remembered project, and the minimal activity of the shared job queue.
+  const workspaceApi = express.Router();
+  const projectsView = () => ({
+    startupProject: startupId,
+    rememberedProject: workspaceSettings.rememberedProject(),
+    projects: servedIds().map((id) => {
+      const b = builtOf(id);
+      return { id, displayName: contextOf(id).displayName, available: !(b instanceof Error), problem: b instanceof Error ? b.message : null, executionReady: onboardingStatus(contextOf(id)).executionReady };
+    }),
+  });
+  workspaceApi.get('/projects', (_req, res) => { res.json(projectsView()); });
+  // Remembers the project selected in the header for the next start. It changes nothing else: requests without a project header keep using
+  // the starting project for the life of this process, and other browser tabs keep their own selection.
+  workspaceApi.put('/projects/selected', (req, res) => {
+    const id = body(Bodies.selectedProject, req).project.trim().toLowerCase();
+    if (!servedIds().includes(id)) throw new HttpError(409, `This Workspace does not serve project "${id.slice(0, 40)}" (served: ${servedIds().join(', ')}).`, 'project-mismatch');
+    workspaceSettings.setRememberedProject(id, actor);
+    res.json(projectsView());
+  });
+  // Only what the header's activity indicator shows: which project's job of which kind is running or waiting. No job IDs, stories or logs; job
+  // records, progress and cancellation stay with the owning project's routes.
+  workspaceApi.get('/activity', (_req, res) => {
+    const jobs = sharedJobs.activeJobs().sort((a, b) => (a.state === b.state ? a.createdAt.localeCompare(b.createdAt) : a.state === 'running' ? -1 : 1));
+    res.json({ jobs: jobs.map((j) => ({ projectId: j.projectId, projectName: servedIds().includes(j.projectId) ? contextOf(j.projectId).displayName : j.projectId, kind: j.kind, state: j.state })) });
+  });
+  app.use('/api/workspace', workspaceApi);
+
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const header = req.get('x-gatekeeper-project');
+      // A GET the browser makes itself (a download, an evidence image, the job event stream) cannot carry a header, so it names its project as ?project=.
+      const claimed = header ?? (req.method === 'GET' ? req.query.project : undefined);
+      if (claimed === undefined) { startup.handler(req, res, next); return; }
+      const id = typeof claimed === 'string' ? claimed.trim().toLowerCase() : '';
+      if (id !== startupId && !servedSpecs.has(id)) {
+        next(new HttpError(409, `This Workspace does not serve project "${typeof claimed === 'string' ? claimed.slice(0, 40) : '?'}" (served: ${servedIds().join(', ')}).`, 'project-mismatch'));
+        return;
+      }
+      projectHandler(id)(req, res, next);
+    } catch (error) { next(error); }
+  });
   app.use('/api', (_req, res) => { res.status(404).json({ error: 'Unknown API endpoint.' }); });
 
   if (deps.staticDir) {
@@ -1420,10 +1568,10 @@ export function createApp(deps: ServerDeps) {
     const { status, message, code } = mapError(error);
     // Unexpected errors are reported generically to the browser and logged (scrubbed) on the console.
     if (status === 500) console.error(`Unexpected error on ${req.method} ${req.path}: ${scrub(error instanceof Error ? error.stack ?? error.message : String(error))}`);
-    res.status(status).json({ error: primary.client ? primary.client.redact(message) : message, code });
+    res.status(status).json({ error: startup.primary.client ? startup.primary.client.redact(message) : message, code });
   });
 
-  return { app, jobs, config: baseConfig, actor };
+  return { app, jobs: sharedJobs, config: startupConfig, actor };
 }
 
 export function mapError(error: unknown): { status: number; message: string; code: string } {

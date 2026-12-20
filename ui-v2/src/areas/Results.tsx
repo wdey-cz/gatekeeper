@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { generatePlaywrightReport, get, getPlaywrightResults, runUrl, type Attempt, type CaseOutcome, type ExecEvidence, type ExecList, type ExecResults, type ExecutionStoryList, type PlaywrightResultsView } from '../api';
+import { generatePlaywrightReport, get, getPlaywrightResults, linkUrl, runUrl, type Attempt, type CaseOutcome, type ExecEvidence, type ExecList, type ExecResults, type ExecutionStoryList, type PlaywrightResultsView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
 import { PlaywrightResultsCard } from './PlaywrightResults';
@@ -111,7 +111,7 @@ export function Results() {
             {attempt && <span className="muted small">{Object.entries(attempt.counts).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}`).join(', ')}</span>}
           </div>
           {attempt && failing.length === 0 && <div className="card empty" data-testid="results-none"><p>No failures in this execution.</p></div>}
-          {failing.map((c) => <CaseFailure key={c.localCaseId} c={c} evidence={(res?.evidence ?? []).filter((e) => e.attemptId === attempt!.attemptId)} evidenceUrl={(id) => `${base}/${execId}/evidence/${encodeURIComponent(id)}`} />)}
+          {failing.map((c) => <CaseFailure key={c.localCaseId} c={c} evidence={(res?.evidence ?? []).filter((e) => e.attemptId === attempt!.attemptId)} evidenceUrl={(id) => linkUrl(`${base}/${execId}/evidence/${encodeURIComponent(id)}`)} />)}
         </>
       )}
     </div>

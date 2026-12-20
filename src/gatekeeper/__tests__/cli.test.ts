@@ -258,13 +258,18 @@ describe('gatekeeper story and project arguments', () => {
     assert.throws(() => resolveProject('other'), /Unknown project "other"/);
   });
 
-  it('project list shows SM1 with Orion and Compass as the default', async () => {
+  it('project list shows SM1 with Orion and Compass as the default, then the products Nova, Cozeva and UDP', async () => {
     const h = harness();
     assert.equal(await h.run(['project', 'list']), 0);
     assert.match(h.out, /sm1 {2}SM1 {2}applications: Orion, Compass {2}\(default\)/);
     const j = harness();
     await j.run(['project', 'list', '--json']);
-    assert.deepEqual(JSON.parse(j.out), { projects: [{ id: 'sm1', displayName: 'SM1', applications: ['Orion', 'Compass'], default: true }] });
+    assert.deepEqual(JSON.parse(j.out), { projects: [
+      { id: 'sm1', displayName: 'SM1', applications: ['Orion', 'Compass'], default: true },
+      { id: 'nova', displayName: 'Nova', applications: ['Nova'], default: false },
+      { id: 'cozeva', displayName: 'Cozeva', applications: ['Cozeva'], default: false },
+      { id: 'udp', displayName: 'UDP', applications: ['UDP'], default: false },
+    ] });
   });
 
   it('storyKey normalizes IDs and work item URLs', () => {

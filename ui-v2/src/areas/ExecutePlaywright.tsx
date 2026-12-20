@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { get, post, put, runUrl, type ExecuteWorkflowView, type GenerationView, type Job, type PlannerAttemptView, type RunView } from '../api';
+import { get, linkUrl, post, put, runUrl, type ExecuteWorkflowView, type GenerationView, type Job, type PlannerAttemptView, type RunView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
 
@@ -95,7 +95,7 @@ function ExecutionRun({ r, base, open }: { r: RunView; base: string; open: boole
               <li key={t.testId} data-testid="pw-run-test"><span className="mono">{t.testId}</span> <Badge kind={TEST_KIND[t.status]}>{t.status}</Badge> {t.name} <span className="muted small mono">{t.file}{t.durationMs !== null ? ` · ${seconds(t.durationMs)}` : ''}</span>
                 {t.error && <div className="small">{t.error}</div>}
                 {t.blockedHosts.length > 0 && <div className="small">Requests to hosts outside the environment were stopped: {t.blockedHosts.join(', ')}</div>}
-                {t.evidence.length > 0 && <div className="row">{t.evidence.map((e) => <a key={e.file} href={`${base}/runs/${r.executionRunId}/evidence/${e.file}`} target="_blank" rel="noreferrer"><img alt={`${t.testId} ${e.file.includes('failure') ? 'failure' : 'final'} screenshot`} src={`${base}/runs/${r.executionRunId}/evidence/${e.file}`} style={{ maxWidth: 160, maxHeight: 100, border: '1px solid #ccc' }} /></a>)}</div>}
+                {t.evidence.length > 0 && <div className="row">{t.evidence.map((e) => <a key={e.file} href={linkUrl(`${base}/runs/${r.executionRunId}/evidence/${e.file}`)} target="_blank" rel="noreferrer"><img alt={`${t.testId} ${e.file.includes('failure') ? 'failure' : 'final'} screenshot`} src={linkUrl(`${base}/runs/${r.executionRunId}/evidence/${e.file}`)} style={{ maxWidth: 160, maxHeight: 100, border: '1px solid #ccc' }} /></a>)}</div>}
               </li>
             ))}
           </ul>

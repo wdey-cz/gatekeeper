@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { loadConfig, frameworkEnvSources } from './core/config';
+import { adoConfigurationSource, loadConfig, frameworkEnvSources } from './core/config';
 import { edgeVersion as detectEdgeVersion } from './core/browser/edge';
 import { BrowserConfigError, browserEnvSources, DEFAULT_PLAYWRIGHT_MCP_VERSION, loadEnvironmentBrowserConfig, resolveProfileDir } from './core/browser/config';
 import { browserName, readKnowledge, type ProjectContext } from './projects/context';
-import { defaultProjectContext } from './projects/registry';
+import { defaultProjectContext, realProjectRegistry } from './projects/registry';
+import { onboardingStatus } from './projects/onboarding';
 import { buildChildEnv } from './core/runtime/childEnv';
 import { resolveClaudeExecutable } from './core/runtime/executable';
 import { runProcess } from './core/runtime/process';
@@ -103,6 +104,12 @@ export async function collectChecks(deps: DoctorDeps): Promise<Check[]> {
   // ---------------------------------------------------------------- project (Milestone R.4; names, IDs and hashes only)
   const project: ProjectContext = deps.projectContext ?? defaultProjectContext();
   projectSection(project, repoRoot, readEnvSources(repoRoot, env), env, add);
+  // P.3: every registered product's onboarding state and Azure DevOps configuration source (derived from the real state; names only).
+  for (const p of realProjectRegistry().list()) {
+    const o = onboardingStatus(p);
+    const ado = adoConfigurationSource(p);
+    add('Product onboarding', p.displayName, o.items.length ? 'WARNING' : 'OK', `${o.items.length ? o.items.join(' ') : 'complete'} Azure DevOps: ${ado.source === 'shared' ? 'shared' : 'product-specific'} configuration (${ado.settings.join(', ')}).`);
+  }
 
   // ---------------------------------------------------------------- runtime
   const nodeVersion = deps.nodeVersion ?? process.version;
