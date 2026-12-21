@@ -484,3 +484,143 @@ test('a dependency worded differently is linked to an assumption from the test c
   await sections(page).getByRole('button', { name: /^Test cases/ }).click();
   await expect(page.getByTestId('case-assumptions')).toContainText('The size threshold for a large widget is not stated.');
 });
+
+// Add manual test case. Runs last in this file: it adds a case to run A of the shared fixture server (synthetic data, no external service).
+test('a manual test case is created in Review, shown with a Manual badge, approved like any other case, and edited, rejected and restored', async ({ page }) => {
+  await signIn(page);
+  await nav(page, 'Review');
+  await page.getByTestId('review-story-1001').getByRole('button', { name: 'Review' }).click();
+  await page.getByRole('combobox', { name: 'Run' }).selectOption(RUN_A);
+  const start = page.getByRole('button', { name: 'Start review' });
+  await expect(start.or(page.getByTestId('case-list'))).toBeVisible();
+  if (await start.isVisible()) await start.click();
+  await expect(page.locator('[data-testid=case-list] .item').first()).toBeVisible();
+  const items = page.locator('[data-testid=case-list] .item');
+  const before = await items.count();
+  const generatedBefore = JSON.stringify(((await (await page.request.get(`/api/stories/1001/runs/${RUN_A}/workspace`)).json()) as { workspace: { cases: unknown[] } }).workspace.cases);
+
+  // The form opens and closes, and starts with the defaults.
+  await page.getByTestId('add-manual').click();
+  const form = page.getByTestId('manual-form');
+  await expect(form).toBeVisible();
+  await expect(form.getByLabel('Test case ID')).toHaveValue(/^TC-\d{3} \(assigned when saved\)$/);
+  await expect(form.getByLabel('Priority')).toHaveValue('3');
+  await expect(form.getByLabel('Category')).toHaveValue('positive');
+  await expect(form.getByLabel('Product')).not.toHaveValue('');
+  await expect(form.getByLabel('Step 1 action')).toBeVisible();
+  await expect(form.getByTestId('test-data-editor')).toContainText('No test data');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await expect(form).toHaveCount(0);
+  await expect(items).toHaveCount(before);
+  await page.getByTestId('add-manual').click();
+  await expect(form).toBeVisible();
+
+  // An empty form is not saved, and says why.
+  await form.getByTestId('manual-save').click();
+  await expect(form.getByTestId('manual-problems')).toContainText('Enter a title.');
+  await expect(form.getByTestId('manual-problems')).toContainText('Describe what the test case verifies.');
+  await expect(form.getByTestId('manual-problems')).toContainText('Step 1 needs an action.');
+  await expect(form.getByTestId('manual-problems')).toContainText('Choose at least one requirement or scenario that this case covers.');
+  await expect(form.getByTestId('manual-problems')).toContainText('Add at least one source reference and confirm it.');
+  await expect(items).toHaveCount(before);
+
+  // Steps can be added, edited, moved and removed.
+  await form.getByLabel('Title', { exact: true }).fill('Widget language switch check');
+  await form.getByLabel('Description').fill('The widget shows readable text after the language is switched.');
+  await form.getByLabel('Preconditions').fill('The tester is signed in.');
+  await form.getByLabel('Step 1 action').fill('Switch the UI language');
+  await form.getByLabel('Step 1 expected result').fill('The language changes.');
+  await form.getByRole('button', { name: 'Add step' }).click();
+  await form.getByLabel('Step 2 action').fill('Open the widget page');
+  await form.getByLabel('Step 2 expected result').fill('The widget shows plain readable text.');
+  await form.getByRole('button', { name: 'Add step' }).click();
+  await form.getByLabel('Step 3 action').fill('Take a note of the heading');
+  await expect(form.getByTestId('expected-hint')).toContainText('Step 3 has no expected result');
+  await expect(form.getByRole('button', { name: 'Move step 1 up' })).toBeDisabled();
+  await expect(form.getByRole('button', { name: 'Move step 3 down' })).toBeDisabled();
+  await form.getByRole('button', { name: 'Move step 3 up' }).click();
+  await expect(form.getByLabel('Step 2 action')).toHaveValue('Take a note of the heading');
+  await expect(form.getByLabel('Step 3 action')).toHaveValue('Open the widget page');
+  await form.locator('.step-edit').nth(1).getByRole('button', { name: 'Remove step' }).click();
+  await expect(form.locator('.step-edit')).toHaveCount(2);
+  await expect(form.getByLabel('Step 2 action')).toHaveValue('Open the widget page');
+  await form.getByRole('button', { name: 'Add test data' }).click();
+  await form.getByLabel('Test data 1 name').fill('Widget record');
+  await form.getByLabel('Test data 1 description').fill('A widget record that the case opens.');
+  await form.getByLabel('Test data 1 kind').selectOption('placeholder');
+
+  // The links come from this run's own requirements and scenarios, each with its ID and text; a source reference must be confirmed.
+  const targets = form.getByTestId('manual-targets').getByRole('checkbox');
+  expect(await targets.count()).toBeGreaterThan(0);
+  await expect(form.getByTestId('manual-targets')).toContainText(/(REQ|SCN)-\d+/);
+  await expect(form.getByRole('textbox', { name: 'Requirement IDs' })).toHaveCount(0); // no free-text ID can be typed
+  await form.getByTestId('manual-save').click();
+  await expect(form.getByTestId('manual-problems')).toContainText('Choose at least one requirement or scenario');
+  await expect(form.getByTestId('manual-problems')).toContainText('Add at least one source reference and confirm it.');
+  await targets.first().check();
+  await expect(form.getByTestId('suggested-ref')).toContainText('System.Description');
+  await expect(form.getByTestId('manual-ref')).toHaveCount(0); // the suggestion alone adds nothing
+  await form.getByRole('button', { name: 'Add as a reference' }).click();
+  await expect(form.getByLabel('Reference 1 field')).toHaveValue('System.Description');
+  await form.getByTestId('manual-save').click();
+  await expect(form.getByTestId('manual-problems')).toContainText('Confirm source reference 1');
+  await expect(items).toHaveCount(before);
+
+  // The server still refuses a reference that does not exist, and the form stays open with the reason.
+  await form.getByLabel('Reference 1 field').fill('System.NoSuchField');
+  await form.getByLabel('Confirm reference 1').check();
+  await expect(form.getByTestId('manual-server-errors')).toContainText('is not present on retrieved work item');
+  await form.getByTestId('manual-save').click();
+  await expect(form).toBeVisible();
+  await expect(items).toHaveCount(before);
+  await form.getByLabel('Reference 1 field').fill('System.Description');
+  await expect(form.getByLabel('Confirm reference 1')).not.toBeChecked(); // a change withdraws the confirmation
+  await form.getByLabel('Reference 1 work item').fill('999999');
+  await form.getByLabel('Confirm reference 1').check();
+  await expect(form.getByTestId('manual-server-errors')).toContainText('was not retrieved in this run');
+  await form.getByLabel('Reference 1 work item').fill('1001');
+  await form.getByLabel('Confirm reference 1').check();
+  await expect(form.getByTestId('manual-server-errors')).toHaveCount(0);
+
+  // Saving adds a draft with a server-assigned ID, a Manual badge and no approval.
+  await form.getByTestId('manual-save').click();
+  await expect(form).toHaveCount(0);
+  await expect(items).toHaveCount(before + 1);
+  const row = items.filter({ hasText: 'Widget language switch check' });
+  await expect(row.getByText('Manual', { exact: true })).toBeVisible();
+  const detail = page.getByTestId('case-detail');
+  await expect(detail).toContainText('Widget language switch check');
+  await expect(detail.getByText('Manual', { exact: true })).toBeVisible();
+  await expect(detail).toContainText('Switch the UI language');
+  await expect(detail).toContainText('Widget record');
+  await expect(detail).toContainText('Needs decision');
+  const saved = (await (await page.request.get(`/api/stories/1001/runs/${RUN_A}/workspace`)).json()) as { workspace: { cases: Array<{ localCaseId: string; origin: string; state: string; case: { title: string; steps: unknown[]; requirementIds: string[]; scenarioIds: string[]; sourceRefs: unknown[] } }> } };
+  const mine = saved.workspace.cases.find((c) => c.case.title === 'Widget language switch check')!;
+  expect([mine.origin, mine.state, mine.case.steps.length]).toEqual(['manual', 'Draft', 2]);
+  expect(mine.case.requirementIds.length + mine.case.scenarioIds.length).toBeGreaterThan(0);
+  expect(mine.case.sourceRefs).toEqual([{ workItemId: 1001, field: 'System.Description', section: null, commentId: null }]);
+  expect(JSON.stringify(saved.workspace.cases.filter((c) => c.localCaseId !== mine.localCaseId))).toBe(generatedBefore); // the other cases are unchanged
+
+  // It is approved with the same button as every other case.
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(detail).toContainText('Approved');
+  const approved = (await (await page.request.get(`/api/stories/1001/runs/${RUN_A}/workspace`)).json()) as { workspace: { cases: Array<{ localCaseId: string; state: string }> } };
+  expect(approved.workspace.cases.find((c) => c.localCaseId === mine.localCaseId)!.state).toBe('Approved');
+
+  // An edit withdraws the approval; the editor can reorder steps and edit the test data of a manual case.
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(page.getByTestId('test-data-editor')).toBeVisible();
+  await page.getByRole('button', { name: 'Move step 1 down' }).click();
+  await expect(page.getByLabel('Step 1 action')).toHaveValue('Open the widget page');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByTestId('case-detail')).toContainText('Needs decision');
+
+  // Reject and restore use the existing actions; nothing is deleted.
+  await page.getByRole('button', { name: 'Reject', exact: true }).click();
+  await page.getByLabel('Rejection reason').fill('Not needed for this release.');
+  await page.getByRole('button', { name: 'Confirm rejection' }).click();
+  await expect(page.getByTestId('case-detail')).toContainText('Rejected: Not needed for this release.');
+  await page.getByRole('button', { name: 'Restore for review' }).click();
+  await expect(page.getByTestId('case-detail')).toContainText('Needs decision');
+  await expect(items).toHaveCount(before + 1);
+});
