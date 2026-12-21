@@ -531,6 +531,28 @@ describe('QA workspace server: editing, validation, findings, approval and cover
     assert.equal(invalid.status, 400);
   });
 
+  it('keeps a manual case after a reload, approves it through the normal route, and leaves the generated cases unchanged', async () => {
+    const s = await start();
+    const v = await workspace(s);
+    const generated = v.workspace.cases.map((c: Json) => JSON.stringify(c));
+    const base = caseOf(v, 'TC-001').case;
+    const { localCaseId: _id, ...content } = { ...base, title: 'Manual: persisted case', steps: [{ action: 'Open the persisted page', expectedResult: 'The persisted page opens.' }], disposition: 'new', existingTestCaseIds: [], dispositionRationale: 'Manual case added by the reviewer.' };
+    const added = await s.ok('POST', `${runBase}/workspace/cases`, { expectedRevision: v.workspace.revision, content });
+    const id = added.localCaseId;
+    const reloaded = await s.ok('GET', `${runBase}/workspace`);
+    assert.equal(caseOf(reloaded, id).origin, 'manual');
+    assert.equal(caseOf(reloaded, id).state, 'Draft');
+    assert.equal(caseOf(reloaded, id).case.title, 'Manual: persisted case');
+    assert.deepEqual(v.workspace.cases.map((c: Json) => caseOf(reloaded, c.localCaseId)).map((c: Json) => JSON.stringify(c)), generated, 'the generated cases are unchanged');
+    const approved = await approveCase(s, reloaded, id);
+    assert.equal(caseOf(approved, id).state, 'Approved');
+    assert.equal(caseOf(approved, id).approval.contentHash, caseOf(approved, id).contentHash);
+    const audit = await s.ok('GET', `${runBase}/workspace/audit`);
+    assert.ok(audit.entries.some((e: Json) => e.action === 'case-added' && e.details.localCaseId === id), 'the addition is in the audit chain');
+    const again = await s.raw('POST', `${runBase}/workspace/cases`, { expectedRevision: v.workspace.revision, content });
+    assert.equal(again.status, 409, 'a stale revision is refused, so a repeated request cannot add a second case');
+  });
+
   it('blocks approval on unresolved major findings until a human resolves them; nothing is auto-resolved', async () => {
     const s = await start();
     let v = await workspace(s, RUN_A, { review: validReview([majorFinding]) });

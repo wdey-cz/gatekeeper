@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ApiError, get, linkUrl, post, put, request, runUrl, type CoverageClass, type Finding, type PipelineRunRow, type ReviewStoryEntry, type ReviewView, type WorkingCase, type WorkspaceView } from '../api';
+import { ApiError, get, linkUrl, post, put, request, runUrl, type CoverageClass, type Finding, type PipelineRunRow, type ReviewStoryEntry, type ReviewView, type Step, type WorkingCase, type WorkspaceView } from '../api';
 import { Badge, errorText, Notice } from '../components';
 import { useApp } from '../state';
 import { StoryPicker, useStoryList, useStoryPick, when } from './StoryPicker';
@@ -82,6 +82,200 @@ function ReusedSteps({ ws, wc }: { ws: WS; wc: WorkingCase }) {
   );
 }
 
+/** The step list shared by the editor and the manual-case form: edit, add, remove and move up or down. A pure setup step may keep an empty expected result. */
+function StepsEditor({ steps, onChange }: { steps: Step[]; onChange: (s: Step[]) => void }) {
+  const upd = (i: number, k: 'action' | 'expectedResult', v: string) => onChange(steps.map((x, j) => (j === i ? { ...x, [k]: v } : x)));
+  const move = (i: number, d: -1 | 1) => { const n = [...steps]; [n[i], n[i + d]] = [n[i + d], n[i]]; onChange(n); };
+  return (
+    <fieldset><legend>Steps</legend>
+      {steps.length === 0 && <p className="muted small">No steps yet. Add at least one step with an action.</p>}
+      {steps.map((s, i) => (
+        <div key={i} className="step-edit">
+          <label>Step {i + 1}: action<input aria-label={`Step ${i + 1} action`} value={s.action} onChange={(e) => upd(i, 'action', e.target.value)} /></label>
+          <label>Expected result<input aria-label={`Step ${i + 1} expected result`} value={s.expectedResult} onChange={(e) => upd(i, 'expectedResult', e.target.value)} /></label>
+          <div className="row">
+            <button type="button" className="secondary small" aria-label={`Move step ${i + 1} up`} disabled={i === 0} onClick={() => move(i, -1)}>Move up</button>
+            <button type="button" className="secondary small" aria-label={`Move step ${i + 1} down`} disabled={i === steps.length - 1} onClick={() => move(i, 1)}>Move down</button>
+            <button type="button" className="secondary small" disabled={steps.length < 2} onClick={() => onChange(steps.filter((_, j) => j !== i))}>Remove step</button>
+          </div>
+        </div>
+      ))}
+      <button type="button" className="secondary small" onClick={() => onChange([...steps, { action: '', expectedResult: '' }])}>Add step</button>
+    </fieldset>
+  );
+}
+
+interface DataItem { name: string; description: string; value: string | null; source: 'synthetic' | 'placeholder' | 'ticket'; sensitive: boolean }
+
+/** The test data of a manual case. Items keep every field of the model; the form offers synthetic data and placeholders only (a ticket value comes from a work item, never from a person). */
+function TestDataEditor({ items, onChange }: { items: DataItem[]; onChange: (d: DataItem[]) => void }) {
+  const upd = (i: number, patch: Partial<DataItem>) => onChange(items.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+  return (
+    <fieldset data-testid="test-data-editor"><legend>Test data</legend>
+      {items.length === 0 && <p className="muted small">No test data. Add an item when the case needs data that must be prepared or supplied. Use a placeholder such as &lt;patient-id&gt; for sensitive data.</p>}
+      {items.map((d, i) => (
+        <div key={i} className="step-edit">
+          <label>Name<input aria-label={`Test data ${i + 1} name`} value={d.name} onChange={(e) => upd(i, { name: e.target.value })} /></label>
+          <label>What it is and why the case needs it<input aria-label={`Test data ${i + 1} description`} value={d.description} onChange={(e) => upd(i, { description: e.target.value })} /></label>
+          <label>Value (leave empty when it must be prepared)<input aria-label={`Test data ${i + 1} value`} value={d.value ?? ''} onChange={(e) => upd(i, { value: e.target.value === '' ? null : e.target.value })} /></label>
+          <div className="row">
+            <label>Kind<select aria-label={`Test data ${i + 1} kind`} value={d.source === 'ticket' ? 'synthetic' : d.source} disabled={d.source === 'ticket'} onChange={(e) => upd(i, { source: e.target.value as 'synthetic' | 'placeholder' })}><option value="synthetic">Synthetic data</option><option value="placeholder">Placeholder</option></select></label>
+            <label className="check"><input type="checkbox" checked={d.sensitive} onChange={(e) => upd(i, { sensitive: e.target.checked })} />Sensitive</label>
+            <button type="button" className="secondary small" onClick={() => onChange(items.filter((_, j) => j !== i))}>Remove item</button>
+          </div>
+        </div>
+      ))}
+      <button type="button" className="secondary small" onClick={() => onChange([...items, { name: '', description: '', value: null, source: 'synthetic', sensitive: false }])}>Add test data</button>
+    </fieldset>
+  );
+}
+
+const CATEGORIES = ['positive', 'negative', 'boundary', 'state-transition', 'data-integrity', 'integration', 'permissions', 'regression'];
+const FEASIBILITY = ['UI', 'API', 'backend', 'manual', 'mixed', 'unknown'];
+/** One source reference being entered: nothing is sent until the person confirms it, and any change to it withdraws the confirmation. */
+interface RefRow { workItemId: string; field: string; section: string; commentId: string; confirmed: boolean }
+const REF_FIELDS = ['System.Description', 'Microsoft.VSTS.Common.AcceptanceCriteria', 'System.Title', 'Comment', 'Relations'];
+
+/**
+ * Creates a manual test case through the existing endpoint (POST …/workspace/cases). The server assigns the next TC-nnn, validates the content
+ * with the same schema and reference rules as every other case, and stores it as a Draft with origin "manual". Nothing is approved here: the
+ * case goes through the same Approve or Reject decision as a generated one. The ID shown is a preview only.
+ */
+function ManualCaseForm({ ws, onClose, onAdded }: { ws: WS; onClose: () => void; onAdded: (id: string) => void }) {
+  const view = ws.view!;
+  const cases = view.workspace.cases;
+  const nextId = `TC-${String(Math.max(0, ...cases.map((c) => Number(c.localCaseId.slice(3)) || 0)) + 1).padStart(3, '0')}`;
+  const first = cases.find((c) => c.case.product)?.case;
+  const [title, setTitle] = useState('');
+  const [objective, setObjective] = useState('');
+  const [pre, setPre] = useState('');
+  const [priority, setPriority] = useState(3);
+  const [steps, setSteps] = useState<Step[]>([{ action: '', expectedResult: '' }]);
+  const [data, setData] = useState<DataItem[]>([]);
+  const [product, setProduct] = useState(first?.product ?? '');
+  const [area, setArea] = useState(first?.functionalArea ?? '');
+  const [category, setCategory] = useState('positive');
+  const [feasibility, setFeasibility] = useState('UI');
+  // Only this run's own requirements and scenarios (the coverage rows of the loaded workspace) can be chosen; the server checks them again.
+  const targets = view.coverage.filter((t) => t.kind === 'requirement' || t.kind === 'scenario');
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [refs, setRefs] = useState<RefRow[]>([]);
+  const storyId = view.workspace.storyId;
+  const togglePick = (id: string) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const updRef = (i: number, patch: Partial<RefRow>) => setRefs((r) => r.map((x, j) => (j === i ? { ...x, confirmed: false, ...patch } : x)));
+  const [shown, setShown] = useState(false);
+  const [issues, setIssues] = useState<Array<{ severity: string; message: string }>>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // The same rules the server enforces, shown early; the server stays the authority.
+  const problems: string[] = [];
+  if (!title.trim()) problems.push('Enter a title.');
+  if (!objective.trim()) problems.push('Describe what the test case verifies.');
+  if (!product.trim()) problems.push('Enter the product.');
+  if (steps.length === 0) problems.push('Add at least one test step.');
+  if (picked.size === 0) problems.push('Choose at least one requirement or scenario that this case covers.');
+  if (refs.length === 0) problems.push('Add at least one source reference and confirm it.');
+  refs.forEach((r, i) => {
+    if (!/^[1-9]\d*$/.test(r.workItemId.trim())) problems.push(`Source reference ${i + 1} needs a work item ID.`);
+    else if (!r.field.trim()) problems.push(`Source reference ${i + 1} needs a field.`);
+    else if (!r.confirmed) problems.push(`Confirm source reference ${i + 1}: tick that it supports this case.`);
+  });
+  steps.forEach((s, i) => { if (!s.action.trim()) problems.push(`Step ${i + 1} needs an action.`); });
+  data.forEach((d, i) => { if (!d.name.trim() || !d.description.trim()) problems.push(`Test data ${i + 1} needs a name and a description.`); });
+  const missingExpected = steps.map((s, i) => (s.action.trim() && !s.expectedResult.trim() ? i + 1 : 0)).filter(Boolean);
+
+  const content = useMemo(() => ({
+    title: title.trim(), objective: objective.trim(), product: product.trim(), functionalArea: area.trim() || null, priority, category,
+    preconditions: pre.split('\n').map((x) => x.trim()).filter(Boolean), testData: data.map((d) => ({ ...d, name: d.name.trim(), description: d.description.trim() })),
+    steps: steps.map((s) => ({ action: s.action.trim(), expectedResult: s.expectedResult.trim() })), sourceRefs: refs.map((r) => ({ workItemId: Number(r.workItemId), field: r.field.trim(), section: r.section.trim() || null, commentId: r.commentId.trim() ? Number(r.commentId) : null })),
+    requirementIds: targets.filter((t) => t.kind === 'requirement' && picked.has(t.targetId)).map((t) => t.targetId), scenarioIds: targets.filter((t) => t.kind === 'scenario' && picked.has(t.targetId)).map((t) => t.targetId),
+    executionFeasibility: feasibility, feasibilityNotes: '', blockers: [], disposition: 'new', existingTestCaseIds: [],
+    dispositionRationale: 'Manual case added by the reviewer.', assumptionDependencies: [], status: 'Not Executed',
+  }), [title, objective, product, area, priority, category, pre, data, steps, picked, refs, feasibility]);
+
+  // Server-side validation without saving (debounced), once the person has started filling the form.
+  const started = title !== '' || objective !== '' || steps.some((s) => s.action !== '');
+  useEffect(() => {
+    if (!started || problems.length > 0 || !ws.base) { setIssues([]); return; }
+    const t = setTimeout(() => {
+      post<{ issues: Array<{ severity: string; message: string }> }>(`${ws.base}/workspace/validate/new`, { content: { ...content, localCaseId: 'TC-000' } })
+        .then((r) => setIssues(r.issues), () => setIssues([]));
+    }, 350);
+    return () => clearTimeout(t);
+  }, [content, started, problems.length, ws.base]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const serverErrors = issues.filter((i) => i.severity === 'error');
+  const save = async () => {
+    setShown(true);
+    if (problems.length > 0 || serverErrors.length > 0) return;
+    setBusy(true); setErr(null);
+    try {
+      const r = await post<WorkspaceView & { localCaseId: string }>(`${ws.base}/workspace/cases`, { expectedRevision: view.workspace.revision, content });
+      ws.setView(r); onAdded(r.localCaseId);
+    } catch (e) { setErr(errorText(e)); await ws.reload(); } finally { setBusy(false); }
+  };
+  return (
+    <div className="panel stack" data-testid="manual-form" role="group" aria-label="Add manual test case">
+      <h3>Add manual test case</h3>
+      <p className="muted small">The case is saved as a draft and needs the same approval as every other case before it is planned, generated or executed.</p>
+      <label>Test case ID<input aria-label="Test case ID" value={`${nextId} (assigned when saved)`} readOnly disabled /></label>
+      <label>Title<input aria-label="Title" value={title} placeholder="A short title" onChange={(e) => setTitle(e.target.value)} /></label>
+      <label>Description (what this case verifies)<textarea aria-label="Description" rows={2} value={objective} placeholder="What the test case verifies" onChange={(e) => setObjective(e.target.value)} /></label>
+      <label>Preconditions (one per line)<textarea aria-label="Preconditions" rows={3} value={pre} placeholder="Conditions required before execution" onChange={(e) => setPre(e.target.value)} /></label>
+      <div className="row">
+        <label>Priority<select aria-label="Priority" value={priority} onChange={(e) => setPriority(Number(e.target.value))}>{[1, 2, 3, 4].map((p) => <option key={p} value={p}>{PRIORITY[p]}</option>)}</select></label>
+        <label>Category<select aria-label="Category" value={category} onChange={(e) => setCategory(e.target.value)}>{CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></label>
+        <label>Execution<select aria-label="Execution feasibility" value={feasibility} onChange={(e) => setFeasibility(e.target.value)}>{FEASIBILITY.map((c) => <option key={c} value={c}>{c}</option>)}</select></label>
+      </div>
+      <div className="row">
+        <label className="grow">Product<input aria-label="Product" value={product} onChange={(e) => setProduct(e.target.value)} /></label>
+        <label className="grow">Functional area (optional)<input aria-label="Functional area" value={area} onChange={(e) => setArea(e.target.value)} /></label>
+      </div>
+      <fieldset data-testid="manual-targets"><legend>Requirements and scenarios this case covers</legend>
+        <p className="muted small">Choose at least one. They come from this run's analysis; no other ID can be entered.</p>
+        {targets.length === 0 && <Notice kind="warn">This run has no requirements or scenarios to link to, so a manual case cannot be added to it.</Notice>}
+        <div className="stack" style={{ maxHeight: '14rem', overflow: 'auto' }}>
+          {targets.map((t) => (
+            <label key={t.targetId} className="check"><input type="checkbox" checked={picked.has(t.targetId)} onChange={() => togglePick(t.targetId)} />
+              <span><strong className="mono">{t.targetId}</strong> · {t.kind === 'scenario' ? 'Scenario' : 'Requirement'}: {shortText(t.text, 160)}</span></label>
+          ))}
+        </div>
+      </fieldset>
+      <fieldset data-testid="manual-refs"><legend>Source references</legend>
+        <p className="muted small">Say which part of the story, or of a related work item the run retrieved, supports this case. A reference is a statement that you make: it is only used after you confirm it, and the server checks that it exists.</p>
+        <div className="row" data-testid="suggested-ref">
+          <span className="small">Suggested: story #{storyId} · System.Description <span className="muted">(a suggestion only; nothing is added until you add it and confirm it)</span></span>
+          <button type="button" className="secondary small" onClick={() => setRefs((r) => [...r, { workItemId: String(storyId), field: 'System.Description', section: '', commentId: '', confirmed: false }])}>Add as a reference</button>
+        </div>
+        <datalist id="manual-ref-fields">{REF_FIELDS.map((x) => <option key={x} value={x} />)}</datalist>
+        {refs.map((r, i) => (
+          <div key={i} className="step-edit" data-testid="manual-ref">
+            <div className="row">
+              <label>Work item<input aria-label={`Reference ${i + 1} work item`} inputMode="numeric" value={r.workItemId} onChange={(e) => updRef(i, { workItemId: e.target.value })} /></label>
+              <label className="grow">Field<input aria-label={`Reference ${i + 1} field`} list="manual-ref-fields" value={r.field} onChange={(e) => updRef(i, { field: e.target.value })} /></label>
+              <label className="grow">Section (optional)<input aria-label={`Reference ${i + 1} section`} value={r.section} onChange={(e) => updRef(i, { section: e.target.value })} /></label>
+              <label>Comment ID (comments only)<input aria-label={`Reference ${i + 1} comment ID`} inputMode="numeric" value={r.commentId} onChange={(e) => updRef(i, { commentId: e.target.value })} /></label>
+            </div>
+            <label className="check"><input type="checkbox" aria-label={`Confirm reference ${i + 1}`} checked={r.confirmed} onChange={(e) => setRefs((x) => x.map((y, j) => (j === i ? { ...y, confirmed: e.target.checked } : y)))} />
+              I confirm that {r.field.trim() || 'this field'}{r.section.trim() ? ` (${r.section.trim()})` : ''} of work item {r.workItemId.trim() || '…'} supports this case.</label>
+            <button type="button" className="secondary small" onClick={() => setRefs((x) => x.filter((_, j) => j !== i))}>Remove reference</button>
+          </div>
+        ))}
+        <button type="button" className="secondary small" onClick={() => setRefs((r) => [...r, { workItemId: String(storyId), field: '', section: '', commentId: '', confirmed: false }])}>Add another reference</button>
+      </fieldset>
+      <StepsEditor steps={steps} onChange={setSteps} />
+      {missingExpected.length > 0 && <p className="muted small" data-testid="expected-hint">Step {missingExpected.join(', ')} has no expected result. That is fine for a pure setup or navigation step; otherwise state what should be observed.</p>}
+      <TestDataEditor items={data} onChange={setData} />
+      {shown && problems.length > 0 && <Notice kind="bad"><ul data-testid="manual-problems">{problems.map((p) => <li key={p}>{p}</li>)}</ul></Notice>}
+      {serverErrors.length > 0 && <Notice kind="bad"><ul data-testid="manual-server-errors">{serverErrors.map((i) => <li key={i.message}>{i.message}</li>)}</ul></Notice>}
+      {issues.some((i) => i.severity === 'warning') && <Notice kind="warn">{issues.filter((i) => i.severity === 'warning').map((i) => i.message).join(' ')}</Notice>}
+      {err && <Notice kind="bad">{err}</Notice>}
+      <div className="toolbar"><button disabled={busy} onClick={() => void save()} data-testid="manual-save">Add test case</button><button className="secondary" disabled={busy} onClick={onClose}>Cancel</button></div>
+    </div>
+  );
+}
+
 function Editor({ ws, wc, onDone }: { ws: WS; wc: WorkingCase; onDone: () => void }) {
   const c = wc.case;
   const [title, setTitle] = useState(c.title);
@@ -89,15 +283,16 @@ function Editor({ ws, wc, onDone }: { ws: WS; wc: WorkingCase; onDone: () => voi
   const [pre, setPre] = useState(c.preconditions.join('\n'));
   const [priority, setPriority] = useState(c.priority);
   const [steps, setSteps] = useState(c.steps.map((s) => ({ ...s })));
+  const manual = wc.origin === 'manual';
+  const [data, setData] = useState(manual ? (c.testData as unknown as DataItem[]).map((d) => ({ ...d })) : []);
   const [err, setErr] = useState<string | null>(null);
   const [issues, setIssues] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const upd = (i: number, k: 'action' | 'expectedResult', v: string) => setSteps((s) => s.map((x, j) => (j === i ? { ...x, [k]: v } : x)));
   const save = async () => {
     if (!ws.view || !ws.base) return;
     setBusy(true); setErr(null);
     try {
-      const content = { ...c, title, objective, priority, preconditions: pre.split('\n').map((x) => x.trim()).filter(Boolean), steps };
+      const content = { ...c, title, objective, priority, preconditions: pre.split('\n').map((x) => x.trim()).filter(Boolean), steps, ...(manual ? { testData: data } : {}) };
       const r = await put<WorkspaceView & { issues?: Array<{ severity: string; message: string }> }>(`${ws.base}/workspace/cases/${wc.localCaseId}`, { expectedRevision: ws.view.workspace.revision, expectedCaseRevision: wc.revision, content });
       ws.setView(r); setIssues((r.issues ?? []).filter((i) => i.severity === 'warning').map((i) => i.message)); onDone();
     } catch (e) { setErr(errorText(e)); } finally { setBusy(false); }
@@ -109,16 +304,8 @@ function Editor({ ws, wc, onDone }: { ws: WS; wc: WorkingCase; onDone: () => voi
       <label>Objective<textarea rows={2} value={objective} onChange={(e) => setObjective(e.target.value)} /></label>
       <label>Priority<select value={priority} onChange={(e) => setPriority(Number(e.target.value))}>{[1, 2, 3, 4].map((p) => <option key={p} value={p}>{PRIORITY[p]}</option>)}</select></label>
       <label>Preconditions (one per line)<textarea rows={3} value={pre} onChange={(e) => setPre(e.target.value)} /></label>
-      <fieldset><legend>Steps</legend>
-        {steps.map((s, i) => (
-          <div key={i} className="step-edit">
-            <label>Step {i + 1}: action<input aria-label={`Step ${i + 1} action`} value={s.action} onChange={(e) => upd(i, 'action', e.target.value)} /></label>
-            <label>Expected result<input aria-label={`Step ${i + 1} expected result`} value={s.expectedResult} onChange={(e) => upd(i, 'expectedResult', e.target.value)} /></label>
-            <button className="secondary small" disabled={steps.length < 2} onClick={() => setSteps((x) => x.filter((_, j) => j !== i))}>Remove step</button>
-          </div>
-        ))}
-        <button className="secondary small" onClick={() => setSteps((x) => [...x, { action: '', expectedResult: '' }])}>Add step</button>
-      </fieldset>
+      <StepsEditor steps={steps} onChange={setSteps} />
+      {manual && <TestDataEditor items={data} onChange={setData} />}
       {err && <Notice kind="bad">{err}</Notice>}
       {issues.length > 0 && <Notice kind="warn">{issues.join(' ')}</Notice>}
       <div className="toolbar"><button disabled={busy} onClick={() => void save()}>Save changes</button><button className="secondary" onClick={onDone}>Cancel</button></div>
@@ -151,7 +338,7 @@ function CaseDetail({ ws, wc, review, onAnswer, ops }: { ws: WS; wc: WorkingCase
   if (editing) return <Editor ws={ws} wc={wc} onDone={() => setEditing(false)} />;
   return (
     <div className="stack" data-testid="case-detail">
-      <div className="toolbar"><h3 className="grow">{wc.localCaseId} · {c.title}</h3><Badge kind={DECISION_BADGE[d]}>{d === 'approved' ? 'Approved' : d === 'rejected' ? 'Rejected' : 'Needs decision'}</Badge></div>
+      <div className="toolbar"><h3 className="grow">{wc.localCaseId} · {c.title}{wc.origin === 'manual' && <> <Badge kind="info">Manual</Badge></>}</h3><Badge kind={DECISION_BADGE[d]}>{d === 'approved' ? 'Approved' : d === 'rejected' ? 'Rejected' : 'Needs decision'}</Badge></div>
       <p>{c.objective}</p>
       <div className="facts-row small muted">Priority {PRIORITY[c.priority] ?? c.priority} · {c.category} · {c.functionalArea ?? c.product} · covers {c.requirementIds.concat(c.scenarioIds).join(', ') || 'no requirement recorded'}</div>
       {c.preconditions.length > 0 && <div><strong>Preconditions</strong><ul>{c.preconditions.map((p, i) => <li key={i}>{p}</li>)}</ul></div>}
@@ -303,6 +490,7 @@ function Cases({ ws, review, sel, setSel, onAnswer, ops }: { ws: WS; review: Rev
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
   const all = view.workspace.cases;
   const shown = useMemo(() => all.filter((c) => filter === 'all' || decisionOf(c) === (filter === 'open' ? 'open' : filter)), [all, filter]);
   useEffect(() => { if (!sel || !all.some((c) => c.localCaseId === sel)) setSel(all[0]?.localCaseId ?? null); }, [all, sel]);
@@ -362,6 +550,8 @@ function Cases({ ws, review, sel, setSel, onAnswer, ops }: { ws: WS; review: Rev
   return (
     <div className="stack">
       <MajorFindings ws={ws} review={review} />
+      <div className="toolbar"><button className="secondary" onClick={() => setAdding(true)} disabled={adding} data-testid="add-manual">Add manual test case</button></div>
+      {adding && <ManualCaseForm ws={ws} onClose={() => setAdding(false)} onAdded={(id) => { setAdding(false); setFilter('all'); setSel(id); setMsg(`${id} added as a draft. Review it and approve it like any other case.`); }} />}
       <ExportCases storyId={view.workspace.storyId} runId={view.workspace.runId} revision={view.workspace.revision} />
       <div className="toolbar" role="tablist" aria-label="Filter test cases">
         {([['all', `All (${all.length})`], ['open', `Needs decision (${count('open')})`], ['approved', `Approved (${count('approved')})`], ['rejected', `Rejected (${count('rejected')})`]] as Array<[Filter, string]>).map(([f, l]) => (
@@ -390,7 +580,7 @@ function Cases({ ws, review, sel, setSel, onAnswer, ops }: { ws: WS; review: Rev
             return (
               <div key={c.localCaseId} className={`item${c.localCaseId === sel ? ' sel' : ''}`}>
                 <input type="checkbox" aria-label={`Select ${c.localCaseId}`} checked={checked.has(c.localCaseId)} onChange={() => toggle(c.localCaseId)} />
-                <button className="itembtn" onClick={() => setSel(c.localCaseId)}><span className="mono">{c.localCaseId}</span> {c.case.title}</button>
+                <button className="itembtn" onClick={() => setSel(c.localCaseId)}><span className="mono">{c.localCaseId}</span> {c.case.title}{c.origin === 'manual' && <> <Badge kind="info">Manual</Badge></>}</button>
                 <Badge kind={DECISION_BADGE[d]}>{d === 'open' ? 'Decide' : d === 'approved' ? 'Approved' : 'Rejected'}</Badge>
               </div>
             );
