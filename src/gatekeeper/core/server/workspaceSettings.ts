@@ -147,15 +147,4 @@ export class WorkspaceSettings {
     this.stored = next;
     this.problem = null;
   }
-
-  setBudgetUnlocked(unlocked: boolean, actor: string): BudgetState {
-    this.save({ ...this.stored, budget: { unlocked, updatedBy: actor, updatedAt: this.now().toISOString() } });
-    return this.budget();
-  }
-
-  private save(next: Stored): void {
-    writeJsonAtomic(this.file, Stored.parse(next));
-    this.stored = next;
-    this.problem = null;
-  }
 }
