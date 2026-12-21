@@ -66,6 +66,8 @@ interface AutoState {
   afterPassword: number; stayKeySent: boolean; appLoginPolls: number;
   /** The one click on the sign-in button after the e-mail was entered: null = not tried, else a fixed label (`clicked`, `no-button`, `click-failed`). */
   loginClick: string | null;
+  /** The one refresh of the sign-in page (owner decision: at most one refresh and one retry per sign-in). */
+  refreshed: boolean;
 }
 
 /**
@@ -76,6 +78,8 @@ interface AutoState {
 export const NO_FIELD_POLLS = 24;
 /** The pause between two sign-in steps that touch the page (before the sign-in click, and before the Enter that replaces a failed click). */
 export const STEP_PAUSE_MS = 3000;
+/** Looks (2.5 s apart, about 20 s) at an unchanged sign-in page after the e-mail was entered and the sign-in click or Enter was tried, before the page is refreshed once. */
+export const REFRESH_AFTER_POLLS = 8;
 
 export async function currentTab(c: McpHttpClient): Promise<{ url: string | null; title: string | null; tabs: number }> {
   const r = await c.callTool('browser_tabs', { action: 'list' });
@@ -95,7 +99,7 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
     features: { emailField: false, passwordField: false, accountPicker: false, mfa: false, staySignedIn: false, error: false },
     ssoEmailEntered: false, autoSignIn: o.autoSignIn ? 'not-needed' : 'off', autoSignInReason: null, durationMs: 0, landingTitle: null, landingPath: null,
   };
-  const auto: AutoState = { emailTyped: false, passwordTyped: false, polls: 0, pageKey: '', afterPassword: 0, stayKeySent: false, appLoginPolls: 0, loginClick: null };
+  const auto: AutoState = { emailTyped: false, passwordTyped: false, polls: 0, pageKey: '', afterPassword: 0, stayKeySent: false, appLoginPolls: 0, loginClick: null, refreshed: false };
   const block = (reason: string): void => {
     obs.autoSignIn = 'blocked'; obs.autoSignInReason = reason; obs.manualStep = false; obs.outcome = 'sign-in-required';
     o.notify.error(`Automated sign-in stopped (${reason}); the case is Blocked. Nothing was retried and no value is shown.`);
@@ -147,8 +151,12 @@ export async function waitForApplication(c: McpHttpClient, app: AppTarget, o: Au
           // A different page (address or title) restarts the count of looks without a field: it is still loading or moving on.
           const pageKey = `${st.url ?? ''}\n${st.title ?? ''}`;
           if (pageKey !== auto.pageKey) { auto.pageKey = pageKey; auto.polls = 0; }
-          const reason = await autoStep(c, o, o.autoSignIn, auto, origin, seen, obs);
-          if (reason) { block(reason); break; }
+          const reason = await autoStep(c, o, o.autoSignIn, auto, origin, seen, obs, st.url);
+          if (reason) {
+            block(reason);
+            if (reason.startsWith('no-field')) o.notify.info('Sign-in diagnostics', await signInDiagnostics(c, st.url));
+            break;
+          }
         } else if (++auto.appLoginPolls > APP_LOGIN_GRACE_POLLS) {
           // The application's own login page: a redirect to the identity provider is given a few polls; after that nothing here can sign in, so the case is Blocked.
           block('app-login'); break;
@@ -219,6 +227,42 @@ async function clickLoginButton(c: McpHttpClient): Promise<string> {
   } catch (e) { return `click-failed:${typeFailureLabel(e)}`; }
 }
 
+const DIAG_DIALOG = '/\\b(dialog|alertdialog)\\b/i';
+const DIAG_OVERLAY = '/progressbar|overlay|backdrop|spinner|loading/i';
+const DIAG_CHALLENGE = '/iframe[^\\n]*(challenge|captcha|turnstile|security|verify|human)/i';
+
+/** The path of an address only: no origin, query or fragment; identifier-like segments are replaced and the length is capped. */
+export function diagnosticPath(url: string | null): string {
+  if (!url) return 'unknown';
+  try {
+    const p = new URL(url).pathname.split('/').filter(Boolean).slice(0, 5).map((seg) => (/^[A-Za-z][A-Za-z_-]{0,24}$/.test(seg) ? seg : '<id>'));
+    return `/${p.join('/')}`.slice(0, 48);
+  } catch { return 'unknown'; }
+}
+
+/**
+ * Read-only diagnostics for a sign-in that stopped with `no-field`: fixed labels only, from the page's accessibility snapshot (`browser_find`; elements
+ * that are hidden are not in it, so "present" means present and visible to it). Nothing is clicked or typed, no screenshot is taken, and no page text,
+ * form value, cookie or query string is read into the result: each answer is yes, no, present, absent, n/a or unknown. A failed read gives `unknown`.
+ * One line, `name=value; name=value; …`, for the console and the log.
+ */
+export async function signInDiagnostics(c: McpHttpClient, url: string | null): Promise<string> {
+  const look = async (regex: string): Promise<string | null> => {
+    try { const r = await c.callTool('browser_find', { regex, maxResults: 6 }); return r.isError ? null : (foundMatch(r.text) ? r.text : ''); } catch { return null; }
+  };
+  const yesNo = (t: string | null): string => (t === null ? 'unknown' : t !== '' ? 'yes' : 'no');
+  const dialog = await look(DIAG_DIALOG), overlay = await look(DIAG_OVERLAY), challenge = await look(DIAG_CHALLENGE);
+  const button = await look(LOGIN_BUTTON_FIND), email = await look(IDP_PATTERNS.emailField);
+  const b = button ? loginButton(button) : null;
+  const emailLine = email ? email.split('\n').find((l) => /textbox/i.test(l)) : undefined;
+  return [
+    `dialog=${yesNo(dialog)}`, `overlay=${yesNo(overlay)}`, `challengeFrame=${yesNo(challenge)}`,
+    `loginButton=${button === null ? 'unknown' : b ? 'present' : 'absent'}`, `loginButtonEnabled=${button === null ? 'unknown' : b ? (b.disabled ? 'no' : 'yes') : 'n/a'}`,
+    `emailField=${email === null ? 'unknown' : emailLine ? 'present' : 'absent'}`, `emailFieldEnabled=${email === null ? 'unknown' : emailLine ? (/\[disabled\]/i.test(emailLine) ? 'no' : 'yes') : 'n/a'}`,
+    `path=${diagnosticPath(url)}`,
+  ].join('; ');
+}
+
 /** Typing needs a reference to the real field; the value goes only into this one MCP call and is never read back, logged or notified. Returns null on success, otherwise a fixed failure label. */
 async function typeInto(c: McpHttpClient, element: string, ref: string, text: string): Promise<string | null> {
   try {
@@ -229,9 +273,10 @@ async function typeInto(c: McpHttpClient, element: string, ref: string, text: st
 
 /**
  * One automated sign-in step on an identity-provider page. Returns a fixed reason label when the attempt must stop (the caller blocks the case),
- * or null to keep waiting. At most one e-mail entry and one password entry per call; nothing is ever repeated.
+ * or null to keep waiting. At most one password entry per call. If the e-mail was entered but the page did not move on after the sign-in click or Enter,
+ * the page is refreshed ONCE (same tab, same Edge) and the e-mail is entered and the button clicked once more; nothing else is ever repeated.
  */
-async function autoStep(c: McpHttpClient, o: AuthWaitOptions, creds: SignInCredentials, st: AutoState, origin: string | null, seen: Seen, obs: AuthObservation): Promise<string | null> {
+async function autoStep(c: McpHttpClient, o: AuthWaitOptions, creds: SignInCredentials, st: AutoState, origin: string | null, seen: Seen, obs: AuthObservation, url: string | null = null): Promise<string | null> {
   let host = '';
   try { host = new URL(origin ?? '').hostname.toLowerCase(); } catch { /* no host */ }
   if (!host || !(o.identityProviderHosts ?? []).some((h) => h.toLowerCase() === host)) return 'unapproved-host';
@@ -279,6 +324,17 @@ async function autoStep(c: McpHttpClient, o: AuthWaitOptions, creds: SignInCrede
     if (label === 'clicked' || label.endsWith('+enter')) st.polls = 0; // the next page gets its own time to appear
     return null;
   }
+  // The e-mail went in and the click or Enter was tried, yet the page did not move on: refresh this page once and start the e-mail step again (same tab, same
+  // Edge, ordinary interactions only). The address is the page's own, on an already approved identity-provider host.
+  if (st.emailTyped && st.loginClick !== null && !st.refreshed && st.polls >= REFRESH_AFTER_POLLS && url !== null && /^https:\/\//i.test(url)) {
+    st.refreshed = true;
+    try { await c.callTool('browser_navigate', { url }); } catch { return `no-field:${st.loginClick}+refresh-failed`; }
+    await o.sleep(STEP_PAUSE_MS);
+    st.emailTyped = false; st.loginClick = null; st.polls = 0; st.pageKey = '';
+    return null;
+  }
   // A fixed diagnostic suffix says how far the sign-in got; it never contains page text.
-  return st.polls >= NO_FIELD_POLLS ? (st.emailTyped ? `no-field:${st.loginClick ?? 'email-sent'}` : 'no-field') : null;
+  if (st.polls < NO_FIELD_POLLS) return null;
+  if (!st.emailTyped) return st.refreshed ? 'no-field:refresh-no-field' : 'no-field';
+  return `no-field:${st.loginClick ?? 'email-sent'}${st.refreshed ? '+refresh' : ''}`;
 }

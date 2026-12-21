@@ -11,7 +11,7 @@ import { StaleRevisionError } from '../publish/store';
 import { WorkspaceService } from '../publish/workspace';
 import { ReviewError, ReviewService } from '../review/service';
 import { ClarificationContext, clarificationStatus, designClarificationsBlock, executionClarificationsBlock, projectClarifications } from '../review/clarifications';
-import { SecretBox } from '../review/secrets';
+import { SecretBox, checkAclReadBack, restrictToCurrentUser } from '../review/secrets';
 import { listReviewStories } from '../review/stories';
 import { ASSUMPTION_REACHABLE, ASSUMPTION_RENDER, assumptionRunOptions, majorFinding, validDesign, validReview } from './fixtures/design';
 import { ACTOR, newRepo, RUN_A, RUN_B, STORY, writeRun } from './fixtures/publishFakes';
@@ -606,6 +606,62 @@ describe('Review: records of the earlier Review stay visible, read only (Stage R
     writeFileSync(file, '{ not json');
     assert.ok(service.view(STORY, RUN_A).problems.some((p) => /cannot be read/.test(p)));
     assert.equal(readFileSync(file, 'utf8'), '{ not json');
+  });
+});
+
+describe('Review: the key ACL read-back is judged strictly (icacls output formats)', () => {
+  const file = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\gk-key-x\\a\\review.key';
+  const user = 'runneradmin';
+  const pad = ' '.repeat(file.length + 1);
+  const done = 'Successfully processed 1 files; Failed processing 0 files';
+  const out = (...lines: string[]): string => `${lines.join('\r\n')}\r\n\r\n${done}\r\n`;
+  const mine = `${file} fv-az1234-567\\runneradmin:(F)`;
+  const label = `${pad}Mandatory Label\\Low Mandatory Level:(NW)`;
+
+  it('accepts a current-user-only ACL', () => {
+    assert.deepEqual(checkAclReadBack(out(mine), file, user), { ok: true, entries: 1, labelsIgnored: 0 });
+  });
+  it('accepts a current-user ACL plus an integrity label line, which grants nothing', () => {
+    assert.deepEqual(checkAclReadBack(out(mine, label), file, user), { ok: true, entries: 1, labelsIgnored: 1 });
+    assert.deepEqual(checkAclReadBack(out(mine, `${pad}Mandatory Label\\High Mandatory Level:(NW)`), file, user), { ok: true, entries: 1, labelsIgnored: 1 });
+  });
+  it('rejects an additional user or administrative access entry', () => {
+    const admins = `${pad}BUILTIN\\Administrators:(F)`;
+    const system = `${pad}NT AUTHORITY\\SYSTEM:(F)`;
+    const other = `${pad}fv-az1234-567\\someoneelse:(R)`;
+    for (const extra of [admins, system, other]) {
+      const r = checkAclReadBack(out(mine, extra), file, user);
+      assert.equal(r.ok, false);
+      assert.equal(r.entries, 2);
+    }
+  });
+  it('rejects an ACL with no current-user entry, with or without a label', () => {
+    assert.equal(checkAclReadBack(out(`${file} BUILTIN\\Administrators:(F)`), file, user).ok, false);
+    assert.equal(checkAclReadBack(out(`${file} BUILTIN\\Administrators:(F)`, label), file, user).ok, false);
+    assert.deepEqual(checkAclReadBack(out(label), file, user), { ok: false, entries: 0, labelsIgnored: 1 });
+    assert.equal(checkAclReadBack(out(`${file} S-1-5-21-1-2-3-1001:(F)`), file, user).ok, false, 'a bare SID is not recognised as the user');
+  });
+  it('rejects multiple access entries even when a label is present', () => {
+    const r = checkAclReadBack(out(mine, `${pad}BUILTIN\\Administrators:(F)`, label), file, user);
+    assert.deepEqual(r, { ok: false, entries: 2, labelsIgnored: 1 });
+  });
+  it('is strict about the label prefix: only "Mandatory Label\\" lines are set aside', () => {
+    assert.equal(checkAclReadBack(out(mine, `${pad}Not Mandatory Label\\Low Mandatory Level:(NW)`), file, user).ok, false);
+  });
+});
+
+describe('Review: a file with an integrity label is accepted by the real icacls (Windows only)', { skip: process.platform !== 'win32' }, () => {
+  it('restricts a file that carries a Low integrity label to the current user, without error', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const { mkdtempSync, writeFileSync } = await import('node:fs');
+    const os = await import('node:os');
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'gk-label-'));
+    const f = path.join(dir, 'review.key');
+    writeFileSync(f, '');
+    spawnSync('icacls', [f, '/setintegritylevel', 'L']);
+    const shown = String(spawnSync('icacls', [f], { encoding: 'utf8' }).stdout);
+    assert.match(shown, /Mandatory Label\\Low Mandatory Level/, 'the label is present, so this test exercises it');
+    assert.doesNotThrow(() => restrictToCurrentUser(f));
   });
 });
 

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { describe, it } from 'node:test';
-import { loginButton, loginButtonRef, NO_FIELD_POLLS, STEP_PAUSE_MS, typeFailureLabel, waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
+import { diagnosticPath, loginButton, loginButtonRef, NO_FIELD_POLLS, signInDiagnostics, STEP_PAUSE_MS, typeFailureLabel, waitForApplication, type AuthObservation, type AuthWaitOptions } from '../browser/auth';
 import { BrowserConfigError, loadEnvironmentBrowserConfig, requireAutoSignIn, SignInCredentials, type AppTarget } from '../browser/config';
 import type { McpCallResult, McpHttpClient } from '../browser/mcpClient';
 import { disablePasswordSaving, playwrightMcpArgs } from '../browser/mcpServer';
@@ -31,9 +31,9 @@ const APP_PAGE: Page = { url: APP_URL, title: 'Orion', features: {} };
 class FakeBrowser {
   calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   index = 0;
-  constructor(private pages: Page[], private advanceOn: Array<'type' | 'key' | 'poll' | 'click'>) {}
+  constructor(private pages: Page[], private advanceOn: Array<'type' | 'key' | 'poll' | 'click' | 'navigate'>) {}
   get page(): Page { return this.pages[Math.min(this.index, this.pages.length - 1)]; }
-  private advance(kind: 'type' | 'key' | 'poll' | 'click'): void { if (this.advanceOn[this.index] === kind && this.index < this.pages.length - 1) this.index += 1; }
+  private advance(kind: 'type' | 'key' | 'poll' | 'click' | 'navigate'): void { if (this.advanceOn[this.index] === kind && this.index < this.pages.length - 1) this.index += 1; }
   async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
     this.calls.push({ name, args });
     const ok = (text: string, isError = false): McpCallResult => ({ isError, content: [{ type: 'text', text }], text });
@@ -42,6 +42,7 @@ class FakeBrowser {
       const b = this.page.buttons ?? [];
       return b.length ? ok(`Found ${b.length} match\n` + b.map((l, i) => `- button "${l}" [ref=e${50 + i}]`).join('\n')) : ok('No matches');
     }
+    if (name === 'browser_navigate') { this.advance('navigate'); return ok('navigated'); }
     if (name === 'browser_click') { this.advance('click'); return ok('clicked'); }
     if (name === 'browser_find') {
       const f = (Object.keys(IDP_PATTERNS) as IdpFeature[]).find((k) => IDP_PATTERNS[k] === args.regex);
@@ -98,15 +99,15 @@ describe('automated sign-in: the sign-in button click', () => {
     const b = new DisabledBrowser([EMAIL_PAGE], ['poll']);
     const obs = await run(b, options({ waitMs: 600_000 }).o);
     assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 0);
-    assert.equal(obs.autoSignInReason, 'no-field:button-disabled');
+    assert.equal(obs.autoSignInReason, 'no-field:button-disabled+refresh');
   });
   it('a page with no matching button is never clicked and ends as no-field with a fixed diagnostic label', async () => {
     const page: Page = { ...EMAIL_PAGE, buttons: ['Continue with vaticahealth.com'] };
     const b = new FakeBrowser([page], ['poll']);
     const obs = await run(b, options({ waitMs: 600_000 }).o);
     assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 0);
-    assert.equal(b.calls.filter((c) => c.name === 'browser_press_key').length, 1, 'with nothing to click, Enter is pressed once');
-    assert.equal(obs.autoSignInReason, 'no-field:no-button+enter');
+    assert.equal(b.calls.filter((c) => c.name === 'browser_press_key').length, 2, 'with nothing to click, Enter is pressed once per attempt');
+    assert.equal(obs.autoSignInReason, 'no-field:no-button+enter+refresh');
   });
   it('waits a few seconds before the click, and presses Enter once when the click does not work', async () => {
     class ClickFails extends FakeBrowser {
@@ -121,18 +122,173 @@ describe('automated sign-in: the sign-in button click', () => {
     const base = o.sleep;
     o.sleep = async (ms) => { slept.push(ms); await base(ms); };
     const obs = await run(b, o);
-    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 1, 'one click');
-    assert.equal(b.calls.filter((c) => c.name === 'browser_press_key').length, 1, 'then Enter, once');
+    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 2, 'one click per attempt');
+    assert.equal(b.calls.filter((c) => c.name === 'browser_press_key').length, 2, 'then Enter, once per attempt');
     assert.ok(slept.filter((ms) => ms === STEP_PAUSE_MS).length >= 2, 'a pause before the click and another before the Enter');
     const order = b.calls.map((c) => c.name).filter((n) => n === 'browser_click' || n === 'browser_press_key');
-    assert.deepEqual(order, ['browser_click', 'browser_press_key']);
-    assert.equal(obs.autoSignInReason, 'no-field:click-failed:timeout+enter');
+    assert.deepEqual(order, ['browser_click', 'browser_press_key', 'browser_click', 'browser_press_key']);
+    assert.equal(obs.autoSignInReason, 'no-field:click-failed:timeout+enter+refresh');
   });
-  it('the click happens at most once even when the page never changes', async () => {
+  it('a page that never changes is refreshed once: two clicks in all, one per attempt, and never a third', async () => {
     const b = new FakeBrowser([STUCK], ['poll']);
     const obs = await run(b, options({ waitMs: 600_000 }).o);
-    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 1);
-    assert.equal(obs.autoSignInReason, 'no-field:clicked');
+    assert.equal(b.calls.filter((c) => c.name === 'browser_click').length, 2);
+    assert.equal(b.calls.filter((c) => c.name === 'browser_navigate').length, 1);
+    assert.equal(obs.autoSignInReason, 'no-field:clicked+refresh');
+  });
+});
+
+describe('automated sign-in: one refresh and one retry', () => {
+  const STUCK: Page = { ...EMAIL_PAGE, buttons: ['Log in', 'Forgot password or first time login?'] };
+  const diagnostics = (messages: string[]): string[] => messages.filter((m) => m.startsWith('Sign-in diagnostics'));
+  const count = (b: FakeBrowser, name: string): number => b.calls.filter((c) => c.name === name).length;
+
+  it('first attempt succeeds: no refresh, one e-mail entry, one click', async () => {
+    const b = new FakeBrowser([STUCK, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['click', 'type', 'poll', 'poll']);
+    const obs = await run(b, options({ waitMs: 600_000 }).o);
+    assert.equal(obs.autoSignIn, 'succeeded');
+    assert.equal(count(b, 'browser_navigate'), 0, 'no refresh');
+    assert.equal(count(b, 'browser_click'), 1);
+    assert.deepEqual(b.typed().map((a) => a.text), [LOGIN, PASSWORD]);
+  });
+
+  it('refreshes the page once, enters the e-mail again, clicks once more and signs in', async () => {
+    // The first page ignores the click (it only moves on when refreshed); the refreshed page accepts it.
+    const b = new FakeBrowser([STUCK, STUCK, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['navigate', 'click', 'type', 'poll', 'poll']);
+    const { o, messages } = options({ waitMs: 600_000 });
+    const obs = await run(b, o);
+    assert.equal(obs.outcome, 'authenticated');
+    assert.equal(obs.autoSignIn, 'succeeded');
+    assert.equal(count(b, 'browser_navigate'), 1, 'one refresh');
+    assert.equal(b.calls.find((c) => c.name === 'browser_navigate')?.args.url, IDP_URL, 'the same page, in the same tab');
+    assert.equal(count(b, 'browser_click'), 2, 'one click per attempt');
+    assert.deepEqual(b.typed().map((a) => a.text), [LOGIN, LOGIN, PASSWORD], 'the e-mail twice, the password once');
+    assert.ok(!messages.some((m) => m.includes(PASSWORD)));
+    assert.equal(diagnostics(messages).length, 0, 'no failure, so no diagnostics');
+  });
+
+  it('stops after the retry fails: one refresh, no third attempt, and the final reason says so', async () => {
+    const b = new FakeBrowser([STUCK], ['poll']);
+    const { o, messages } = options({ waitMs: 600_000 });
+    const obs = await run(b, o);
+    assert.equal(obs.autoSignIn, 'blocked');
+    assert.equal(obs.autoSignInReason, 'no-field:clicked+refresh');
+    assert.equal(count(b, 'browser_navigate'), 1);
+    assert.equal(count(b, 'browser_click'), 2);
+    assert.deepEqual(b.typed().map((a) => a.text), [LOGIN, LOGIN], 'the password was never typed');
+    assert.equal(diagnostics(messages).length, 1);
+  });
+
+  it('stops, without another attempt, when the refresh itself fails', async () => {
+    class NavFails extends FakeBrowser {
+      async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
+        if (name === 'browser_navigate') { this.calls.push({ name, args }); throw new Error('navigation failed'); }
+        return super.callTool(name, args);
+      }
+    }
+    const b = new NavFails([STUCK], ['poll']);
+    const obs = await run(b, options({ waitMs: 600_000 }).o);
+    assert.equal(obs.autoSignInReason, 'no-field:clicked+refresh-failed');
+    assert.equal(count(b, 'browser_click'), 1);
+    assert.equal(count(b, 'browser_navigate'), 1);
+  });
+
+  it('never refreshes a page that is not on an approved identity-provider host, nor when the address is not https', async () => {
+    const foreign: Page = { ...STUCK, url: 'https://evil.example/authorize' };
+    const a = new FakeBrowser([foreign], ['poll']);
+    const obs = await run(a, options({ waitMs: 600_000 }).o);
+    assert.equal(obs.autoSignInReason, 'unapproved-host');
+    assert.equal(count(a, 'browser_navigate'), 0);
+  });
+});
+
+describe('automated sign-in: diagnostics when the sign-in stops with no-field', () => {
+  const STUCK: Page = { ...EMAIL_PAGE, buttons: ['Log in', 'Forgot password or first time login?'] };
+  const diagnostics = (messages: string[]): string[] => messages.filter((m) => m.startsWith('Sign-in diagnostics'));
+  /** The fixed-label answers, with optional matches for the dialog, overlay and challenge searches, and optional failures. */
+  class DiagBrowser extends FakeBrowser {
+    constructor(pages: Page[], adv: Array<'type' | 'key' | 'poll' | 'click' | 'navigate'>, private extra: { dialog?: string; overlay?: string; challenge?: string; disabledButton?: boolean; disabledEmail?: boolean; failReads?: boolean } = {}) { super(pages, adv); }
+    async callTool(name: string, args: Record<string, unknown> = {}): Promise<McpCallResult> {
+      const rx = String(args.regex ?? '');
+      const hit = (text: string | undefined): McpCallResult => (text ? { isError: false, content: [], text: `Found 1 match\n${text}` } : { isError: false, content: [], text: 'No matches' });
+      if (name === 'browser_find' && (rx.includes('alertdialog') || rx.includes('progressbar') || rx.includes('turnstile'))) {
+        this.calls.push({ name, args });
+        if (this.extra.failReads) throw new Error('read failed');
+        return hit(rx.includes('alertdialog') ? this.extra.dialog : rx.includes('progressbar') ? this.extra.overlay : this.extra.challenge);
+      }
+      if (name === 'browser_find' && rx.startsWith('/button') && this.extra.disabledButton) { this.calls.push({ name, args }); return hit('- button "Log in" [disabled] [ref=e50]'); }
+      if (name === 'browser_find' && rx === IDP_PATTERNS.emailField && this.extra.disabledEmail) { this.calls.push({ name, args }); return hit('- textbox "Email address" [disabled] [ref=e10]'); }
+      return super.callTool(name, args);
+    }
+  }
+
+  it('reports one fixed-label line, with the path only, when the sign-in stops with no-field', async () => {
+    const b = new DiagBrowser([STUCK], ['poll']);
+    const { o, messages } = options({ waitMs: 600_000 });
+    const obs = await run(b, o);
+    assert.equal(obs.autoSignInReason, 'no-field:clicked+refresh');
+    assert.deepEqual(diagnostics(messages), ['Sign-in diagnostics dialog=no; overlay=no; challengeFrame=no; loginButton=present; loginButtonEnabled=yes; emailField=present; emailFieldEnabled=yes; path=/authorize']);
+    const text = diagnostics(messages)[0];
+    for (const leak of ['secret-state', 'client_id', 'login.idp.example', 'https://', LOGIN, PASSWORD]) assert.ok(!text.includes(leak), `must not contain ${leak}`);
+  });
+
+  it('reports a dialog, an overlay and a challenge frame as yes, without any of their text', async () => {
+    const b = new DiagBrowser([STUCK], ['poll'], { dialog: '- dialog "Enter code 123-45-6789 for jane@example.org" [ref=e1]', overlay: '- progressbar "Loading Tok3n-abc" [ref=e2]', challenge: '- iframe "Cloudflare security challenge" [ref=e3]' });
+    const { o, messages } = options({ waitMs: 600_000 });
+    await run(b, o);
+    const text = diagnostics(messages)[0];
+    assert.match(text, /dialog=yes; overlay=yes; challengeFrame=yes;/);
+    for (const leak of ['123-45', 'jane@', 'Tok3n', 'Cloudflare', 'Enter code']) assert.ok(!text.includes(leak), `must not contain ${leak}`);
+  });
+
+  it('reports a disabled button and a disabled e-mail field as not enabled', async () => {
+    const b = new DiagBrowser([STUCK], ['poll'], { disabledButton: true, disabledEmail: true });
+    const { o, messages } = options({ waitMs: 600_000 });
+    await run(b, o);
+    assert.match(diagnostics(messages)[0], /loginButton=present; loginButtonEnabled=no; emailField=present; emailFieldEnabled=no;/);
+  });
+
+  it('reports an absent button and absent field, and unknown when a read fails, never failing the sign-in result', async () => {
+    const noButton: Page = { url: IDP_URL, title: 'Sign in', features: {}, buttons: ['Continue with vaticahealth.com'] };
+    const a = options({ waitMs: 600_000 });
+    await run(new DiagBrowser([noButton], ['poll']), a.o);
+    assert.match(diagnostics(a.messages)[0], /loginButton=absent; loginButtonEnabled=n\/a; emailField=absent; emailFieldEnabled=n\/a;/);
+    const b = options({ waitMs: 600_000 });
+    const obs = await run(new DiagBrowser([STUCK], ['poll'], { failReads: true }), b.o);
+    assert.match(diagnostics(b.messages)[0], /dialog=unknown; overlay=unknown; challengeFrame=unknown;/);
+    assert.equal(obs.autoSignIn, 'blocked');
+  });
+
+  it('reads only: the diagnostics make no click, no typing and no key press, and add no second attempt', async () => {
+    const b = new DiagBrowser([STUCK], ['poll']);
+    const { o, messages } = options({ waitMs: 600_000 });
+    await run(b, o);
+    assert.equal(diagnostics(messages).length, 1);
+    const names = b.calls.map((c) => c.name);
+    const last = names.lastIndexOf('browser_click');
+    assert.ok(names.slice(last + 1).every((n) => n === 'browser_tabs' || n === 'browser_find'), 'after the one click only reads follow');
+    assert.equal(names.filter((n) => n === 'browser_click').length, 2, 'one click per attempt');
+    assert.equal(names.filter((n) => n === 'browser_press_key').length, 0);
+    assert.ok(!names.some((n) => /screenshot|evaluate|run_code/i.test(n)));
+  });
+
+  it('is reported only for a no-field stop, not for MFA, success or other reasons', async () => {
+    const mfa: Page = { ...EMAIL_PAGE, features: { mfa: true } };
+    const m = options();
+    await run(new DiagBrowser([mfa], ['poll']), m.o);
+    assert.deepEqual(diagnostics(m.messages), []);
+    const ok = options();
+    await run(new DiagBrowser([EMAIL_PAGE, PASSWORD_PAGE, APP_PAGE, APP_PAGE], ['type', 'type', 'poll', 'poll']), ok.o);
+    assert.deepEqual(diagnostics(ok.messages), []);
+  });
+
+  it('signInDiagnostics and diagnosticPath keep only a safe path', async () => {
+    assert.equal(diagnosticPath('https://login.idp.example/u/login/identifier?state=abc123&x=1#frag'), '/u/login/identifier');
+    assert.equal(diagnosticPath('https://login.idp.example/u/login/0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c'), '/u/login/<id>');
+    assert.equal(diagnosticPath(null), 'unknown');
+    assert.equal(diagnosticPath('not a url'), 'unknown');
+    const line = await signInDiagnostics(new DiagBrowser([STUCK], ['poll']) as unknown as McpHttpClient, 'https://login.idp.example/authorize?code=secret');
+    assert.ok(line.endsWith('path=/authorize') && !line.includes('secret'));
   });
 });
 
