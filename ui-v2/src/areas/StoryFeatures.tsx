@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { featureUrls, get, getText, type ExecutionStoryView, type FeatureTestData, type StoryFeature } from '../api';
+import { featureUrls, get, getText, linkUrl, type ExecutionStoryView, type FeatureTestData, type StoryFeature } from '../api';
 import { Badge, errorText } from '../components';
 
 /**
@@ -73,8 +73,8 @@ function Detail({ url, executionId, f, mapping }: { url: string; executionId: st
       <FeatureText url={u.feature} />
       <FeatureData mapping={mapping} />
       <div className="row small" style={{ gap: 12 }}>
-        <a href={u.feature} download={`${f.file}.feature`} data-testid={`feature-download-${f.file}`}>Download .feature</a>
-        <a href={u.data} download={`${f.file}.json`} data-testid={`feature-data-download-${f.file}`}>Download test data</a>
+        <a href={linkUrl(u.feature)} download={`${f.file}.feature`} data-testid={`feature-download-${f.file}`}>Download .feature</a>
+        <a href={linkUrl(u.data)} download={`${f.file}.json`} data-testid={`feature-data-download-${f.file}`}>Download test data</a>
       </div>
     </div>
   );
@@ -113,7 +113,7 @@ export function StoryFeatures({ url, view }: { url: string; view: ExecutionStory
         <div className="feature-actions">
           <button type="button" className="link small" data-testid="feature-expand-all" onClick={() => setOpen(new Set(features.map((f) => f.file)))}>Expand all</button>
           <button type="button" className="link small" data-testid="feature-collapse-all" onClick={() => setOpen(new Set())}>Collapse all</button>
-          <a className="btn-outline" href={featureUrls(url, view.executionId, features[0].file).zip} download data-testid="feature-zip" title="A downloaded copy is not read back and cannot change the story.">⤓ Download all (ZIP)</a>
+          <a className="btn-outline" href={linkUrl(featureUrls(url, view.executionId, features[0].file).zip)} download data-testid="feature-zip" title="A downloaded copy is not read back and cannot change the story.">⤓ Download all (ZIP)</a>
         </div>
       </div>
       <table className="small feature-table" data-testid="feature-table">

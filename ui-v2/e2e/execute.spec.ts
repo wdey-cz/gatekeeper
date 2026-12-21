@@ -366,8 +366,8 @@ test('Execute is enabled only when the backend says it is ready, asks for a type
   await expect(page.getByTestId('case-outcome-TC-002')).toContainText('Failed');
   await expect(page.getByTestId('case-outcome-TC-002')).toContainText('Expected result TC-002.S1 failed.');
   await expect(page.getByTestId('results-counts')).toContainText('Passed');
-  await expect(page.getByTestId('report-html')).toHaveAttribute('href', new RegExp(`${BASE}/${ID}/playwright-report\\.html$`));
-  await expect(page.getByTestId('report-pdf')).toHaveAttribute('href', new RegExp(`${BASE}/${ID}/playwright-report\\.pdf$`));
+  await expect(page.getByTestId('report-html')).toHaveAttribute('href', new RegExp(`${BASE}/${ID}/playwright-report\\.html\\?project=sm1$`));
+  await expect(page.getByTestId('report-pdf')).toHaveAttribute('href', new RegExp(`${BASE}/${ID}/playwright-report\\.pdf\\?project=sm1$`));
   await expect(page.getByTestId('generate-report')).toHaveCount(0);
   expect(bodies).toEqual([{ typedName: 'Synthetic Tester' }]);
 });
@@ -561,7 +561,7 @@ test('feature files are one compact row each with counts and coverage, collapsed
   await expect(page.getByTestId('feature-observability')).toHaveCount(0);
   expect(requested).toEqual([]);
   // the ZIP link stays at the top, on the existing route
-  await expect(page.getByTestId('feature-zip')).toHaveAttribute('href', `${BASE}/${ID}/features.zip`);
+  await expect(page.getByTestId('feature-zip')).toHaveAttribute('href', `${BASE}/${ID}/features.zip?project=sm1`);
 });
 
 test('a feature row expands and collapses on its own, shows its scenarios with ADO IDs fetched on expand, the Gherkin and the data mapping, and downloads from the existing routes', async ({ page }) => {
@@ -584,8 +584,8 @@ test('a feature row expands and collapses on its own, shows its scenarios with A
   await expect(page.getByTestId('feature-observability')).toHaveCount(0);
   await expect(page.getByTestId('feature-toggle-observability')).toHaveAttribute('aria-expanded', 'false');
   // downloads point at the existing read-only routes
-  await expect(page.getByTestId('feature-download-registry')).toHaveAttribute('href', `${BASE}/${ID}/features/registry.feature`);
-  await expect(page.getByTestId('feature-data-download-registry')).toHaveAttribute('href', `${BASE}/${ID}/features/test-data/registry.json`);
+  await expect(page.getByTestId('feature-download-registry')).toHaveAttribute('href', `${BASE}/${ID}/features/registry.feature?project=sm1`);
+  await expect(page.getByTestId('feature-data-download-registry')).toHaveAttribute('href', `${BASE}/${ID}/features/test-data/registry.json?project=sm1`);
   // the existing collapsible sections: Gherkin is fetched when opened, the mapping reuses the data already loaded
   await detail.locator('summary', { hasText: 'Gherkin' }).click();
   await expect(detail.locator('pre')).toContainText('Feature: Registry');

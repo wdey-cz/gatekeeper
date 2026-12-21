@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { get, post, setActiveAdoProject, setActiveProjectId, setActivePublishProject, type Job, type Overview, type RunSummary, type Settings, type StoryRow } from './api';
+import { get, getWorkspace, post, putWorkspace, selectProject, setActiveAdoProject, setActiveProjectId, setActivePublishProject, type Job, type Overview, type RunSummary, type Settings, type StoryRow, type WorkspaceActivity, type WorkspaceProjects } from './api';
 import { errorText } from './components';
 
 export type Area = 'generate' | 'review' | 'execute' | 'results' | 'publish' | 'resources' | 'history' | 'diagnostics' | 'settings';
@@ -57,11 +57,80 @@ interface Ctx {
 const C = createContext<Ctx | null>(null);
 export const useApp = (): Ctx => { const c = useContext(C); if (!c) throw new Error('outside AppProvider'); return c; };
 
-export function AppProvider({ children }: { children: ReactNode }) {
+// ------------------------------------------------------------ Workspace (P.2): the project selection of this tab
+
+const TAB_PROJECT_KEY = 'gatekeeper.v2.project';
+const tabProject = (): string | null => { try { return window.sessionStorage.getItem(TAB_PROJECT_KEY); } catch { return null; } };
+const rememberTabProject = (id: string): void => { try { window.sessionStorage.setItem(TAB_PROJECT_KEY, id); } catch { /* the tab still works; a reload starts with the Workspace's project */ } };
+
+interface WorkspaceCtx {
+  /** The projects this Workspace serves (null until read; the selector then shows the project from the settings). */
+  projects: WorkspaceProjects | null;
+  /** This tab's Gatekeeper project, and the revision of its selection (it changes on every selection, also of the same project again). */
+  projectId: string | null; revision: number;
+  switchProject: (id: string) => void;
+  /** The shared job queue's activity in every project (the header's activity indicator). */
+  activity: WorkspaceActivity['jobs'];
+  /** The open area: kept when the project changes, so switching does not move the person to another tab. */
+  area: Area; go: (a: Area) => void;
+}
+const W = createContext<WorkspaceCtx | null>(null);
+export const useWorkspace = (): WorkspaceCtx => { const c = useContext(W); if (!c) throw new Error('outside WorkspaceProvider'); return c; };
+
+/**
+ * The tab's project selection. It starts with the project this tab last selected (kept for the tab only, so a reload keeps it), else the
+ * Workspace's starting project. Selecting a project changes only this tab: requests name it, earlier requests are dropped, and the Workspace
+ * remembers it for its next start. If the project list cannot be read, the page works as before P.2 (the starting project).
+ */
+export function WorkspaceProvider({ children }: { children: ReactNode }) {
+  const [projects, setProjects] = useState<WorkspaceProjects | null>(null);
+  const [sel, setSel] = useState<{ projectId: string | null; revision: number } | null>(null);
+  const [activity, setActivity] = useState<WorkspaceActivity['jobs']>([]);
+  const [area, go] = useState<Area>('generate');
+
+  useEffect(() => {
+    getWorkspace<WorkspaceProjects>('/api/workspace/projects').then((view) => {
+      setProjects(view);
+      const kept = tabProject();
+      const first = kept && view.projects.some((p) => p.id === kept) ? kept : view.startupProject;
+      selectProject(first);
+      setSel({ projectId: first, revision: 1 });
+    }).catch(() => setSel({ projectId: null, revision: 1 }));
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    const read = () => { getWorkspace<WorkspaceActivity>('/api/workspace/activity').then((a) => { if (live) setActivity(a.jobs); }).catch(() => undefined); };
+    read();
+    const t = window.setInterval(read, 2000);
+    return () => { live = false; window.clearInterval(t); };
+  }, []);
+
+  const switchProject = useCallback((id: string) => {
+    selectProject(id);
+    rememberTabProject(id);
+    setSel((cur) => ({ projectId: id, revision: (cur?.revision ?? 0) + 1 }));
+    // Remembered for the Workspace's next start; a failure changes nothing for this tab.
+    putWorkspace<WorkspaceProjects>('/api/workspace/projects/selected', { project: id }).then(setProjects).catch(() => undefined);
+  }, []);
+
+  const value = useMemo<WorkspaceCtx>(() => ({ projects, projectId: sel?.projectId ?? null, revision: sel?.revision ?? 0, switchProject, activity, area, go }), [projects, sel, switchProject, activity, area]);
+  return <W.Provider value={value}>{sel && children}</W.Provider>;
+}
+
+/**
+ * What each project remembers for this tab while another project is selected: the story as typed, the story that was opened and the run.
+ * The backend stays authoritative: when the project is selected again the story is resolved again and the run is kept only if it still
+ * exists; anything that is no longer valid is discarded. Nothing else (previews, approvals, execution choices) is carried over.
+ */
+const projectMemory = new Map<string, { storyInput: string; resolvedInput: string | null; runId: string }>();
+
+export function AppProvider({ children, projectId = null }: { children: ReactNode; projectId?: string | null }) {
+  const remembered = useRef(projectId ? projectMemory.get(projectId) ?? null : null);
+  const { area, go } = useWorkspace();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [area, go] = useState<Area>('generate');
-  const [storyInput, setStoryInput] = useState('');
+  const [storyInput, setStoryInput] = useState(remembered.current?.storyInput ?? '');
   const [adoChoice, setAdoChoice] = useState<string | null>(null);
   const [focusExecution, setFocusExecution] = useState<string | null>(null);
   const adoProjects = useMemo(() => (settings?.adoProjects?.length ? settings.adoProjects.map((p) => p.project) : settings?.ado?.project ? [settings.ado.project] : []), [settings]);
@@ -91,8 +160,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const bump = useCallback(() => setTick((t) => t + 1), []);
 
   useEffect(() => {
-    get<Settings>('/api/settings').then((s) => { setActiveProjectId(s.project?.id ?? null); setSettings(s); }).catch((e) => setSettingsError(errorText(e)));
-  }, []);
+    get<Settings>('/api/settings').then((s) => { if (!projectId) setActiveProjectId(s.project?.id ?? null); setSettings(s); }).catch((e) => setSettingsError(errorText(e)));
+  }, [projectId]);
   const reloadRecent = useCallback(() => { get<StoryRow[]>('/api/stories').then(setRecent).catch(() => undefined); }, []);
   useEffect(reloadRecent, [reloadRecent]);
 
@@ -121,13 +190,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
     finally { setResolving(false); }
   }, [storyInput, adoProjects, adoProject, settings, refreshSettings]);
 
+  /** The run remembered for this project, applied once when its story's runs are read again (if that run still exists). */
+  const pendingRun = useRef<string | null>(remembered.current?.runId || null);
   const reloadRuns = useCallback(async () => {
     if (!resolved) { setRuns([]); setRunId(''); return; }
     const r = await get<RunSummary[]>(`/api/stories/${resolved.storyId}/runs`).catch(() => [] as RunSummary[]);
     setRuns(r);
-    setRunId((cur) => (cur && r.some((x) => x.runId === cur) ? cur : r.at(-1)?.runId ?? ''));
+    const wanted = pendingRun.current;
+    pendingRun.current = null;
+    setRunId((cur) => { const pick = wanted ?? cur; return pick && r.some((x) => x.runId === pick) ? pick : r.at(-1)?.runId ?? ''; });
   }, [resolved]);
   useEffect(() => { void reloadRuns(); }, [reloadRuns, tick]);
+
+  // Returning to a project: its remembered story is resolved again once its settings are known (an invalid one is discarded).
+  const [restored, setRestored] = useState(!remembered.current?.resolvedInput);
+  useEffect(() => {
+    const input = remembered.current?.resolvedInput;
+    if (!settings || restored || !input) return;
+    void resolveStory(input).then((r) => {
+      if (!r) { pendingRun.current = null; setStoryInput(''); setResolveError(null); }
+      setRestored(true);
+    });
+  }, [settings]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (projectId && restored) projectMemory.set(projectId, { storyInput, resolvedInput: resolved?.input ?? null, runId: runId || pendingRun.current || '' });
+  }, [projectId, restored, storyInput, resolved, runId]);
 
   useEffect(() => {
     setOverview(null);
@@ -145,6 +232,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [bump, reloadRecent]);
   const follow = useCallback((j: Job) => { stop(); setJob(j); setJobError(null); poll(j.jobId); }, [poll]);
   useEffect(() => stop, []);
+  // A job of this project that is still queued or running (for example started before switching to another project) is followed again.
+  useEffect(() => {
+    get<Job[]>('/api/jobs').then((jobs) => { const j = jobs.find((x) => x.state === 'queued' || x.state === 'running'); if (j) follow(j); }).catch(() => undefined);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const cancelJob = useCallback(() => { if (job) post(`/api/jobs/${job.jobId}/cancel`, {}).catch((e) => setJobError(errorText(e))); }, [job]);
 
   const startJob = useCallback(async (kind: 'analyze' | 'generate', body: unknown) => {

@@ -18,4 +18,7 @@ export const TEST_TARGET_ENV = {
   ADO_PROJECT: TEST_TARGET.project,
   ADO_PLAN_ID: String(TEST_TARGET.planId),
   ADO_PLAN_NAME: TEST_TARGET.planName,
+  // The test-only sandbox project's own ADO settings (its profile names them; it never reads ADO_ORG / ADO_PROJECT).
+  SANDBOX_ADO_ORG: TEST_TARGET.organization,
+  SANDBOX_ADO_PROJECT: TEST_TARGET.project,
 };

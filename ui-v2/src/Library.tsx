@@ -48,8 +48,8 @@ export function Library() {
   return (
     <div className="stack">
       <div className="panel">
-        <h2>Project library</h2>
-        <p className="muted">Reference material for the whole project. A resource is used by a run only after a person accepts it, and only when that run asks for the library.</p>
+        <h2>Product library</h2>
+        <p className="muted">Reference material for the whole product. A resource is used by a run only after a person accepts it, and only when that run asks for the library.</p>
         {view && <p className="small muted">{view.counts.active} active, {view.counts.retired} retired. Stored in {view.folder}.</p>}
       </div>
       {error && <Notice kind="bad">{error}</Notice>}

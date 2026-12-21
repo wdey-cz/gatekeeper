@@ -8,6 +8,10 @@ import { GeneratorAgentRunner } from '../execute/generatorAgent';
 import { HealerAgentRunner } from '../execute/healerAgent';
 import { PlannerAgentRunner } from '../execute/plannerAgent';
 import { createApp } from './app';
+import { realProjectRegistry, type ProjectRegistry } from '../../projects/registry';
+import type { ProjectContext } from '../../projects/context';
+import { frameworkEnvSources, loadConfig, type GatekeeperConfig } from '../config';
+import { readRememberedProject } from './workspaceSettings';
 import { createSecrets } from './security';
 import { PRODUCT_NAME, SOURCE_REPO_ROOT } from '../../identity';
 
@@ -156,6 +160,26 @@ export function openInBrowser(url: string, platform: NodeJS.Platform = process.p
 }
 
 /**
+ * P.2: the project a Workspace starts with, which also answers requests that name no project for the life of the process:
+ * 1. an explicit `--project` (an invalid one has already stopped the command);
+ * 2. the project last selected in the header (remembered in pipeline_artifacts/workspace-settings.json), when it is still registered and its
+ *    configuration loads;
+ * 3. the registry's default project, SM1.
+ * A remembered project that is no longer registered or cannot be loaded never stops the Workspace: it starts with the default project and
+ * says why; the remembered project stays in the header's selector, which shows why it is unavailable.
+ */
+export function chooseStartupProject(o: { explicit?: ProjectContext; remembered: string | null; registry: ProjectRegistry; load: (p: ProjectContext) => GatekeeperConfig }): { project: ProjectContext; config?: GatekeeperConfig; notice: string | null } {
+  if (o.explicit) return { project: o.explicit, notice: null };
+  const fallback = o.registry.defaultContext();
+  if (!o.remembered || o.remembered === fallback.id) return { project: fallback, notice: null };
+  const remembered = o.registry.list().find((p) => p.id === o.remembered);
+  if (!remembered) return { project: fallback, notice: `The remembered project "${o.remembered.slice(0, 40)}" is not registered; starting with ${fallback.displayName}.` };
+  try { return { project: remembered, config: o.load(remembered), notice: null }; } catch (error) {
+    return { project: fallback, notice: `The remembered project ${remembered.displayName} is not available (${error instanceof Error ? error.message : String(error)}); starting with ${fallback.displayName}.` };
+  }
+}
+
+/**
  * Starts the server and installs the Ctrl+C handling. The returned promise settles only if starting
  * fails; a running server ends the process through its shutdown handler, exactly as npm run sm1:ui does.
  */
@@ -176,7 +200,12 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
   const allowedHosts = () => [`${HOST}:${port}`, `localhost:${port}`];
 
   if (!dev) await buildUiIfStale(uiRoot, distDir);
-  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, ...(opts.project ? { project: opts.project } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner({ vision }) } : {}), ...(generatorAgent ? { generatorAgent: new GeneratorAgentRunner({ vision }) } : {}), ...(healerAgent ? { healerAgent: new HealerAgentRunner({ vision }) } : {}) });
+  // Every other registered Gatekeeper project is served too (P.1); the starting project answers requests that name none.
+  const registry = realProjectRegistry();
+  const start = chooseStartupProject({ explicit: opts.project, remembered: readRememberedProject(repoRoot), registry, load: (p) => loadConfig(frameworkEnvSources(repoRoot), repoRoot, p) });
+  if (start.notice) console.warn(start.notice);
+  const otherProjects = registry.list().filter((p) => p.id !== start.project.id).map((project) => ({ project }));
+  const { app, jobs, config } = createApp({ repoRoot, secrets, allowedHosts, dev, staticDir: dev ? undefined : distDir, project: start.project, projectOrder: registry.ids(), ...(start.config ? { config: start.config } : {}), ...(otherProjects.length ? { projects: otherProjects } : {}), ...(plannerAgent ? { plannerAgent: new PlannerAgentRunner({ vision }) } : {}), ...(generatorAgent ? { generatorAgent: new GeneratorAgentRunner({ vision }) } : {}), ...(healerAgent ? { healerAgent: new HealerAgentRunner({ vision }) } : {}) });
   if (plannerAgent) console.log('Save Plan uses the standalone Planner agent (GATEKEEPER_PLANNER_AGENT=on).');
   if (generatorAgent) console.log('Generate uses the standalone Generator agent (GATEKEEPER_GENERATOR_AGENT=on).');
   if (healerAgent) console.log('Execute offers Heal and run again with the standalone Healer agent (GATEKEEPER_HEALER_AGENT=on).');
@@ -215,7 +244,8 @@ export async function startWorkspace(opts: WorkspaceOptions = {}): Promise<never
     if (stopping) { console.log('Forced exit.'); process.exit(130); }
     stopping = true;
     console.log('\nStopping (press Ctrl+C again to force)...');
-    for (const job of jobs.list(config.project.id)) if (job.state === 'queued' || job.state === 'running') jobs.cancel(job.jobId, config.project.id);
+    // Every project's queued and running jobs (one shared queue), each cancelled within its own project.
+    for (const job of jobs.activeJobs()) jobs.cancel(job.jobId, job.projectId);
     const idle = await jobs.idle(120_000);
     if (!idle) console.warn('Jobs did not stop within 2 minutes; exiting anyway. Check the publication results and registry before retrying.');
     server.close(() => process.exit(0));

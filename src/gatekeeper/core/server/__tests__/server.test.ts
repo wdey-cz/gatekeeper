@@ -23,7 +23,7 @@ import { syntheticToolCalls, validAnalysis } from '../../__tests__/fixtures/synt
 import { CASE, seedSuite, SUITE } from '../../__tests__/fixtures/suites';
 import { seedWiki, SYNTHETIC_WIKI } from '../../__tests__/fixtures/documents';
 import { approvalRecord, planRecord, planShaOf, resultsRecord, writePublication } from '../../__tests__/fixtures/publications';
-import { loadConfig } from '../../config';
+import { loadConfig, projectAdoEnv, type GatekeeperConfig } from '../../config';
 import { createApp } from '../app';
 import type { EngineDeps } from '../../execution/engine';
 import { loadEnvironmentBrowserConfig } from '../../browser/config';
@@ -36,8 +36,10 @@ import { PlaywrightResults } from '../../execute/playwrightResults';
 import { TEST_PLAN, TEST_TARGET, TEST_TARGET_ENV } from '../../__tests__/fixtures/target';
 import type { ConfigSources } from '../../../env';
 import type { ProjectContext } from '../../../projects/context';
-import { defaultProjectContext } from '../../../projects/registry';
-import { sandboxContext } from '../../../__tests__/fixtures/sandbox/policy';
+import { defaultProjectContext, realProjectRegistry } from '../../../projects/registry';
+import { sandboxContext, sandboxRegistry } from '../../../__tests__/fixtures/sandbox/policy';
+import { chooseStartupProject } from '../main';
+import { readRememberedProject } from '../workspaceSettings';
 import { attempt, caseResult, RP_ENV, rpSetup } from '../../__tests__/fixtures/resultPublication';
 import { fakeRenderer, writeTwoAttempts } from '../../__tests__/fixtures/report';
 import type { PdfRenderer } from '../../report/pdf';
@@ -48,7 +50,9 @@ const SECRETS = { token: 'session-token-0123456789abcdefghijklmnopqrstuv', csrf:
 const servers: http.Server[] = [];
 after(() => { for (const s of servers) s.close(); });
 
-interface Opts { fromEnv?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices']; allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer; playwrightRunner?: Parameters<typeof createApp>[0]['playwrightRunner']; executionPlaywright?: Parameters<typeof createApp>[0]['executionPlaywright']; healerAgent?: Parameters<typeof createApp>[0]['healerAgent'] }
+interface Opts { fromEnv?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices']; allowWrites?: boolean; pat?: boolean; run?: (r: ClaudeRunRequest) => Promise<ClaudeRunOutcome>; env?: Record<string, string>; actor?: string; staticDir?: string; executionEngine?: EngineDeps; configurationSources?: ConfigSources; project?: ProjectContext; root?: string; reportRenderer?: PdfRenderer; playwrightRunner?: Parameters<typeof createApp>[0]['playwrightRunner']; executionPlaywright?: Parameters<typeof createApp>[0]['executionPlaywright']; healerAgent?: Parameters<typeof createApp>[0]['healerAgent'];
+  /** P.1: further Gatekeeper projects the Workspace serves. `env` is added to theirs; `lazy`: no configuration is given, so the Workspace loads it from the environment at the first request (no fake ADO services). */
+  projects?: Array<{ project: ProjectContext; env?: Record<string, string>; lazy?: boolean; projectServices?: Parameters<typeof createApp>[0]['projectServices'] }> }
 
 async function start(opts: Opts = {}) {
   const root = opts.root ?? mkdtempSync(path.join(os.tmpdir(), 'sm1-server-'));
@@ -63,9 +67,18 @@ async function start(opts: Opts = {}) {
   const client = opts.pat === false ? null : new AdoClient({ organization: 'ExampleOrg', project: 'ExampleProject', pat: FAKE_PAT }, { fetch: fake.fetch as typeof fetch, sleep: async () => {} });
   const writer = new FakeWriter(fake);
   const claude = opts.run ? { run: opts.run, requests: [] as ClaudeRunRequest[] } : scripted();
+  // P.1: each further project has its own configuration (its own env, artifact root and ADO target) with the real skill files.
+  const projectConfigs: Record<string, GatekeeperConfig> = {};
+  const projects = (opts.projects ?? []).map((x) => {
+    if (x.lazy) return { project: x.project };
+    const b = loadConfig({ ...projectEnv, ...x.env }, root, x.project);
+    projectConfigs[x.project.id] = { ...b, skillPath: real.skillPath, generation: { ...b.generation, generateSkillPath: real.generation.generateSkillPath, reviewSkillPath: real.generation.reviewSkillPath }, execution: real.execution };
+    return { project: x.project, config: projectConfigs[x.project.id], ...(x.projectServices ? { projectServices: x.projectServices } : { tmConfig, client }) };
+  });
   let port = 0;
   const { app, jobs } = createApp({
     repoRoot: root, secrets: SECRETS, allowedHosts: () => [`127.0.0.1:${port}`, `localhost:${port}`], config, project, ...(opts.projectServices ? { projectServices: opts.projectServices } : opts.fromEnv ? {} : { tmConfig, client }),
+    ...(projects.length ? { projects } : {}),
     runClaude: claude.run, writerFactory: () => writer, actor: opts.actor ?? ACTOR, claudeExecutable: 'unused', analysisPlan: TEST_PLAN, staticDir: opts.staticDir, executionEngine: opts.executionEngine, reportRenderer: opts.reportRenderer, playwrightRunner: opts.playwrightRunner, executionPlaywright: opts.executionPlaywright, healerAgent: opts.healerAgent,
     configurationSources: opts.configurationSources ?? { process: {}, dotenv: {}, dotenvPresent: false },
   });
@@ -111,7 +124,7 @@ async function start(opts: Opts = {}) {
     }
     throw new Error(`job ${jobId} did not reach ${states.join('/')}`);
   };
-  return { root, config, fake, writer, claude, jobs, port, origin, raw, ok, waitJob };
+  return { root, config, projectConfigs, fake, writer, claude, jobs, port, origin, raw, ok, waitJob };
 }
 type S = Awaited<ReturnType<typeof start>>;
 
@@ -223,7 +236,7 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     assert.equal(settings.product.version, '0.1.0', 'the version of the running code, not of the configured repository root');
     assert.equal(settings.project.id, 'sm1');
     assert.deepEqual(settings.project.applications, ['Orion', 'Compass']);
-    assert.deepEqual(settings.project.registeredProjects, [{ id: 'sm1', displayName: 'SM1' }]);
+    assert.deepEqual(settings.project.registeredProjects, [{ id: 'sm1', displayName: 'SM1' }, { id: 'nova', displayName: 'Nova' }, { id: 'cozeva', displayName: 'Cozeva' }, { id: 'udp', displayName: 'UDP' }]);
     for (const key of ['ado', 'adoError', 'storyScope', 'defaultStory', 'actor', 'authorizedReviewers', 'artifactRoot', 'models', 'limits', 'integrations', 'writeControls']) assert.ok(key in settings, key);
     const login = await s.raw('GET', '/', undefined, { auth: false });
     assert.equal(login.status, 401);
@@ -253,7 +266,7 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     const s = await start({ project: restricted });
     const settings = await s.ok('GET', '/api/settings');
     assert.equal(settings.project.id, 'sandbox');
-    assert.deepEqual(settings.project.registeredProjects, [{ id: 'sm1', displayName: 'SM1' }], 'the test fixture never enters the real registry');
+    assert.deepEqual(settings.project.registeredProjects, [{ id: 'sm1', displayName: 'SM1' }, { id: 'nova', displayName: 'Nova' }, { id: 'cozeva', displayName: 'Cozeva' }, { id: 'udp', displayName: 'UDP' }], 'the test fixture never enters the real registry');
     assert.deepEqual(settings.project.applicationDetails.map((a: Json) => a.id), ['catalog', 'orders']);
     assert.deepEqual(settings.project.environments.map((e: Json) => e.id), ['integration', 'preview', 'production']);
     assert.equal(settings.project.environments.find((e: Json) => e.id === 'integration').syntheticData, true);
@@ -324,8 +337,9 @@ describe('QA workspace server: session, CSRF and origin protection', () => {
     assert.equal(on.source, 'workspace');
     assert.equal(on.updatedBy, ACTOR);
     assert.equal(s.config.generation.largeContext, true, 'the shared configuration every stage reads is switched');
-    const file = path.join(s.config.artifactRoot, 'workspace-settings.json');
+    const file = path.join(s.root, 'pipeline_artifacts', 'workspace-settings.json');
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).largeContext, true);
+    assert.equal(existsSync(path.join(s.config.artifactRoot, 'workspace-settings.json')), false, 'P.2: one Workspace-wide file, not in the project root');
 
     const restarted = await start({ root: s.root });
     assert.equal((await restarted.ok('GET', '/api/settings')).largeContext.source, 'workspace', 'the choice survives a restart');
@@ -3810,5 +3824,355 @@ describe('Review routes: assumption answers (answer, clear) and the export of an
     assert.equal(audit.chainValid, true);
     assert.deepEqual(audit.entries.filter((e: Json) => e.action.startsWith('assumption-')).map((e: Json) => e.action), ['assumption-linked', 'assumption-unlinked']);
     assert.equal(s.fake.requests.length, 0, 'no ADO request');
+  });
+});
+
+// ------------------------------------------------------------------------------------------ P.1: one Workspace, several Gatekeeper projects
+
+describe('P.1 multi-project Workspace: SM1 and the test-only sandbox project in one Workspace', () => {
+  const SANDBOX_ADO = { SANDBOX_ADO_ORG: 'SandboxOrg', SANDBOX_ADO_PROJECT: 'SandboxProject' };
+  const both = (extra: Opts = {}) => start({ projects: [{ project: sandboxContext(), env: SANDBOX_ADO }], ...extra });
+
+  it('routes each request to its project by header (event streams by ?project=); no header is the starting project; a project it does not serve is refused', async () => {
+    const s = await both();
+    assert.equal((await s.ok('GET', '/api/settings')).project.id, 'sm1', 'no header: the starting project');
+    assert.equal((await s.raw('GET', '/api/settings', undefined, { project: 'sm1' })).json.project.id, 'sm1');
+    const sandbox = await s.raw('GET', '/api/settings', undefined, { project: 'Sandbox' });
+    assert.equal(sandbox.status, 200, sandbox.text);
+    assert.equal(sandbox.json.project.id, 'sandbox');
+    for (const bad of ['nope', '../sm1', 'sm1;sandbox', '']) {
+      const r = await s.raw('GET', '/api/settings', undefined, { project: bad });
+      assert.equal(r.status, 409, bad);
+      assert.equal(r.json.code, 'project-mismatch', bad);
+    }
+    assert.equal((await s.raw('GET', '/api/jobs/Jabcdef/events?project=nope')).status, 409);
+    assert.equal((await s.raw('GET', '/api/jobs/Jabcdef/events?project=sandbox')).status, 404, 'routed to the sandbox, which has no such job');
+    // The session, CSRF and origin checks still apply to every project.
+    assert.equal((await s.raw('GET', '/api/settings', undefined, { project: 'sandbox', auth: false })).status, 401);
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: '1001' }, { project: 'sandbox', csrf: false })).status, 403);
+  });
+
+  it('gives each project its own configuration, knowledge, ADO target, artifact root and runs, also for identical story and run IDs', async () => {
+    const s = await both();
+    const sm1 = await s.ok('GET', '/api/settings');
+    const sb = (await s.raw('GET', '/api/settings', undefined, { project: 'sandbox' })).json;
+    assert.deepEqual([sm1.storyScope.organization, sb.storyScope.organization], ['ExampleOrg', 'SandboxOrg'], 'each project has its own ADO organization');
+    assert.notEqual(sm1.artifactRoot, sb.artifactRoot);
+    assert.notDeepEqual(sm1.project.applications, sb.project.applications);
+    const sandboxConfig = s.projectConfigs.sandbox;
+    assert.equal(sandboxConfig.artifactRoot, path.join(s.root, 'pipeline_artifacts', 'sandbox'));
+    assert.notDeepEqual(sandboxConfig.project.knowledge.analysis.map((k) => k.absolute), s.config.project.knowledge.analysis.map((k) => k.absolute));
+    // ADO story resolution uses each project's own ADO scope and never the other project's.
+    const sandboxUrl = `https://dev.azure.com/SandboxOrg/SandboxProject/_workitems/edit/${STORY}`;
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: sandboxUrl }, { project: 'sandbox' })).status, 200);
+    assert.equal((await s.raw('POST', '/api/story/resolve', { input: sandboxUrl })).status, 400, 'SM1 refuses the sandbox ADO organization');
+    // The same story and run ID in both projects are two different runs in two artifact roots.
+    writeRun(s.config, RUN_A);
+    writeRun(sandboxConfig, RUN_A, { status: 'incomplete' });
+    const a = await s.ok('GET', `/api/stories/${STORY}/runs/${RUN_A}`);
+    const b = (await s.raw('GET', `/api/stories/${STORY}/runs/${RUN_A}`, undefined, { project: 'sandbox' })).json;
+    assert.notEqual(a.run.status, b.run.status);
+    assert.equal(b.run.status, 'incomplete');
+  });
+
+  it('never falls back to another project\'s ADO configuration: a project without its own is unavailable with the reason, and SM1 keeps working', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'sm1-server-'));
+    // SM1's ADO settings are present; the sandbox's own are not.
+    writeFileSync(path.join(root, '.env'), `ADO_ORG=${TEST_TARGET.organization}\nADO_PROJECT=${TEST_TARGET.project}\n`);
+    const s = await start({ root, projects: [{ project: sandboxContext(), lazy: true }] });
+    const r = await s.raw('GET', '/api/settings', undefined, { project: 'sandbox' });
+    assert.equal(r.status, 503, r.text);
+    assert.equal(r.json.code, 'project-unavailable');
+    assert.match(r.json.error, /Project "sandbox" has no Azure DevOps configuration: set SANDBOX_ADO_ORG and SANDBOX_ADO_PROJECT/);
+    assert.equal((await s.raw('GET', '/api/settings', undefined, { project: 'sandbox' })).status, 503, 'stays unavailable (no retry with other settings)');
+    assert.equal((await s.ok('GET', '/api/settings')).project.id, 'sm1');
+    // The rule itself: SM1 reads ADO_ORG / ADO_PROJECT(S) unchanged; any other project only its own names.
+    const env = { ...TEST_TARGET_ENV, ADO_STORY: '1001' };
+    assert.equal(projectAdoEnv(env, s.config.project), env);
+    const view = projectAdoEnv({ ...env, SANDBOX_ADO_ORG: 'O', SANDBOX_ADO_PROJECT: 'P' }, sandboxContext());
+    assert.deepEqual([view.ADO_ORG, view.ADO_PROJECT, view.ADO_PLAN_ID, view.ADO_STORY], ['O', 'P', undefined, undefined]);
+    assert.throws(() => loadConfig({ ADO_ORG: 'ExampleOrg', ADO_PROJECT: 'ExampleProject' }, root, sandboxContext()), /set SANDBOX_ADO_ORG and SANDBOX_ADO_PROJECT/);
+  });
+
+  it('runs one shared job queue: jobs keep their project, and listing, reading, cancelling and event streams stay within it', async () => {
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const s = await both({ run: async () => { await gate; return outcome(null, { ok: false, message: 'stopped by the test' }); } });
+    const a = await s.ok('POST', '/api/jobs/generate', { input: String(STORY) });
+    const b = (await s.raw('POST', '/api/jobs/generate', { input: String(STORY) }, { project: 'sandbox' })).json;
+    assert.equal(a.projectId, 'sm1');
+    assert.equal(b.projectId, 'sandbox', 'the same story ID in another project is another job');
+    assert.equal(b.state, 'queued', 'one queue: the sandbox job waits for the running SM1 job');
+    assert.equal((await s.raw('POST', '/api/jobs/generate', { input: String(STORY) }, { project: 'sandbox' })).status, 409, 'a duplicate within the same project is refused');
+    assert.deepEqual((await s.ok('GET', '/api/jobs')).map((j: Json) => j.jobId), [a.jobId]);
+    assert.deepEqual((await s.raw('GET', '/api/jobs', undefined, { project: 'sandbox' })).json.map((j: Json) => j.jobId), [b.jobId]);
+    assert.equal((await s.raw('GET', `/api/jobs/${a.jobId}`, undefined, { project: 'sandbox' })).status, 404, 'no project reads another project\'s job');
+    assert.equal((await s.raw('POST', `/api/jobs/${a.jobId}/cancel`, {}, { project: 'sandbox' })).status, 404, 'no project cancels another project\'s job');
+    assert.equal((await s.raw('GET', `/api/jobs/${a.jobId}/events?project=sandbox`)).status, 404, 'no project subscribes to another project\'s job');
+    assert.equal((await s.raw('POST', `/api/jobs/${b.jobId}/cancel`, {}, { project: 'sandbox' })).json.state, 'cancelled');
+    assert.equal((await s.ok('GET', `/api/jobs/${a.jobId}`)).state, 'running', 'cancelling the sandbox job leaves the SM1 job running');
+    release();
+    await s.waitJob(a.jobId);
+    assert.deepEqual(s.jobs.list('sandbox').map((j) => [j.jobId, j.projectId, j.state]), [[b.jobId, 'sandbox', 'cancelled']]);
+  });
+
+  it('a job runs with the project it was queued in: its run is written to that project\'s artifact root only', async () => {
+    const s = await both({ run: async () => outcome(null, { ok: false, message: 'stopped by the test' }) });
+    const job = (await s.raw('POST', '/api/jobs/generate', { input: String(STORY) }, { project: 'sandbox' })).json;
+    const done = (await s.raw('GET', `/api/jobs/${job.jobId}`, undefined, { project: 'sandbox' })).json;
+    for (let i = 0; i < 200 && ['queued', 'running'].includes((await s.raw('GET', `/api/jobs/${job.jobId}`, undefined, { project: 'sandbox' })).json.state); i += 1) await new Promise((r) => setTimeout(r, 20));
+    const finished = (await s.raw('GET', `/api/jobs/${job.jobId}`, undefined, { project: 'sandbox' })).json;
+    assert.equal(done.projectId, 'sandbox');
+    assert.ok(finished.runId, JSON.stringify(finished));
+    assert.ok(existsSync(path.join(s.projectConfigs.sandbox.artifactRoot, String(STORY), finished.runId)), 'the run is in the sandbox root');
+    assert.equal(existsSync(path.join(s.config.artifactRoot, String(STORY))), false, 'nothing was written to SM1\'s root');
+  });
+
+  it('applies the Workspace-wide settings to every project, also to a project whose routes are built after a change', async () => {
+    const s = await both();
+    const sandboxConfig = s.projectConfigs.sandbox;
+    await s.ok('PUT', '/api/settings/large-context', { enabled: true });
+    assert.equal(sandboxConfig.generation.largeContext, false, 'the sandbox routes are not built yet');
+    const sb = (await s.raw('GET', '/api/settings', undefined, { project: 'sandbox' })).json;
+    assert.equal(sb.largeContext.enabled, true);
+    assert.equal(sandboxConfig.generation.largeContext, true, 'built after the change, it gets the current value');
+    await s.raw('PUT', '/api/settings/large-context', { enabled: false }, { project: 'sandbox' });
+    assert.deepEqual([s.config.generation.largeContext, sandboxConfig.generation.largeContext], [false, false], 'one switch for both');
+    await s.raw('PUT', '/api/settings/budget', { unlocked: true }, { project: 'sandbox' });
+    assert.equal((await s.ok('GET', '/api/settings')).budget.unlocked, true, 'Unlock budget is Workspace-wide');
+    await s.ok('PUT', '/api/settings/budget', { unlocked: false });
+  });
+});
+
+// ------------------------------------------------------------------------------------------ P.2: the Workspace project selector (server side)
+
+describe('P.2 Workspace project selector: global settings, project list, remembered project, activity and startup', () => {
+  const SANDBOX_ADO = { SANDBOX_ADO_ORG: 'SandboxOrg', SANDBOX_ADO_PROJECT: 'SandboxProject' };
+  const both = (extra: Opts = {}) => start({ projects: [{ project: sandboxContext(), env: SANDBOX_ADO }], ...extra });
+  const globalFile = (root: string) => path.join(root, 'pipeline_artifacts', 'workspace-settings.json');
+
+  it('keeps one Workspace-wide settings file, whatever project the Workspace is started for', async () => {
+    const s = await both();
+    await s.ok('PUT', '/api/settings/large-context', { enabled: true });
+    assert.equal(JSON.parse(readFileSync(globalFile(s.root), 'utf8')).largeContext, true);
+    // Started for the sandbox (with SM1 served beside it), the same file and the same values apply.
+    const sb = await start({ root: s.root, project: sandboxContext(), env: SANDBOX_ADO, projects: [{ project: defaultProjectContext() }] });
+    const view = await sb.ok('GET', '/api/settings');
+    assert.equal(view.project.id, 'sandbox');
+    assert.equal(view.largeContext.enabled, true);
+    assert.equal(view.largeContext.source, 'workspace');
+    assert.equal(existsSync(path.join(sb.config.artifactRoot, 'workspace-settings.json')), false);
+  });
+
+  it('starts the global file from the earlier SM1 file when it does not exist, and never changes the earlier file', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'sm1-server-'));
+    const legacy = path.join(root, 'pipeline_artifacts', 'sm1', 'workspace-settings.json');
+    mkdirSync(path.dirname(legacy), { recursive: true });
+    const legacyText = `${JSON.stringify({ largeContext: true, updatedBy: 'earlier.person', updatedAt: '2026-12-01T00:00:00.000Z', budget: { unlocked: true, updatedBy: 'earlier.person', updatedAt: '2026-12-02T00:00:00.000Z' } }, null, 2)}\n`;
+    writeFileSync(legacy, legacyText);
+    const s = await start({ root });
+    const view = await s.ok('GET', '/api/settings');
+    assert.deepEqual([view.largeContext.enabled, view.largeContext.source, view.largeContext.updatedBy, view.budget.unlocked], [true, 'workspace', 'earlier.person', true]);
+    assert.deepEqual(JSON.parse(readFileSync(globalFile(root), 'utf8')), JSON.parse(legacyText), 'the supported values start the global file');
+    await s.ok('PUT', '/api/settings/budget', { unlocked: false });
+    await s.ok('PUT', '/api/workspace/projects/selected', { project: 'sm1' });
+    assert.equal(readFileSync(legacy, 'utf8'), legacyText, 'the earlier file is only read');
+    // Once the global file exists, the earlier file is no longer read.
+    writeFileSync(legacy, JSON.stringify({ largeContext: false }));
+    assert.equal((await (await start({ root })).ok('GET', '/api/settings')).budget.unlocked, false);
+    assert.equal((await (await start({ root })).ok('GET', '/api/settings')).largeContext.enabled, true);
+  });
+
+  it('lists the served projects with their availability, remembers the selected one and keeps requests without a header on the starting project', async () => {
+    const s = await both();
+    const view = await s.ok('GET', '/api/workspace/projects');
+    assert.deepEqual(view, { startupProject: 'sm1', rememberedProject: null, projects: [{ id: 'sm1', displayName: 'SM1', available: true, problem: null, executionReady: true }, { id: 'sandbox', displayName: 'Test Product', available: true, problem: null, executionReady: true }] });
+    assert.equal((await s.raw('GET', '/api/workspace/projects', undefined, { project: 'sandbox' })).json.startupProject, 'sm1', 'Workspace-wide: the header does not matter');
+    const chosen = await s.ok('PUT', '/api/workspace/projects/selected', { project: 'Sandbox' });
+    assert.equal(chosen.rememberedProject, 'sandbox');
+    assert.equal(readRememberedProject(s.root), 'sandbox');
+    assert.equal(JSON.parse(readFileSync(globalFile(s.root), 'utf8')).project.updatedBy, ACTOR);
+    assert.equal((await s.ok('GET', '/api/settings')).project.id, 'sm1', 'no header: still the starting project');
+    assert.equal((await s.raw('PUT', '/api/workspace/projects/selected', { project: 'nope' })).status, 409);
+    assert.equal((await s.raw('PUT', '/api/workspace/projects/selected', { project: 'sm1' }, { csrf: false })).status, 403);
+    assert.equal((await s.raw('PUT', '/api/workspace/projects/selected', { project: 'sm1', extra: 1 })).status, 400);
+    assert.equal(readRememberedProject(s.root), 'sandbox');
+  });
+
+  it('shows an unavailable project with its reason and keeps every other project usable', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'sm1-server-'));
+    writeFileSync(path.join(root, '.env'), `ADO_ORG=${TEST_TARGET.organization}\nADO_PROJECT=${TEST_TARGET.project}\n`);
+    const s = await start({ root, projects: [{ project: sandboxContext(), lazy: true }] });
+    const [sm1, sandbox] = (await s.ok('GET', '/api/workspace/projects')).projects;
+    assert.equal(sm1.available, true);
+    assert.equal(sandbox.available, false);
+    assert.match(sandbox.problem, /Product Test Product is not available in this Workspace: .*set SANDBOX_ADO_ORG and SANDBOX_ADO_PROJECT/);
+    assert.equal((await s.raw('GET', '/api/settings', undefined, { project: 'sandbox' })).json.code, 'project-unavailable');
+    assert.equal((await s.raw('GET', '/api/settings', undefined, { project: 'sm1' })).status, 200);
+    assert.equal((await s.ok('PUT', '/api/workspace/projects/selected', { project: 'sandbox' })).rememberedProject, 'sandbox', 'an unavailable project can still be selected, to see why');
+  });
+
+  it('reports the shared queue\'s activity Workspace-wide with the owning project and nothing else', async () => {
+    let release = (): void => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const s = await both({ run: async () => { await gate; return outcome(null, { ok: false, message: 'stopped by the test' }); } });
+    assert.deepEqual(await s.ok('GET', '/api/workspace/activity'), { jobs: [] });
+    const a = await s.ok('POST', '/api/jobs/generate', { input: String(STORY) });
+    const b = (await s.raw('POST', '/api/jobs/analyze', { input: String(STORY) }, { project: 'sandbox' })).json;
+    const expected = { jobs: [{ projectId: 'sm1', projectName: 'SM1', kind: 'generate', state: 'running' }, { projectId: 'sandbox', projectName: 'Test Product', kind: 'analyze', state: 'queued' }] };
+    assert.deepEqual(await s.ok('GET', '/api/workspace/activity'), expected);
+    assert.deepEqual((await s.raw('GET', '/api/workspace/activity', undefined, { project: 'sandbox' })).json, expected, 'the same from every project');
+    await s.raw('POST', `/api/jobs/${b.jobId}/cancel`, {}, { project: 'sandbox' });
+    release();
+    await s.waitJob(a.jobId);
+    assert.deepEqual(await s.ok('GET', '/api/workspace/activity'), { jobs: [] });
+  });
+
+  it('routes a GET the browser makes itself (a download or an image) by ?project=, and never routes a write by it', async () => {
+    const s = await both();
+    writeRun(s.projectConfigs.sandbox, RUN_A, { status: 'incomplete' });
+    assert.deepEqual((await s.raw('GET', `/api/stories/${STORY}/runs?project=sandbox`)).json.map((r: Json) => r.runId), [RUN_A]);
+    assert.deepEqual((await s.ok('GET', `/api/stories/${STORY}/runs`)), [], 'no header, no query: the starting project');
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs?project=nope`)).status, 409);
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs?project=sm1`, undefined, { project: 'sandbox' })).json.length, 1, 'the header wins');
+    const write = await s.raw('POST', '/api/story/resolve?project=sandbox', { input: `https://dev.azure.com/SandboxOrg/SandboxProject/_workitems/edit/${STORY}` });
+    assert.equal(write.status, 400, 'a write without a header is the starting project\'s, whatever its query says');
+  });
+
+  it('starts with the explicit project, else the remembered registered project that loads, else SM1, and never fails on a remembered project', () => {
+    const registry = sandboxRegistry();
+    const sandbox = registry.resolve('sandbox');
+    const loaded = { loaded: true } as unknown as GatekeeperConfig;
+    const load = () => loaded;
+    const broken = () => { throw new Error('Project "sandbox" has no Azure DevOps configuration'); };
+    assert.equal(chooseStartupProject({ explicit: registry.resolve('sm1'), remembered: 'sandbox', registry, load }).project.id, 'sm1', 'an explicit --project wins');
+    const remembered = chooseStartupProject({ remembered: 'sandbox', registry, load });
+    assert.deepEqual([remembered.project, remembered.config, remembered.notice], [sandbox, loaded, null]);
+    assert.deepEqual([chooseStartupProject({ remembered: null, registry, load }).project.id, chooseStartupProject({ remembered: 'sm1', registry, load }).project.id], ['sm1', 'sm1']);
+    const gone = chooseStartupProject({ remembered: 'retired-project', registry, load });
+    assert.equal(gone.project.id, 'sm1');
+    assert.match(gone.notice!, /"retired-project" is not registered; starting with SM1/);
+    const unavailable = chooseStartupProject({ remembered: 'sandbox', registry, load: broken });
+    assert.equal(unavailable.project.id, 'sm1');
+    assert.equal(unavailable.config, undefined);
+    assert.match(unavailable.notice!, /remembered project Test Product is not available \(Project "sandbox" has no Azure DevOps configuration\); starting with SM1/);
+  });
+});
+
+// ------------------------------------------------------------------------------------------ P.3: the company products and the shared ADO configuration
+
+describe('P.3 products: SM1, Nova, Cozeva and UDP in one Workspace with the shared Azure DevOps configuration', () => {
+  // The shared configuration every product uses (owner decision P.3): one organization, Portfolio (listed first, so the default) and Sandbox.
+  const SHARED_ADO = { ADO_ORG: 'Vatica', ADO_PROJECT: '', ADO_PLAN_ID: '', ADO_PLAN_NAME: '', ADO_PROJECTS: 'Portfolio,Sandbox' };
+  const ADO_PROJECTS = ['Portfolio', 'Sandbox'];
+  const PRODUCTS = ['sm1', 'nova', 'cozeva', 'udp'];
+  const services = () => Object.fromEntries(ADO_PROJECTS.map((project) => [project.toLowerCase(), {
+    tmConfig: { organization: 'Vatica', project, planId: 700, expectedPlanName: `${project} Plan`, pat: FAKE_PAT, allowWrites: false } as TestManagementConfig,
+    client: new AdoClient({ organization: 'Vatica', project, pat: FAKE_PAT }, { fetch: new PublishFake().fetch as typeof fetch, sleep: async () => {} }),
+  }]));
+  const products = (extra: Opts = {}) => start({
+    env: SHARED_ADO, projectServices: services(),
+    projects: ['nova', 'cozeva', 'udp'].map((id) => ({ project: realProjectRegistry().resolve(id), projectServices: services() })), ...extra,
+  });
+  const as = (product: string) => (product === 'sm1' ? {} : { project: product });
+  const urlOf = (adoProject: string) => `https://dev.azure.com/Vatica/${adoProject}/_workitems/edit/${STORY}`;
+  type S = Awaited<ReturnType<typeof products>>;
+  const configOf = (s: S, product: string) => (product === 'sm1' ? s.config : s.projectConfigs[product]);
+
+  it('the product list holds only the company products; Portfolio and Sandbox are ADO projects of every product, Portfolio first (the default)', async () => {
+    const s = await products();
+    const view = await s.ok('GET', '/api/workspace/projects');
+    assert.deepEqual(view.projects.map((p: Json) => [p.id, p.displayName, p.available, p.executionReady]), [['sm1', 'SM1', true, true], ['nova', 'Nova', true, false], ['cozeva', 'Cozeva', true, false], ['udp', 'UDP', true, false]]);
+    for (const product of PRODUCTS) {
+      const settings = (await s.raw('GET', '/api/settings', undefined, as(product))).json;
+      assert.equal(settings.project.id, product);
+      assert.deepEqual(settings.adoProjects, [{ project: 'Portfolio' }, { project: 'Sandbox' }], product);
+      assert.equal(settings.storyScope.organization, 'Vatica', product);
+      assert.deepEqual(settings.project.adoConfiguration, { source: 'shared', settings: ['ADO_ORG', 'ADO_PROJECTS (or ADO_PROJECT)'] }, product);
+      assert.equal(settings.project.onboarding.executionReady, product === 'sm1', product);
+      if (product !== 'sm1') assert.match(settings.project.onboarding.items.join(' '), /No execution environment is set up yet[\s\S]*has no product mapping yet[\s\S]*knowledge\/analysis\.md still has onboarding placeholders/, product);
+    }
+    assert.deepEqual((await s.ok('GET', '/api/settings')).project.onboarding, { executionReady: true, items: [] }, 'SM1 is complete');
+  });
+
+  it('every product reads stories from either ADO project; the same story ID keeps an independent local history per product', async () => {
+    const sent: string[] = [];
+    const s = await products({ run: async (req) => { sent.push(JSON.stringify(req)); return outcome(null, { ok: false, message: 'stopped by the test' }); } });
+    for (const product of PRODUCTS) {
+      for (const adoProject of ADO_PROJECTS) {
+        const r = await s.raw('POST', '/api/story/resolve', { input: urlOf(adoProject) }, as(product));
+        assert.equal(r.status, 200, `${product} ${adoProject}: ${r.text}`);
+        assert.equal(r.json.project, adoProject, `${product} ${adoProject}`);
+      }
+    }
+    // The same story, generated through Nova from Sandbox and through Cozeva from Portfolio: two runs in two product roots.
+    const jobIn = async (product: string, adoProject: string) => {
+      const job = (await s.raw('POST', '/api/jobs/generate', { input: urlOf(adoProject) }, as(product))).json;
+      for (let i = 0; i < 200; i += 1) {
+        const j = (await s.raw('GET', `/api/jobs/${job.jobId}`, undefined, as(product))).json;
+        if (!['queued', 'running'].includes(j.state)) return j;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error('job did not finish');
+    };
+    const nova = await jobIn('nova', 'Sandbox');
+    assert.match(sent.at(-1)!, /organization \\"Vatica\\", project \\"Sandbox\\"/, 'the Nova job reads the story from Sandbox');
+    const cozeva = await jobIn('cozeva', 'Portfolio');
+    assert.match(sent.at(-1)!, /organization \\"Vatica\\", project \\"Portfolio\\"/, 'the Cozeva job reads the story from Portfolio');
+    assert.ok(existsSync(path.join(configOf(s, 'nova').artifactRoot, String(STORY), nova.runId)));
+    assert.ok(existsSync(path.join(configOf(s, 'cozeva').artifactRoot, String(STORY), cozeva.runId)));
+    const storiesOf = async (product: string) => (await s.raw('GET', '/api/stories', undefined, as(product))).json.map((r: Json) => r.storyId);
+    assert.deepEqual(await storiesOf('nova'), [STORY]);
+    assert.deepEqual(await storiesOf('cozeva'), [STORY]);
+    assert.deepEqual(await storiesOf('udp'), []);
+    assert.deepEqual(readdirSync(path.join(configOf(s, 'nova').artifactRoot, String(STORY))), [nova.runId], 'Nova holds only its own run of the story');
+    assert.deepEqual(readdirSync(path.join(configOf(s, 'cozeva').artifactRoot, String(STORY))), [cozeva.runId], 'Cozeva holds only its own run of the story');
+    assert.equal(existsSync(path.join(s.config.artifactRoot, String(STORY))), false, 'nothing in SM1\'s history');
+    assert.deepEqual(new Set(PRODUCTS.map((p) => configOf(s, p).artifactRoot)).size, 4);
+  });
+
+  it('keeps each product\'s own knowledge and reference library', async () => {
+    const s = await products();
+    const knowledge = PRODUCTS.map((p) => configOf(s, p).project.knowledge.analysis.map((k) => k.absolute).join());
+    assert.equal(new Set(knowledge).size, 4);
+    for (const p of ['nova', 'cozeva', 'udp']) assert.ok(knowledge[PRODUCTS.indexOf(p)].includes(path.join('projects', p, 'knowledge')), p);
+    const libraries = await Promise.all(PRODUCTS.map(async (p) => (await s.raw('GET', '/api/library', undefined, as(p))).json));
+    assert.deepEqual(libraries.map((l) => l.project), PRODUCTS);
+    assert.equal(new Set(libraries.map((l) => l.folder)).size, 4, 'one library folder per product');
+  });
+
+  it('selects the publication destination independently of the story\'s source ADO project and of the product', async () => {
+    const s = await products();
+    writeRun(configOf(s, 'udp'), RUN_A, { adoProject: 'Sandbox' });
+    const target = `/api/stories/${STORY}/runs/${RUN_A}/ado-target`;
+    assert.equal((await s.raw('GET', target, undefined, as('udp'))).json.project, 'Sandbox', 'the story\'s own ADO project');
+    assert.equal((await s.raw('GET', target, undefined, { ...as('udp'), publishProject: 'Portfolio' })).json.project, 'Portfolio', 'another destination');
+    const elsewhere = await s.raw('GET', target, undefined, as('nova'));
+    assert.ok(elsewhere.status >= 400 && elsewhere.status < 500, `the run is UDP's only: ${elsewhere.status}`);
+  });
+
+  it('refuses execution of a product whose execution is not set up, with the existing checks; its other workflows are unaffected', async () => {
+    const s = await products();
+    writeRun(configOf(s, 'cozeva'), RUN_A, { adoProject: 'Portfolio' });
+    const plan = await s.raw('POST', `/api/stories/${STORY}/runs/${RUN_A}/execute/plan`, { environment: 'devtest' }, as('cozeva'));
+    assert.equal(plan.status, 400, plan.text);
+    assert.match(plan.json.error, /devtest/i);
+    const story = await s.raw('POST', `/api/stories/${STORY}/runs/${RUN_A}/execute/execution-stories`, {}, as('cozeva'));
+    assert.ok(story.status >= 400 && story.status < 500, story.text);
+    assert.equal((await s.raw('GET', `/api/stories/${STORY}/runs/${RUN_A}`, undefined, as('cozeva'))).status, 200, 'the run itself is usable');
+    const settings = (await s.raw('GET', '/api/settings', undefined, as('cozeva'))).json;
+    assert.deepEqual(settings.project.environments.map((e: Json) => [e.id, e.selectable]), [['devtest', false], ['qastage', false], ['production', false]]);
+  });
+
+  it('a product with its own ADO override never uses the shared settings, and without one never needs any of its own', () => {
+    const nova = realProjectRegistry().resolve('nova');
+    assert.equal(nova.adoSettings, null);
+    const env = { ...SHARED_ADO, ADO_STORY: '42', ADO_PLAN_ID: '9' };
+    const view = projectAdoEnv(env, nova);
+    assert.deepEqual([view.ADO_ORG, view.ADO_PROJECTS, view.ADO_STORY, view.ADO_PLAN_ID], ['Vatica', 'Portfolio,Sandbox', undefined, undefined], 'shared target; SM1\'s default story and plan settings are SM1\'s only');
+    assert.deepEqual(loadConfig(env, mkdtempSync(path.join(os.tmpdir(), 'gk-nova-')), nova).targets.map((t) => t.project), ['Portfolio', 'Sandbox']);
+    const override = projectAdoEnv(env, sandboxContext());
+    assert.deepEqual([override.ADO_ORG, override.ADO_PROJECTS], [undefined, undefined], 'an override starts from nothing');
+    assert.throws(() => loadConfig(env, mkdtempSync(path.join(os.tmpdir(), 'gk-override-')), sandboxContext()), /set SANDBOX_ADO_ORG and SANDBOX_ADO_PROJECT/);
   });
 });

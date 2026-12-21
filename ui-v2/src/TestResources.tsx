@@ -55,7 +55,7 @@ function WikiForm({ base, busy, onSaved, onCancel }: { base: string; busy: boole
       <label>Wiki page link
         <input aria-label="Wiki page link" value={url} placeholder="https://dev.azure.com/…/_wiki/wikis/…/123/Page" onChange={(e) => { setUrl(e.target.value); setPreview(null); }} />
       </label>
-      <p className="hint">Only Azure DevOps Wiki pages of the selected project. Gatekeeper reads the page through Azure DevOps; the link itself is never opened.</p>
+      <p className="hint">Only Azure DevOps Wiki pages of the selected ADO project. Gatekeeper reads the page through Azure DevOps; the link itself is never opened.</p>
       {url.trim() && !looksLikeWiki && <p className="field-error">This is not an Azure DevOps Wiki page link.</p>}
       <div className="toolbar">
         <button type="button" className="secondary small" disabled={!looksLikeWiki || working || busy} onClick={() => void run(async () => setPreview(await post<WikiPreview>(`${base}/wiki/preview`, { url: url.trim() })))}>{working && !preview ? 'Retrieving…' : 'Retrieve page'}</button>

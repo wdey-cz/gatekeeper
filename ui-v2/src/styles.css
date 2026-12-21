@@ -149,6 +149,12 @@ ol.steps { padding-left: 1.2rem; } ol.steps li { margin-bottom: .5rem; } .expect
 .brand-name { font-weight: 600; font-size: 1rem; }
 .version-chip { font-size: .72rem; font-weight: 600; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 .45rem; line-height: 1.5; }
 .header .project { margin-left: .4rem; padding-left: .7rem; border-left: 1px solid var(--line); }
+/* P.2 project selector: in place of the fixed project label, in the Cozeva Green theme. */
+.header .project-select { display: inline-flex; align-items: center; margin-left: .4rem; padding-left: .7rem; border-left: 1px solid var(--line); }
+.project-select select { font: inherit; font-size: .85rem; font-weight: 600; color: var(--accent-text); background: var(--gk-surface); border: 1px solid var(--gk-border-strong); border-radius: var(--radius-sm); padding: .2rem .4rem; cursor: pointer; }
+.project-select select:hover { border-color: var(--gk-primary); background: var(--gk-bg); }
+.project-select select:focus-visible { outline: 2px solid var(--gk-focus); outline-offset: 2px; }
+.header .chip.workspace-activity { background: var(--info-bg); border-color: var(--info-line); color: var(--info); white-space: nowrap; }
 button.toplink { background: none; border: none; color: var(--muted); padding: .3rem .55rem; font-size: .85rem; border-radius: var(--radius-sm); }
 button.toplink:not(:disabled):hover, button.toplink.current { background: var(--gk-surface-2); border: none; color: var(--gk-navy); }
 .avatar { display: inline-flex; align-items: center; justify-content: center; width: 1.9rem; height: 1.9rem; border-radius: 50%; background: var(--gk-surface-2); color: var(--accent-text); font-size: .75rem; font-weight: 700; margin-left: .35rem; border: 1px solid var(--line); }

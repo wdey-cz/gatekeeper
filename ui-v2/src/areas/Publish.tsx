@@ -31,7 +31,7 @@ function ProjectChoice() {
           </div>
         ) : <p className="field-error">No Azure DevOps project is configured.</p>}
       </div>
-      <p className="muted small" data-testid="source-project">Source project (where this story was generated): <strong>{a.sourceProject ?? 'not recorded'}</strong>. This is provenance and does not change.</p>
+      <p className="muted small" data-testid="source-project">Source ADO project (where this story was generated): <strong>{a.sourceProject ?? 'not recorded'}</strong>. This is provenance and does not change.</p>
       {different && <Notice>The cases will be published into {a.publishProject}, not the story's source project ({a.sourceProject}). Look up the test plan and parent suite in {a.publishProject}; a destination chosen earlier in another project is not used.</Notice>}
     </section>
   );
@@ -243,7 +243,7 @@ function Plan({ pubId, selection, opts, setOpts, onUpdate }: { pubId: string; se
           <div><button disabled={busy || (fieldBlocked && unfilled.length > 0) || (needsCross && !opts.cross)} onClick={() => void run(() => onUpdate(opts))}>Update preview</button> <span className="muted small">This creates a new plan that must be approved again. Nothing is written.</span></div>
         </div>
       )}
-      {selection && <p data-testid="plan-project">Destination project <strong>{selection.content.project}</strong>{a.sourceProject && a.sourceProject.toLowerCase() !== selection.content.project.toLowerCase() ? <span className="muted"> · the story was generated under {a.sourceProject}</span> : null}. Nothing has been written: this is a preview.</p>}
+      {selection && <p data-testid="plan-project">Destination ADO project <strong>{selection.content.project}</strong>{a.sourceProject && a.sourceProject.toLowerCase() !== selection.content.project.toLowerCase() ? <span className="muted"> · the story was generated under {a.sourceProject}</span> : null}. Nothing has been written: this is a preview.</p>}
       <p>Plan <strong>{plan.destination.planName}</strong>; suite <strong>{plan.destination.suite?.path ?? (plan.destination.proposedSuite ? `${plan.destination.proposedSuite.parentPath}/${plan.destination.proposedSuite.name} (new)` : 'not decided')}</strong>.
         {' '}Will create {w.createWorkItems}, update {w.extendWorkItems}, link {w.links}, add {w.suiteAssignments} to the suite{w.suiteCreation ? ', and create one suite' : ''}.</p>
       <table className="grid"><thead><tr><th>Case</th><th>Action</th><th>ADO case</th><th>Story link</th><th>Notes</th>{results && <th>Result</th>}</tr></thead><tbody>

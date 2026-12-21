@@ -172,7 +172,7 @@ export const DOCUMENT_LIMITS = {
  * Execution sessions receive the parts of the run's documents their approved cases refer to, up to `executionChars`.
  * Without it, documents above maxResourceChars are chunked as before and the stage budget is maxStageChars.
  */
-export const LARGE_CONTEXT_LIMITS = { wholeChars: 510_000, stageChars: 600_000, executionChars: 150_000 } as const;
+export const LARGE_CONTEXT_LIMITS = { wholeChars: 510_000, stageChars: 600_000, executionChars: 510_000 } as const;
 export const EXECUTION_REFERENCE_CHARS = 48_000;
 
 export const DOCUMENT_FORMATS = ['txt', 'markdown', 'pdf', 'docx', 'xlsx', 'json', 'zip'] as const;

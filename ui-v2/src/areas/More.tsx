@@ -12,7 +12,7 @@ export function Resources() {
     <div className="stack">
       <div className="panel"><h1>References</h1><p className="muted">Background material that makes generated cases and plans more accurate: business rules, test data, conventions, linked pages and documents. A person approves each reference before anything can use it.</p></div>
       <nav className="subtabs" aria-label="Reference sections">
-        <button className={`tab${tab === 'project' ? ' active' : ''}`} onClick={() => setTab('project')}>Project references</button>
+        <button className={`tab${tab === 'project' ? ' active' : ''}`} onClick={() => setTab('project')}>Product references</button>
         <button className={`tab${tab === 'story' ? ' active' : ''}`} onClick={() => setTab('story')}>Story references</button>
       </nav>
       {tab === 'project' ? <Library /> : <StoryResources storyId={resolved?.storyId ?? null} />}
@@ -81,11 +81,13 @@ export function SettingsArea() {
       <div className="panel"><h1>Settings</h1><p className="muted">These are set outside the app, so nobody can switch on writing from here.</p></div>
       <div className="panel stack">
         <dl className="facts">
-          <dt>Project</dt><dd>{settings.project?.displayName}</dd>
+          <dt>Selected product</dt><dd data-testid="settings-product">{settings.project?.displayName}</dd>
           <dt>Signed in as</dt><dd>{settings.actor}</dd>
           <dt>Can approve changes to Azure DevOps</dt><dd>{settings.actorAuthorized ? 'Yes' : 'No'}</dd>
-          <dt>Environments</dt><dd>{(settings.project?.environments ?? []).map((e) => e.displayName + (e.selectable ? '' : ' (not selectable)')).join(', ')}</dd>
-          {settings.multiProject && <><dt>Azure DevOps projects</dt><dd>{(settings.adoProjects ?? []).map((p) => p.project).join(', ')}</dd></>}
+          <dt>Environments</dt><dd>{(settings.project?.environments ?? []).map((e) => e.displayName + (e.selectable ? '' : ' (not selectable)')).join(', ') || 'None set up yet'}</dd>
+          {settings.project?.adoConfiguration && <><dt>Azure DevOps configuration</dt><dd data-testid="settings-ado-source">{settings.project.adoConfiguration.source === 'shared' ? 'Shared by every product' : 'This product\'s own'} ({settings.project.adoConfiguration.settings.join(', ')}){settings.ado ? ` · organization ${settings.ado.organization}` : settings.storyScope?.organization ? ` · organization ${settings.storyScope.organization}` : ''}</dd></>}
+          {(settings.adoProjects?.length ?? 0) > 0 && <><dt>ADO projects</dt><dd data-testid="settings-ado-projects">{(settings.adoProjects ?? []).map((p, i) => `${p.project}${i === 0 && (settings.adoProjects?.length ?? 0) > 1 ? ' (default)' : ''}`).join(', ')}</dd></>}
+          {settings.project?.onboarding && <><dt>Onboarding</dt><dd data-testid="settings-onboarding">{settings.project.onboarding.items.length ? <ul className="tight">{settings.project.onboarding.items.map((t) => <li key={t}>{t}</li>)}</ul> : 'Complete'}</dd></>}
         </dl>
         {settings.writeControls && <p className="muted small">{settings.writeControls}</p>}
       </div>
