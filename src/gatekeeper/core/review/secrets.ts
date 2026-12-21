@@ -31,7 +31,8 @@ const ALGORITHM = 'aes-256-gcm';
 export type KeyStep = 'file-create' | 'user-unknown' | 'mode-set' | 'mode-unrestricted' | 'icacls-grant' | 'icacls-read' | 'acl-mismatch' | 'key-write';
 
 class KeyStepError extends Error {
-  constructor(readonly step: KeyStep) { super(`key step failed: ${step}`); }
+  /** `detail` is only ever fixed text built from counts, never a name, path or tool output. */
+  constructor(readonly step: KeyStep, readonly detail: string = '') { super(`key step failed: ${step}`); }
 }
 
 export class SecretBox {
@@ -49,7 +50,8 @@ export class SecretBox {
       try { this.create(file); } catch (createError) {
         if ((createError as NodeJS.ErrnoException).code !== 'EEXIST') {
           const step: KeyStep = createError instanceof KeyStepError ? createError.step : 'file-create';
-          throw new SecretError('key-unavailable', `The encryption key for review values cannot be created or its permissions cannot be restricted to the current user. (step: ${step})`);
+          const detail = createError instanceof KeyStepError && createError.detail ? `; ${createError.detail}` : '';
+          throw new SecretError('key-unavailable', `The encryption key for review values cannot be created or its permissions cannot be restricted to the current user. (step: ${step}${detail})`);
         }
       }
       this.cached = this.read(file);
@@ -129,7 +131,20 @@ export function restrictToCurrentUser(file: string): void {
   if (set.error || set.status !== 0) throw new KeyStepError('icacls-grant');
   const show = run([file]);
   if (show.error || show.status !== 0) throw new KeyStepError('icacls-read');
-  // Each entry looks like "DOMAIN\user:(F)"; the file name is on the first line. Exactly one entry, and it is the current user.
-  const aces = String(show.stdout).split(/\r?\n/).map((l) => l.trim()).filter((l) => /:\([A-Z,()]+\)/.test(l) || /:\(/.test(l)).map((l) => l.replace(file, '').trim());
-  if (aces.length !== 1 || !aces[0].toLowerCase().includes(user.toLowerCase())) throw new KeyStepError('acl-mismatch');
+  const check = checkAclReadBack(String(show.stdout), file, user);
+  if (!check.ok) throw new KeyStepError('acl-mismatch', `entries: ${check.entries}, labels ignored: ${check.labelsIgnored}`);
+}
+
+/**
+ * Judges the `icacls <file>` read-back. Each access entry looks like "DOMAIN\user:(F)" (the file name precedes the first one).
+ * An integrity label ("Mandatory Label\<level> Mandatory Level:(NW)") is printed in the same shape but is not an access entry: it
+ * belongs to the SACL, grants nothing and can only restrict lower-integrity processes. Elevated creators can leave one on a new file.
+ * Only those lines are set aside (and counted); every other matching line is an access entry. Exactly one access entry must remain
+ * and it must be the current user's.
+ */
+export function checkAclReadBack(stdout: string, file: string, user: string): { ok: boolean; entries: number; labelsIgnored: number } {
+  const matching = stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => /:\([A-Z,()]+\)/.test(l) || /:\(/.test(l)).map((l) => l.replace(file, '').trim());
+  const isLabel = (l: string): boolean => l.startsWith('Mandatory Label\\');
+  const aces = matching.filter((l) => !isLabel(l));
+  return { ok: aces.length === 1 && aces[0].toLowerCase().includes(user.toLowerCase()), entries: aces.length, labelsIgnored: matching.length - aces.length };
 }
