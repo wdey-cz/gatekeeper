@@ -24,6 +24,16 @@ export class SecretError extends Error {
 
 const ALGORITHM = 'aes-256-gcm';
 
+/**
+ * Fixed labels for the step at which creating the key or restricting it to the current user failed. They exist only so a failure can be
+ * diagnosed (for example on a CI runner); they never carry a path, a user name, tool output or key material.
+ */
+export type KeyStep = 'file-create' | 'user-unknown' | 'mode-set' | 'mode-unrestricted' | 'icacls-grant' | 'icacls-read' | 'acl-mismatch' | 'key-write';
+
+class KeyStepError extends Error {
+  constructor(readonly step: KeyStep) { super(`key step failed: ${step}`); }
+}
+
 export class SecretBox {
   private cached: Buffer | null = null;
   /** `keyFile` is resolved lazily, on first use, so constructing a box never touches the disk. */
@@ -37,7 +47,10 @@ export class SecretBox {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SecretError('key-unavailable', 'The encryption key for review values cannot be read.');
       try { this.create(file); } catch (createError) {
-        if ((createError as NodeJS.ErrnoException).code !== 'EEXIST') throw new SecretError('key-unavailable', 'The encryption key for review values cannot be created or its permissions cannot be restricted to the current user.');
+        if ((createError as NodeJS.ErrnoException).code !== 'EEXIST') {
+          const step: KeyStep = createError instanceof KeyStepError ? createError.step : 'file-create';
+          throw new SecretError('key-unavailable', `The encryption key for review values cannot be created or its permissions cannot be restricted to the current user. (step: ${step})`);
+        }
       }
       this.cached = this.read(file);
     }
@@ -53,7 +66,7 @@ export class SecretBox {
     writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
     try {
       restrictToCurrentUser(file);
-      writeFileSync(file, randomBytes(32).toString('base64'));
+      try { writeFileSync(file, randomBytes(32).toString('base64')); } catch { throw new KeyStepError('key-write'); }
     } catch (error) {
       try { unlinkSync(file); } catch { /* nothing more can be done; the file holds no key */ }
       throw error;
@@ -104,19 +117,19 @@ function defaultKeyFile(): string {
  */
 export function restrictToCurrentUser(file: string): void {
   if (process.platform !== 'win32') {
-    chmodSync(file, 0o600);
-    if ((statSync(file).mode & 0o077) !== 0) throw new Error('permissions not restricted');
+    try { chmodSync(file, 0o600); } catch { throw new KeyStepError('mode-set'); }
+    if ((statSync(file).mode & 0o077) !== 0) throw new KeyStepError('mode-unrestricted');
     return;
   }
   const user = process.env.USERNAME;
-  if (!user) throw new Error('current user unknown');
+  if (!user) throw new KeyStepError('user-unknown');
   const principal = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user;
   const run = (args: string[]) => spawnSync('icacls', args, { windowsHide: true, shell: false, encoding: 'utf8' });
   const set = run([file, '/inheritance:r', '/grant:r', `${principal}:F`]);
-  if (set.error || set.status !== 0) throw new Error('icacls could not restrict the file');
+  if (set.error || set.status !== 0) throw new KeyStepError('icacls-grant');
   const show = run([file]);
-  if (show.error || show.status !== 0) throw new Error('icacls could not read the file permissions');
+  if (show.error || show.status !== 0) throw new KeyStepError('icacls-read');
   // Each entry looks like "DOMAIN\user:(F)"; the file name is on the first line. Exactly one entry, and it is the current user.
   const aces = String(show.stdout).split(/\r?\n/).map((l) => l.trim()).filter((l) => /:\([A-Z,()]+\)/.test(l) || /:\(/.test(l)).map((l) => l.replace(file, '').trim());
-  if (aces.length !== 1 || !aces[0].toLowerCase().includes(user.toLowerCase())) throw new Error('permissions are not restricted to the current user');
+  if (aces.length !== 1 || !aces[0].toLowerCase().includes(user.toLowerCase())) throw new KeyStepError('acl-mismatch');
 }

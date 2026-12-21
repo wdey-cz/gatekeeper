@@ -1122,6 +1122,7 @@ describe('ClaudeMcpWriter', () => {
     const { root, config } = newRepo();
     let seen: ClaudeRunRequest | null = null;
     const writer = new ClaudeMcpWriter(config, {
+      executable: 'claude',
       run: async (req) => {
         seen = req;
         const auth = readFileSync(req.publish!.env.SM1_GUARD_AUTH_FILE, 'utf8');
