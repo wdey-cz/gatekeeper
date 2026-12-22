@@ -2,6 +2,8 @@
 
 Gatekeeper is the framework; SM1 (Orion, Compass) is its first project. The SM1 sections below keep their historical names, and the `sm1` identifiers they mention are frozen contracts (see "Milestone R.1").
 
+New to this repository? Start with [AGENT_GUIDE.md](AGENT_GUIDE.md), a short orientation to the structure, architecture and commands. This file remains the authoritative set of rules.
+
 ## Mission and scope
 Build a local, single-story-input AI QA workflow for SM1 Orion and Compass in the existing playwright-test-automation repository. Claude Code in VS Code is the development agent; the authenticated Claude CLI is the runtime agent. Use Claude-native project skills and MCP tools, with TypeScript for deterministic utilities. No Python, no mandatory Anthropic API key, no custom OAuth/token extraction, no Copilot dependency, no custom general-purpose agent framework. Preserve existing Playwright, Cucumber, page objects, steps and shared utilities. Inspect the repository before editing; do not assume screenshot paths or existing clients are correct.
 
