@@ -1,5 +1,8 @@
 # Copilot Instructions — Playwright + Cucumber Test Automation
 
+> For the Gatekeeper framework (the multi-product QA agent, its Workspace and pipelines), read
+> [AGENT_GUIDE.md](../AGENT_GUIDE.md) and [AGENTS.md](../AGENTS.md) first. This file covers the original Playwright + Cucumber suite.
+
 This repository is a BDD test automation suite using Playwright, Cucumber.js,
 and TypeScript for multiple applications:
 
